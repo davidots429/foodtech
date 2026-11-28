@@ -3,6 +3,25 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import { createHash } from "node:crypto";
 
+export function reviewedS3RecoveryScope(scope: Construct) {
+  const bucket = (name: string) => {
+    const value = scope.node.tryGetContext(name);
+    if (typeof value !== "string" || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value)) {
+      throw new Error(`${name} must specify a reviewed S3 bucket`);
+    }
+    return value;
+  };
+  const source = bucket("s3RecoverySourceBucket");
+  const restored = bucket("s3RecoveryRestoredBucket");
+  const prefix = scope.node.tryGetContext("s3RecoveryObjectPrefix");
+  if (source === restored || typeof prefix !== "string" || prefix.length > 900 ||
+      !/^(?:[A-Za-z0-9_-]+\/)+$/.test(prefix)) {
+    throw new Error("S3 recovery needs distinct buckets and an exact nonempty object prefix");
+  }
+
+  return { source, restored, prefix };
+}
+
 /** Opt-in role definitions for one reviewed recovery destination and scope. */
 export class S3RecoveryAccessStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
@@ -10,20 +29,7 @@ export class S3RecoveryAccessStack extends Stack {
     if (stage !== "dev" || Token.isUnresolved(this.account) || !/^[0-9]{12}$/.test(this.account) || this.region !== "ap-southeast-2") {
       throw new Error("S3 recovery access requires dev and an explicit regional account");
     }
-    const bucket = (name: string) => {
-      const value = this.node.tryGetContext(name);
-      if (typeof value !== "string" || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value)) {
-        throw new Error(`${name} must specify a reviewed S3 bucket`);
-      }
-      return value;
-    };
-    const source = bucket("s3RecoverySourceBucket");
-    const restored = bucket("s3RecoveryRestoredBucket");
-    const prefix = this.node.tryGetContext("s3RecoveryObjectPrefix");
-    if (source === restored || typeof prefix !== "string" || prefix.length > 900 ||
-        !/^(?:[A-Za-z0-9_-]+\/)+$/.test(prefix)) {
-      throw new Error("S3 recovery needs distinct buckets and an exact nonempty object prefix");
-    }
+    const { source, restored, prefix } = reviewedS3RecoveryScope(this);
 
     const key = (name: string, description: string) => new CfnParameter(this, name, { type: "String", description,
       allowedPattern: `^arn:aws:kms:${this.region}:${this.account}:key/(?:[a-f0-9-]{36}|mrk-[a-f0-9]{32})$` }).valueAsString;
