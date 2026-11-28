@@ -15,6 +15,10 @@ class AiDeletionRecovery:
         return self._under_lock(self.coordinator.remove_fenced_partition_page, authenticated_subject,
                                 request_id, index=index, limit=limit)
 
+    def remove_fenced_credential_pair(self, *, authenticated_subject, request_id, index):
+        return self._under_lock(self.coordinator.remove_fenced_credential_pair, authenticated_subject,
+                                request_id, index=index)
+
     def _under_lock(self, operation, subject, request_id, **options):
         results = []
 
