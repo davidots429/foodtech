@@ -506,3 +506,14 @@ probe 키 부재 확인·최대 시도 횟수·Task 관찰/중지 한도·현재
 현재 버전은 90일, 비현재 버전은 비현재가 된 뒤 7일에 Lifecycle 만료 대상이 된다. 다른 버전이 없는 만료 삭제 마커에는 별도 정리 규칙을 적용한다. 현재 버전 만료 시 S3는 삭제 마커를 추가하며 처리는 비동기다. 90일 원문 Hard Delete와 삭제 승인 후 모든 버전·마커 파기는 전용 Worker와 전수 잔존 검증으로 증명한다. [S3 Lifecycle 만료 동작](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html)
 
 객체 키에는 무작위 ID를 사용하고 사용자 ID·이메일·tenant 명칭을 넣지 않는다. 테스트와 운영 접근 역할, 로그 및 CloudTrail 데이터 이벤트 등 관측 설정은 저장 접근을 열기 전에 검토한다. 실제 생성 후 저장·요청·KMS 비용이 발생할 수 있다. [S3 요금](https://aws.amazon.com/s3/pricing/) · [KMS 요금](https://aws.amazon.com/kms/pricing/)
+
+### 보존 잔존 검사
+
+목록 전용 권한이 있는 검토된 개발 세션에서 아래 명령으로 명시한 접두사의 모든 버전과 삭제 마커를 확인한다. 전체 버킷을 조회하는 승인 범위에는 `--prefix ''`를 사용한다. 조회 결과는 객체 키·버전 ID·본문 대신 관찰 시각과 건수만 출력한다.
+
+```sh
+uv run --package foodtech-business-api python -m foodtech_business_api.prompt_retention_audit \
+  --account '<12자리 개발 계정>' --prefix 'trial/'
+```
+
+객체 저장 시각으로 90일을 대조한다. 비현재 버전의 7일 판정에는 남아 있는 후속 버전 또는 삭제 마커의 시각을 사용한다. 후속 버전이 이미 삭제됐거나 시각이 겹쳐 만료 여부를 확정할 수 있는 근거가 부족하면 미확정 건수로 표시한다. 최신 마커만 남은 키와 목록의 페이지 누락·중복도 확인한다. 종료 코드 0은 조회 범위에서 만료·미확정 잔존을 발견하지 않은 경우, 2는 이를 발견한 경우, 1은 조회나 목록 검증에 실패한 경우다. 실제 삭제·감사 저장·재검증은 별도 실행 경계에서 수행한다. [S3 버전 만료 계산](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
