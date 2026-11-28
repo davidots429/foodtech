@@ -1,11 +1,14 @@
 import unittest
-from datetime import datetime, timezone
+from io import BytesIO
+from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
 from foodtech_business_api.s3_restore_verification import (
-    RestoredS3Version, S3RestoreInventory, S3RestoreVerificationError, verify_s3_restored_versions,
+    RestoredS3Version, S3RecoveryVersionMapping, S3RestoreInventory, S3RestoreVerificationError,
+    verify_s3_recovery_point, verify_s3_restored_versions,
 )
 
 
@@ -74,4 +77,98 @@ class S3RestoreVerificationTests(unittest.TestCase):
                              (RestoredS3Version(self.key, "null", False, True),)):
                 with self.subTest(manifest=manifest), self.assertRaises(ValueError):
                     self.verify(manifest)
+            stub.assert_no_pending_responses()
+
+
+    def recovery_inputs(self):
+        self.restore_at = self.old["LastModified"] + timedelta(seconds=1)
+        self.source = {**self.bucket, "Bucket": self.buckets["source_bucket"]}
+        self.future = {**self.old, "VersionId": "future", "IsLatest": True,
+                       "LastModified": self.restore_at + timedelta(seconds=1)}
+        self.source_marker = {**self.marker, "LastModified": self.restore_at, "IsLatest": False}
+        return (S3RecoveryVersionMapping(self.key, "old", "restored-old"),
+                S3RecoveryVersionMapping(self.key, "tomb", "restored-tomb"))
+
+    def verify_point(self, versions):
+        return verify_s3_recovery_point(self.client, prefix=self.scope["Prefix"], restore_at=self.restore_at,
+                                        versions=versions, **self.buckets)
+
+    def source_history(self, stub, marker=None):
+        stub.add_response("get_bucket_versioning", {"Status": "Enabled"}, self.source)
+        stub.add_response("list_object_versions", {"IsTruncated": False,
+            "Versions": [self.future, self.old], "DeleteMarkers": [marker or self.source_marker]},
+            {**self.source, "Prefix": self.scope["Prefix"]})
+
+    def restored_history(self, stub):
+        self.enable(stub)
+        stub.add_response("list_object_versions", {"IsTruncated": False,
+            "Versions": [{**self.old, "VersionId": "restored-old"}],
+            "DeleteMarkers": [{**self.marker, "VersionId": "restored-tomb"}]}, self.scope)
+
+    def object_version(self, stub, bucket, version, value, response_version=None):
+        stream = BytesIO(value)
+        stub.add_response("get_object", {"Body": StreamingBody(stream, len(value)),
+            "VersionId": response_version or version}, {**bucket, "Key": self.key, "VersionId": version})
+        return stream
+
+    def test_recovery_point_checks_versions_marker_at_exact_cutoff_and_object_bytes(self):
+        plan = self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            self.restored_history(stub)
+            source = self.object_version(stub, self.source, "old", b"test version")
+            target = self.object_version(stub, self.bucket, "restored-old", b"test version")
+            self.assertEqual(self.verify_point(plan), S3RestoreInventory(1, 1))
+            self.assertTrue(source.closed and target.closed)
+            stub.assert_no_pending_responses()
+
+    def test_matching_version_ids_do_not_hide_content_mismatch(self):
+        plan = self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            self.restored_history(stub)
+            source = self.object_version(stub, self.source, "old", b"left")
+            target = self.object_version(stub, self.bucket, "restored-old", b"rght")
+            with self.assertRaisesRegex(S3RestoreVerificationError, "bytes differ"):
+                self.verify_point(plan)
+            self.assertTrue(source.closed and target.closed)
+            stub.assert_no_pending_responses()
+
+    def test_wrong_version_response_closes_body_and_stops(self):
+        plan = self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            self.restored_history(stub)
+            source = self.object_version(stub, self.source, "old", b"value", response_version="other")
+            with self.assertRaisesRegex(S3RestoreVerificationError, "unexpected S3 object version"):
+                self.verify_point(plan)
+            self.assertTrue(source.closed)
+            stub.assert_no_pending_responses()
+
+    def test_future_or_missing_source_version_is_rejected_before_destination_lookup(self):
+        plan = self.recovery_inputs()
+        for mapping in (plan[:1], plan + (S3RecoveryVersionMapping(self.key, "future", "restored-future"),)):
+            with self.subTest(mapping=mapping), Stubber(self.client) as stub:
+                self.source_history(stub)
+                with self.assertRaisesRegex(S3RestoreVerificationError, "differs from source versions"):
+                    self.verify_point(mapping)
+                stub.assert_no_pending_responses()
+
+    def test_ambiguous_historical_latest_or_missing_time_stops_before_destination_lookup(self):
+        plan = self.recovery_inputs()
+        invalid = (self.source_marker | {"LastModified": self.old["LastModified"]},
+                   {name: value for name, value in self.source_marker.items() if name != "LastModified"})
+        for marker in invalid:
+            with self.subTest(marker=marker), Stubber(self.client) as stub:
+                self.source_history(stub, marker=marker)
+                with self.assertRaises(S3RestoreVerificationError):
+                    self.verify_point(plan)
+                stub.assert_no_pending_responses()
+
+    def test_non_bijective_mapping_is_rejected_before_listing(self):
+        plan = self.recovery_inputs()
+        second = S3RecoveryVersionMapping(self.key, "tomb", "restored-old")
+        with Stubber(self.client) as stub:
+            with self.assertRaisesRegex(ValueError, "ambiguous S3 recovery version mapping"):
+                self.verify_point((plan[0], second))
             stub.assert_no_pending_responses()
