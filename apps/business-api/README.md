@@ -168,7 +168,7 @@
 
 ### 고객 외부 AI 흐름의 로컬 브라우저 검증
 
-저장소 루트에서 `uv run --no-sync python tests/live/customer_external_browser_harness.py`를 실행하면 고객 웹, 업무 API, 자격증명 등록 서비스와 AI Gateway가 로컬 HTTP/mTLS 경로로 시작한다. 출력된 주소에서 합성 키 `synthetic-browser-key`를 등록하면 생성된 자격증명 ID가 외부 AI 시험 화면에 자동 입력된다. 이어서 견적 확인, 외부 전송 고지 동의, 실행 및 결과·정산을 확인한다. 종료는 `Ctrl+C`다. 브라우저 없이 같은 경로를 검사하려면 `--smoke-only`를 붙인다.
+저장소 루트에서 `uv run --no-sync python tests/live/customer_external_browser_harness.py`를 실행하면 고객 웹, 업무 API, 자격증명 등록 서비스와 AI Gateway가 로컬 HTTP/mTLS 경로로 시작한다. 출력된 주소에서 합성 키 `synthetic-browser-key`를 등록하면 생성된 자격증명 ID가 외부 AI 시험 화면에 자동 입력된다. 이어서 견적 확인, 외부 전송 고지 동의, 실행 및 결과·정산을 확인한다. 종료는 `Ctrl+C`다. 브라우저 없이 같은 경로를 검사하려면 `--smoke-only`를 붙인다. `--queued --smoke-only`는 별도 mTLS 접수, 암호화 입력과 최소 SQS 메시지, Worker 정산, 상태 이벤트, 완료 후 삭제와 중복 메시지의 재호출 차단을 로컬 웹 프록시를 통해 검증한다.
 
 2026-11-08에 위 합성 경로의 HTTP 검사와 고객 화면 클릭 검증을 마쳤다. 등록·견적·동의·실행·정산이 완료됐고 mTLS 서비스 연결을 확인했다. 이 하네스의 고객 세션, 레지스트리, KMS·Vault와 외부 공급자는 명시적인 메모리 시험 대역이다. AWS API나 유료 공급자 API를 호출하지 않으며 실제 자격증명을 입력하지 않는다. 실제 Cognito 로그인과 AWS 저장소를 결합한 브라우저 검증, 서비스 Task 배포와 실제 공급자 응답은 별도 검증 대상이다.
 
