@@ -104,6 +104,15 @@ jobs:
             exit 1
           fi
           python3 -c "from pathlib import Path; assert 'runtimeEgressMode=nat is required' in Path('/tmp/foodtech-runtime-rejected.log').read_text()"
+      - name: Check private S3 recovery endpoint scope
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechRuntimeFoundation-dev --strict --no-lookups \
+            -c provisionRuntimeFoundation=true -c runtimeEgressMode=nat -c runtimeImageRepositoryMode=existing \
+            -c runtimeS3RecoveryMode=isolated-replay -c s3RecoverySourceBucket=foodtech-synthetic-source \
+            -c s3RecoveryRestoredBucket=foodtech-synthetic-restore -c s3RecoveryObjectPrefix=sample/history/ \
+            --output /tmp/foodtech-s3-recovery-network-cdk > /dev/null
+          python3 ../../tests/config/check_runtime_foundation.py /tmp/foodtech-s3-recovery-network-cdk/FoodtechRuntimeFoundation-dev.template.json --existing-repository --s3-recovery
       - name: Check separate private REST trial tasks and network
         working-directory: infra/cdk
         run: |
