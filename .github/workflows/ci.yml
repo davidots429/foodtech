@@ -135,6 +135,27 @@ jobs:
             exit 1
           fi
           grep -F "prompt storage requires dev" /tmp/foodtech-prompt-storage-prod.log
+      - name: Check closed development Event Audit storage
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts')
+          "${cdk[@]}" synth FoodtechEventAuditStorage-dev --strict --no-lookups \
+            -c provisionEventAuditStorage=true -c eventAuditRetentionDays=30 --output /tmp/foodtech-event-audit-cdk >/dev/null
+          python3 ../../tests/config/check_event_audit_storage.py /tmp/foodtech-event-audit-cdk
+          if "${cdk[@]}" list -c stage=prod -c provisionEventAuditStorage=true -c eventAuditRetentionDays=30 \
+            --output /tmp/foodtech-event-audit-prod >/tmp/foodtech-event-audit-prod.log 2>&1; then
+            echo 'Production Event Audit storage was accepted'
+            exit 1
+          fi
+          grep -F 'event audit storage requires dev' /tmp/foodtech-event-audit-prod.log
+          if "${cdk[@]}" list -c provisionEventAuditStorage=true -c eventAuditRetentionDays=1096 \
+            --output /tmp/foodtech-event-audit-duration >/tmp/foodtech-event-audit-duration.log 2>&1; then
+            echo 'Event Audit retention above the approved bound was accepted'
+            exit 1
+          fi
+          grep -F 'eventAuditRetentionDays requires an explicit value' /tmp/foodtech-event-audit-duration.log
       - name: Check separate private REST trial tasks and network
         working-directory: infra/cdk
         run: |

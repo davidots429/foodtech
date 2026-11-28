@@ -517,3 +517,11 @@ uv run --package foodtech-business-api python -m foodtech_business_api.prompt_re
 ```
 
 객체 저장 시각으로 90일을 대조한다. 비현재 버전의 7일 판정에는 남아 있는 후속 버전 또는 삭제 마커의 시각을 사용한다. 후속 버전이 이미 삭제됐거나 시각이 겹쳐 만료 여부를 확정할 수 있는 근거가 부족하면 미확정 건수로 표시한다. 최신 마커만 남은 키와 목록의 페이지 누락·중복도 확인한다. 종료 코드 0은 조회 범위에서 만료·미확정 잔존을 발견하지 않은 경우, 2는 이를 발견한 경우, 1은 조회나 목록 검증에 실패한 경우다. 실제 삭제·감사 저장·재검증은 별도 실행 경계에서 수행한다. [S3 버전 만료 계산](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
+
+## 개발 Event Audit 저장소
+
+합성 시 `-c provisionEventAuditStorage=true -c eventAuditRetentionDays=<일수>`를 지정하면 명시적 개발 계정의 `FoodtechEventAuditStorage-dev`를 합성한다. 전용 버킷 `foodtech-event-audit-<account>-dev`에 버전 관리·Governance Object Lock·TLS·공개 접근 차단·회전되는 전용 KMS 키를 적용한다. 스택 종료 보호를 사용하고 버킷·정책·키는 보존한다.
+
+보존 기간은 프로젝트 운영 범위 안에서 1–1,095일 중 명시한다. CI의 30일은 합성용 값이다. 잠금이 적용된 기간에는 보호된 버전의 영구 삭제가 차단된다. 만료 시 Lifecycle이 삭제 마커를 생성하고 비현재 버전은 최소 1일 후 삭제 대상이 된다. 실제 삭제는 S3에서 비동기로 진행되므로 종료 검토에서 잔존 버전을 확인한다. [AWS Object Lock과 Lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
+
+초기 정책은 목록·본문 읽기·쓰기와 보호 설정 변경을 차단한다. 향후 전용 기록자와 검증자 권한을 연결할 때는 객체마다 새 키를 쓰도록 하고, 승인된 최소 메타데이터와 감사 체인만 저장한다. 같은 키에 새 버전을 쓰는 동작까지 Object Lock이 차단하지 않으므로 기록자 연결 시 조건부 쓰기와 체인 연속성을 검증해야 한다. [AWS Object Lock의 버전별 동작](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
