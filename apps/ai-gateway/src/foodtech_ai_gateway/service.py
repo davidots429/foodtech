@@ -440,6 +440,7 @@ class GatewayService:
         if not decision.allowed:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
         secret: bytearray | None = None
+        provider_invoked = False
         try:
             # Keep the versions that authorized the reservation. Reading a
             # changed credential or model cannot authorize this call.
@@ -467,13 +468,20 @@ class GatewayService:
                 # The transaction's result can be uncertain. Retain the
                 # reservation for reconciliation rather than start a call.
                 return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="DISPATCH_RECONCILIATION_REQUIRED")
+            provider_invoked = True
             result = await self.provider.generate(model.provider, model.model_id, prompt, secret)
         except (VaultFailure, ProviderFailure) as error:
+            if provider_invoked and error.code not in {
+                "PROVIDER_MODEL_INVALID", "PROVIDER_AUTH_FAILED", "PROVIDER_RATE_LIMITED",
+            }:
+                return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="EXTERNAL_SETTLEMENT_REQUIRED")
             # A provider can have charged for a failed response. Keep the
-            # reservation until billing reconciliation rather than refunding it.
+            # reserved amount rather than refunding a rejected request.
             return self._finish_unstructured(execution_id, actual_cost_usd=execution.estimated_cost_usd,
                                              error_code=error.code)
         except Exception:
+            if provider_invoked:
+                return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="EXTERNAL_SETTLEMENT_REQUIRED")
             return self._finish_unstructured(execution_id, actual_cost_usd=execution.estimated_cost_usd,
                                              error_code="EXTERNAL_EXECUTION_FAILED")
         finally:

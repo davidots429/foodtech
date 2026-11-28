@@ -235,6 +235,27 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.calls, 0)
         self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
 
+    async def test_provider_timeout_keeps_the_call_active_for_reconciliation(self):
+        calls = 0
+
+        async def generate(*_):
+            nonlocal calls
+            calls += 1
+            raise ProviderFailure("PROVIDER_TIMEOUT")
+
+        self.provider.generate = generate
+        outcome = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((outcome.state, outcome.error_code), ("INDETERMINATE", "EXTERNAL_SETTLEMENT_REQUIRED"))
+        self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertTrue(self.registry.resource.table.items[
+            ("ACTIVE#tenant-a", "EXEC#run-1")]["external_dispatch_authorized"])
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
+        self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
+        repeated = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual(repeated.state, "DENIED")
+        self.assertEqual(calls, 1)
+
     async def test_wrong_tenant_denied_before_vault_access(self):
         result = await self.service.execute_external(Caller("business-api", "tenant-b"),
                                                      "run-1", "synthetic prompt")

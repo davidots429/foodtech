@@ -49,6 +49,7 @@ import { CombiExecutionReadAccessStack } from "./combi-execution-access.js";
 import { CombiExecutionReadProbeStack } from "./combi-execution-probe.js";
 import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
+import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
 import { CollectionPublishingStack } from "./collection-publishing.js";
 import { TonkatsuBrokerPublishingStack, TonkatsuGatewayPublishingStack, TonkatsuOllamaPublishingStack } from "./tonkatsu-broker-publishing.js";
 
@@ -62,6 +63,10 @@ const app = new App();
 const stage = app.node.tryGetContext("stage") ?? "dev";
 if (!/^[a-z0-9-]+$/.test(stage)) throw new Error("stage must be lowercase letters, numbers or hyphens");
 const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: "ap-southeast-2" };
+if (app.node.tryGetContext("provisionWithdrawalReservationTask") === "true") {
+  const task = new WithdrawalReservationTaskStack(app, `FoodtechWithdrawalReservationTask-${stage}`, { env }, stage);
+  Tags.of(task).add("Project", "foodtech");
+}
 if (app.node.tryGetContext("provisionSourceAccessProofTask") === "true") {
   const task = new SourceAccessProofTaskStack(app, `FoodtechSourceAccessProofTask-${stage}`, { env }, stage);
   Tags.of(task).add("Project", "foodtech");

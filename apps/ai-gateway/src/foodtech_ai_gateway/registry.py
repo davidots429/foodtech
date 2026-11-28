@@ -945,6 +945,9 @@ class DynamoRegistry:
             update = execution_update["Update"]
             update["ConditionExpression"] += " AND external_dispatch_protocol = :protocol AND external_dispatch_period = :period"
             update["ExpressionAttributeValues"].update(self._av({":protocol": "MARKER_V1", ":period": self.period}))
+            for action in [execution_update, *accounting]:
+                if "Update" in action:
+                    action["Update"]["ReturnValuesOnConditionCheckFailure"] = "NONE"
             self._settle_blocked_call(execution_id, tenant_id, execution_update, accounting, overage,
                                       withdrawal_lock=_withdrawal_lock)
             return False
