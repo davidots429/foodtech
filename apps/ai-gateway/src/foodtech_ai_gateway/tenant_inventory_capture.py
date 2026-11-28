@@ -5,9 +5,10 @@ boundary. A finished scan is not a snapshot, quiescence proof or deletion receip
 """
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 
-from .legacy_tenant_inventory import reconcile_reserved_page
+from .legacy_tenant_inventory import reconcile_reserved_page, scan_registry_partitions
 
 
 @dataclass(frozen=True)
@@ -16,8 +17,30 @@ class PartitionTarget:
 
 
 class TenantInventoryCapture:
-    def __init__(self, *, source_table, progress_store, cipher):
+    def __init__(self, *, source_table, progress_store, cipher, writer_fence=None):
+        if writer_fence is not None and writer_fence.store is not progress_store:
+            raise ValueError('AI inventory writer fence does not match progress storage')
         self.source_table, self.progress_store, self.cipher = source_table, progress_store, cipher
+        self.writer_fence = writer_fence
+
+    def _inventory_domain(self, subject, request_id):
+        if self.writer_fence is None:
+            return 'AI_INVENTORY'
+        fence = self.writer_fence.snapshot(subject=subject, request_id=request_id)
+        if fence is None:
+            raise ValueError('held writer fence required for AI inventory')
+        version, policy, digest = fence.registry_version, fence.policy_version, fence.verification_digest
+        if (type(version) is not int or not 1 <= version < 2**63 or not isinstance(policy, str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', policy)
+                or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)):
+            raise ValueError('invalid AI inventory writer fence')
+        # Distinct fence versions cannot resume each other's encrypted pages.
+        binding = hashlib.sha256(self._pack([version, policy, digest])).hexdigest()[:40].upper()
+        return f'AI_FENCED_{binding}'
+
+    def _require_same_domain(self, subject, request_id, domain):
+        if self._inventory_domain(subject, request_id) != domain:
+            raise ValueError('AI inventory writer fence changed')
 
     def _load(self, subject, request_id, domain):
         if not isinstance(getattr(self.source_table, 'table_arn', None), str) or \
@@ -65,10 +88,11 @@ class TenantInventoryCapture:
         return data
 
     @staticmethod
-    def _domain(number):
+    def _domain(number, head_domain):
         if type(number) is not int or not 1 <= number < 10**12:
             raise ValueError('invalid AI inventory page')
-        return f'AI_INVENTORY_PAGE_{number:012d}'
+        prefix = 'AI_INVENTORY_PAGE' if head_domain == 'AI_INVENTORY' else head_domain
+        return f'{prefix}_{number:012d}'
 
     def _page(self, entry):
         if not entry or entry.get('version') != 1 or entry.get('state') != 'IN_PROGRESS':
@@ -110,10 +134,10 @@ class TenantInventoryCapture:
             return {'anchor': next_cursor, 'power': previous['power'] * 2, 'length': 0}
         return {'anchor': previous['anchor'], 'power': previous['power'], 'length': length}
 
-    def _recover_cycle(self, subject, request_id, head):
+    def _recover_cycle(self, subject, request_id, head, head_domain):
         cursor, count, cycle, seen = None, 0, None, set()
         for number in range(1, head['pages'] + 1):
-            page = self._page(self._load(subject, request_id, self._domain(number)))
+            page = self._page(self._load(subject, request_id, self._domain(number, head_domain)))
             if page['start'] != cursor or page['next'] is None:
                 raise ValueError('invalid AI inventory page sequence')
             cycle = self._cycle(cycle, page['next'])
@@ -133,25 +157,31 @@ class TenantInventoryCapture:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('invalid AI inventory limit')
         scope = {'subject': subject, 'request_id': request_id}
-        head = self._head(self._load(subject, request_id, 'AI_INVENTORY'))
+        head_domain = self._inventory_domain(subject, request_id)
+        head = self._head(self._load(subject, request_id, head_domain))
         if head['complete']:
+            self._require_same_domain(subject, request_id, head_domain)
             return {'complete': True, 'pages': head['pages'], 'count': head['count']}
         number = head['pages'] + 1
-        domain = self._domain(number)
+        domain = self._domain(number, head_domain)
         previous_cycle = None
         if head['pages']:
-            previous = self._page(self._load(subject, request_id, self._domain(head['pages'])))
+            previous = self._page(self._load(subject, request_id, self._domain(head['pages'], head_domain)))
             if previous['next'] != head['cursor']:
                 raise ValueError('invalid AI inventory page sequence')
-            previous_cycle = previous['cycle'] if 'cycle' in previous else self._recover_cycle(subject, request_id, head)
+            previous_cycle = previous['cycle'] if 'cycle' in previous else self._recover_cycle(subject, request_id, head, head_domain)
             if previous_cycle is None:
                 raise ValueError('invalid AI inventory cycle state')
         entry = self._load(subject, request_id, domain)
         if entry is None:
-            found = reconcile_reserved_page(self.source_table, self.progress_store.client,
-                auth_table=self.progress_store.auth_table, registry_table=self.source_table.name,
-                deletion_registry_table=self.progress_store.registry_table,
-                tenant=subject, request_id=request_id, limit=min(limit, 20), checkpoint=head['cursor'])
+            scan_scope = {'tenant': subject, 'limit': min(limit, 20), 'checkpoint': head['cursor']}
+            if self.writer_fence is None:
+                found = reconcile_reserved_page(self.source_table, self.progress_store.client,
+                    auth_table=self.progress_store.auth_table, registry_table=self.source_table.name,
+                    deletion_registry_table=self.progress_store.registry_table, request_id=request_id, **scan_scope)
+            else:
+                found = scan_registry_partitions(self.source_table, **scan_scope)
+                self._require_same_domain(subject, request_id, head_domain)
             value = {'schema': 1, 'start': head['cursor'], 'next': found.checkpoint,
                      'partitions': list(found.partitions), 'cycle': self._cycle(previous_cycle, found.checkpoint)}
             raw = self._pack(value)
@@ -167,20 +197,23 @@ class TenantInventoryCapture:
             raise ValueError('invalid AI inventory cycle state')
         new_head = {'schema': 1, 'pages': number, 'count': head['count'] + len(value['partitions']),
                     'cursor': value['next'], 'complete': value['next'] is None}
-        self.progress_store.save_checkpoint(cipher=self.cipher, **scope, domain='AI_INVENTORY',
+        self._require_same_domain(subject, request_id, head_domain)
+        self.progress_store.save_checkpoint(cipher=self.cipher, **scope, domain=head_domain,
             expected_version=head['pages'], state='VERIFYING' if new_head['complete'] else 'IN_PROGRESS',
             checkpoint=self._pack(new_head))
+        self._require_same_domain(subject, request_id, head_domain)
         return {'complete': new_head['complete'], 'pages': number, 'count': new_head['count']}
 
     def partitions(self, *, subject, request_id):
         """Yield internal targets only after validating every encrypted page."""
-        head = self._head(self._load(subject, request_id, 'AI_INVENTORY'))
+        head_domain = self._inventory_domain(subject, request_id)
+        head = self._head(self._load(subject, request_id, head_domain))
         if not head['complete']:
             raise ValueError('AI inventory scan is not complete')
         # Verify the entire page chain before exposing even the first target.
         cursor, count, visited, partitions, hashes = None, 0, set(), set(), []
         for number in range(1, head['pages'] + 1):
-            entry = self._load(subject, request_id, self._domain(number))
+            entry = self._load(subject, request_id, self._domain(number, head_domain))
             value = self._page(entry)
             hashes.append(hashlib.sha256(entry['checkpoint']).digest())
             if value['start'] != cursor or (number < head['pages'] and value['next'] is None) or \
@@ -200,9 +233,10 @@ class TenantInventoryCapture:
             raise ValueError('invalid AI inventory count')
         # Re-read because exposing earlier pages before validating later ones is unsafe.
         for number in range(1, head['pages'] + 1):
-            entry = self._load(subject, request_id, self._domain(number))
+            entry = self._load(subject, request_id, self._domain(number, head_domain))
             if not entry or hashlib.sha256(entry['checkpoint']).digest() != hashes[number - 1]:
                 raise ValueError('AI inventory page changed')
             value = self._page(entry)
             for partition in value['partitions']:
+                self._require_same_domain(subject, request_id, head_domain)
                 yield PartitionTarget(partition)

@@ -37,6 +37,38 @@ class InventoryCaptureTests(unittest.TestCase):
         self.capture = TenantInventoryCapture(source_table=self.source, progress_store=self.progress, cipher=self.cipher)
         self.scope = {'subject': str(uuid4()), 'request_id': str(uuid4())}
 
+    def test_fenced_scan_restarts_in_a_new_scope_after_an_earlier_scan(self):
+        with patch('foodtech_ai_gateway.tenant_inventory_capture.reconcile_reserved_page',
+                   return_value=InventoryPage(('EXEC#old',), None, 1)):
+            self.capture.capture_page(**self.scope, limit=1)
+
+        fence = SimpleNamespace(store=self.progress, snapshot=Mock(return_value=SimpleNamespace(
+            registry_version=3, policy_version='withdrawal-7d-v1', verification_digest='a' * 64)))
+        fenced = TenantInventoryCapture(source_table=self.source, progress_store=self.progress,
+                                        cipher=self.cipher, writer_fence=fence)
+        with patch('foodtech_ai_gateway.tenant_inventory_capture.scan_registry_partitions',
+                   return_value=InventoryPage(('EXEC#current',), None, 1)) as scan:
+            self.assertTrue(fenced.capture_page(**self.scope, limit=1)['complete'])
+            scan.assert_called_once_with(self.source, tenant=self.scope['subject'], limit=1, checkpoint=None)
+        self.assertEqual([t.partition for t in fenced.partitions(**self.scope)], ['EXEC#current'])
+        self.assertEqual([t.partition for t in self.capture.partitions(**self.scope)], ['EXEC#old'])
+
+        fence.snapshot.return_value = SimpleNamespace(
+            registry_version=4, policy_version='withdrawal-7d-v1', verification_digest='b' * 64)
+        with self.assertRaisesRegex(ValueError, 'not complete'):
+            list(fenced.partitions(**self.scope))
+
+    def test_fence_loss_during_scan_rejects_the_page(self):
+        verified = SimpleNamespace(registry_version=3, policy_version='withdrawal-7d-v1', verification_digest='a' * 64)
+        fence = SimpleNamespace(store=self.progress, snapshot=Mock(side_effect=[verified, None]))
+        fenced = TenantInventoryCapture(source_table=self.source, progress_store=self.progress,
+                                        cipher=self.cipher, writer_fence=fence)
+        with patch('foodtech_ai_gateway.tenant_inventory_capture.scan_registry_partitions',
+                   return_value=InventoryPage(('EXEC#current',), None, 1)):
+            with self.assertRaisesRegex(ValueError, 'held writer fence'):
+                fenced.capture_page(**self.scope, limit=1)
+        self.assertFalse(self.progress.items)
+
     def test_source_cannot_be_deletion_registry(self):
         self.source.name='deletion-registry'
         with self.assertRaises(ValueError):self.capture.capture_page(**self.scope,limit=1)

@@ -6,9 +6,12 @@ Credential deletion and all-store/backup verification remain separate.
 """
 import json
 
+from .execution_quiescence import ExecutionQuiescence
+from .tenant_inventory_capture import TenantInventoryCapture
+
 
 class AiDeletionCoordinator:
-    def __init__(self, *, capture, worker, observer, credentials):
+    def __init__(self, *, capture, worker, observer, credentials, writer_fence=None):
         if worker.capture is not capture or observer.capture is not capture or credentials.capture is not capture or \
                 any(component.progress_store is not capture.progress_store or component.source_table is not capture.source_table
                     for component in (worker,observer,credentials)) or \
@@ -16,6 +19,11 @@ class AiDeletionCoordinator:
             raise ValueError('AI deletion dependencies do not match')
         self.capture,self.worker,self.observer,self.credentials=capture,worker,observer,credentials
         self.progress,self.cipher=capture.progress_store,capture.cipher
+        self.fenced_inventory = self.fenced_observer = None
+        if writer_fence is not None:
+            stores = {'source_table': capture.source_table, 'progress_store': self.progress, 'cipher': self.cipher}
+            self.fenced_inventory = TenantInventoryCapture(**stores, writer_fence=writer_fence)
+            self.fenced_observer = ExecutionQuiescence(**stores, capture=self.fenced_inventory)
 
     def step(self, *, subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:raise ValueError('invalid AI deletion limit')
@@ -36,6 +44,10 @@ class AiDeletionCoordinator:
                 raise ValueError('invalid AI coordinator checkpoint')
         phase=data['phase']
         if phase in {'QUIESCENCE','PARTITIONS','CREDENTIALS','VERIFYING'}:
+            if self.fenced_inventory is not None:
+                fence = self.fenced_inventory.writer_fence
+                if fence.held(subject=subject, request_id=request_id):
+                    return self._fenced_step(subject=subject, request_id=request_id, limit=limit)
             observation=self.observer.observe(subject=subject,request_id=request_id)
             if observation.get('observation') not in {'BLOCKED','CLEAR_OBSERVED'}:
                 raise ValueError('invalid execution observation')
@@ -48,3 +60,18 @@ class AiDeletionCoordinator:
         self.progress.save_checkpoint(cipher=self.cipher,**scope,expected_version=version,
             state='VERIFYING' if data['phase']=='VERIFYING' else 'IN_PROGRESS',checkpoint=raw)
         return {'phase':data['phase']}
+
+
+    def _fenced_step(self, *, subject, request_id, limit):
+        scope = {'subject': subject, 'request_id': request_id}
+        inventory = self.fenced_inventory
+        domain = inventory._inventory_domain(**scope)
+        result = inventory.capture_page(**scope, limit=limit)
+        status = {'phase': 'FENCED_INVENTORY', 'inventory_complete': result['complete']}
+        if result['complete']:
+            observation = self.fenced_observer.observe(**scope)['observation']
+            if observation not in {'BLOCKED', 'CLEAR_OBSERVED'}:
+                raise ValueError('invalid execution observation')
+            status['execution_blocked'] = observation == 'BLOCKED'
+        inventory._require_same_domain(**scope, domain=domain)
+        return status
