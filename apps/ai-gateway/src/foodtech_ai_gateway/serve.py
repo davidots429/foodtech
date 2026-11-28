@@ -5,6 +5,7 @@ import ssl
 
 import uvicorn
 
+from .claim_runtime import intake_factory
 from .main import app
 
 
@@ -18,6 +19,7 @@ def main() -> None:
         raise ValueError("AI registry table is required")
     if not os.getenv("FOODTECH_AUTH_TABLE"):
         raise ValueError("authentication table is required")
+    app.state.external_claim_intake_factory = intake_factory(os.environ)
     app.state.mtls_listener = True
     uvicorn.run(app, host=os.getenv("FOODTECH_GATEWAY_BIND_HOST", "127.0.0.1"),
                 port=int(os.getenv("FOODTECH_GATEWAY_PORT", "8443")),

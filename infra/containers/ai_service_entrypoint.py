@@ -27,6 +27,7 @@ def service_settings():
                 "FOODTECH_GATEWAY_BUSINESS_CA",
             ), strict=True)),
         ),
+        "ai-claim-worker": ("foodtech_ai_gateway.run_claim_worker", {}),
         "tonkatsu-gateway": (
             "foodtech_ai_gateway.serve_tonkatsu",
             tonkatsu_tls_paths("SERVER_CERT", "SERVER_KEY", "BROKER_CA", "BROKER_CERT"),
@@ -93,8 +94,9 @@ def main() -> None:
             raise ValueError(f"Invalid TLS material: {secret_name}")
         materials[path_name] = material
 
-    directory = tempfile.mkdtemp(prefix="foodtech-tls-")
-    os.chmod(directory, 0o700)
+    if materials:
+        directory = tempfile.mkdtemp(prefix="foodtech-tls-")
+        os.chmod(directory, 0o700)
     for path_name, material in materials.items():
         path = os.path.join(directory, path_name.lower())
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

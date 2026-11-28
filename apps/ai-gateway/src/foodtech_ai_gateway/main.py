@@ -417,9 +417,10 @@ async def external_confirm(request: Request, quote_id: str, body: ExternalConfir
     _internal(request)
     _external_enabled()
     service = _service(request)
-    intake = getattr(request.app.state, "external_claim_intake", None)
-    if intake is not None:
+    build_intake = getattr(request.app.state, "external_claim_intake_factory", None)
+    if build_intake is not None:
         try:
+            intake = build_intake(service.registry)
             result = await asyncio.to_thread(intake.confirm, registry=service.registry, tenant_id=body.tenant_id,
                                             auth_epoch=body.auth_epoch, quote_id=quote_id,
                                             notice_version=body.notice_version)
