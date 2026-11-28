@@ -235,6 +235,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechRecipeHistoryAccess-dev --strict --no-lookups -c provisionRecipeHistoryAccess=true --output /tmp/foodtech-recipe-history-cdk > /dev/null
           python3 ../../tests/config/check_recipe_history_access.py /tmp/foodtech-recipe-history-cdk/FoodtechRecipeHistoryAccess-dev.template.json 123456789012
+      - name: Check scoped S3 recovery roles
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechS3RecoveryAccess-dev --strict --no-lookups -c provisionS3RecoveryAccess=true -c s3RecoverySourceBucket=foodtech-synthetic-source -c s3RecoveryRestoredBucket=foodtech-synthetic-restore -c s3RecoveryObjectPrefix=sample/history/ --output /tmp/foodtech-s3-recovery-access-cdk > /dev/null
+          python3 ../../tests/config/check_s3_recovery_access.py /tmp/foodtech-s3-recovery-access-cdk/FoodtechS3RecoveryAccess-dev.template.json
       - name: Check source grant deletion capability boundary
         working-directory: infra/cdk
         run: |

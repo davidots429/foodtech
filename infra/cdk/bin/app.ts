@@ -19,6 +19,7 @@ import { RuntimeFoundationStack } from "./runtime-foundation.js";
 import { WithdrawalIdentityProbeStack, identityWorkerLogs } from "./withdrawal-identity-probe.js";
 
 import { StandardizationRuntimeStack, StandardizationExecutionAccessStack } from "./standardization-runtime.js";
+import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
 import { SourceGrantDeletionAccessStack } from "./source-grant-deletion-access.js";
 import { RecipeSourceAccessStack, RecipeSourceCatalogStack } from "./recipe-source-access.js";
 import { RecipeHistoryAccessStack } from "./recipe-history-access.js";
@@ -115,6 +116,12 @@ if (app.node.tryGetContext("provisionSourceGrantRuntime") === "true") {
   const runtime = new SourceGrantRuntimeStack(app, `FoodtechSourceGrantRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionS3RecoveryAccess") === "true") {
+  const access = new S3RecoveryAccessStack(app, `FoodtechS3RecoveryAccess-${stage}`, { env }, stage);
+  Tags.of(access).add("Project", "foodtech");
+  Tags.of(access).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionSourceGrantDeletionAccess") === "true") {
