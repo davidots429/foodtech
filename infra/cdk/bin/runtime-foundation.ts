@@ -5,6 +5,7 @@ import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
+import { deletionAuditObjectScope, deletionAuditPublisherRoleName } from "./deletion-audit-publisher-access.js";
 
 /** Development network and image destination only; never starts a workload. */
 export class RuntimeFoundationStack extends Stack {
@@ -40,6 +41,13 @@ export class RuntimeFoundationStack extends Stack {
     }
     if (recoveryMode === "isolated-replay" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
       throw new Error("S3 recovery networking requires the development project region");
+    }
+    const auditMode = this.node.tryGetContext("runtimeDeletionAuditMode") ?? "disabled";
+    if (auditMode !== "disabled" && auditMode !== "private-resume") {
+      throw new Error("runtimeDeletionAuditMode must be disabled or private-resume");
+    }
+    if (auditMode === "private-resume" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
+      throw new Error("deletion audit networking requires the development project region");
     }
     const zone = new CfnParameter(this, "AvailabilityZone", {
       type: "AWS::EC2::AvailabilityZone::Name",
@@ -111,6 +119,32 @@ export class RuntimeFoundationStack extends Stack {
       add("RecoveryReadVersions", ["s3:GetObjectVersion"], [`${sourceBucket}/${prefix}*`, `${restoreBucket}/${prefix}*`]);
       add("RecoveryRestoreObjects", ["s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObject"],
           [`${restoreBucket}/${prefix}*`]);
+    }
+
+    if (auditMode === "private-resume") {
+      const publisher = { "aws:PrincipalArn": `arn:aws:iam::${this.account}:role/${deletionAuditPublisherRoleName}` };
+      const principals = [new iam.AnyPrincipal()];
+      const table = `arn:aws:dynamodb:${this.region}:${this.account}:table/foodtech-audit-dispatch-dev`;
+      dynamo.addToPolicy(new iam.PolicyStatement({
+        sid: "DeletionAuditDispatch", principals,
+        actions: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+        resources: [table],
+        conditions: {
+          StringEquals: publisher,
+          "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["EVENT_AUDIT#DELETION#V1"] },
+          Null: { "dynamodb:LeadingKeys": "false" },
+        },
+      }));
+      const object = `arn:aws:s3:::foodtech-event-audit-${this.account}-dev/${deletionAuditObjectScope}`;
+      const ownedObject = { ...publisher, "aws:ResourceAccount": this.account };
+      s3.addToPolicy(new iam.PolicyStatement({
+        sid: "DeletionAuditRead", principals, actions: ["s3:GetObject"], resources: [object],
+        conditions: { StringEquals: ownedObject },
+      }));
+      s3.addToPolicy(new iam.PolicyStatement({
+        sid: "DeletionAuditAppend", principals, actions: ["s3:PutObject"], resources: [object],
+        conditions: { StringEquals: { ...ownedObject, "s3:if-none-match": "*", "s3:x-amz-server-side-encryption": "aws:kms" } },
+      }));
     }
 
     if (collectionMode === "private-rest-trial") {

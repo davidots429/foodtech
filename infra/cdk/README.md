@@ -537,3 +537,9 @@ uv run --package foodtech-business-api python -m foodtech_business_api.prompt_re
 `-c provisionDeletionAuditPublisherAccess=true`는 ECS용 감사 발행 역할과 동일 정책을 사용하는 권한 경계를 합성한다. 검토된 감사 버킷 키, 조정 표 키, S3·DynamoDB Gateway Endpoint ID를 파라미터로 입력한다. 역할은 감사 객체 위치의 현재 버전을 읽고 `If-None-Match: *`와 지정 키를 사용하는 조건부 쓰기를 할 수 있다. 조정 표에서는 `EVENT_AUDIT#DELETION#V1`의 강한 일관성 읽기 및 트랜잭션 내 쓰기만 사용한다. 설정할 때 두 엔드포인트의 정책·라우팅과 S3 버킷 정책에 들어갈 엔드포인트 ID를 실제 값과 대조한다. [S3 조건부 쓰기 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html) [DynamoDB 트랜잭션 권한](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 
 버킷을 발행에 연결하려면 별도로 `-c eventAuditPublisherAccess=true -c eventAuditPublisherS3Endpoint=<vpce-id>`를 지정한다. 이때 변경되는 자원은 기존 버킷 정책이며 목록과 삭제, Governance 우회, 보존 설정 변경은 계속 거부된다. 발행 Task 정의, ECS 실행 역할, 네트워크 및 실제 역할 허용·거부 검증은 배포 검토에서 확인한다.
+
+### 감사 발행 재개 Task
+
+`-c provisionDeletionAuditResumeTask=true -c deletionAuditMaintenanceImage=<maintenance-image@sha256:digest>`는 개발 재개 Task와 전용 이미지·로그 실행 역할을 합성한다. Audit 버킷 키 ARN을 파라미터로 지정한다. 운영자가 승인한 사설 Fargate Task에서 작업자가 예약된 명령 한 건을 120초 한도로 재개하고 건수만 출력한다. 새 삭제 완료 증적의 생성·발행 예약은 삭제 완료 처리 경로의 책임이다.
+
+실행 검토에서 명시한 이미지가 새 작업자 모듈을 포함하는지 확인한다. 사설 서브넷에서는 지정 S3·DynamoDB Gateway Endpoint와 지역 STS, ECR 및 CloudWatch Logs 경로가 필요하다. Task 정의에는 네트워크·서비스·스케줄러가 포함되지 않는다. 기존 개발 네트워크의 `-c runtimeDeletionAuditMode=private-resume`를 지정하면 지정된 발행 역할의 DynamoDB 단일 파티션과 S3 감사 객체 접근을 기존 Gateway Endpoint 정책에 추가한다. ECR 이미지 계층 경계와 다른 작업자의 규칙은 그대로 적용된다.
