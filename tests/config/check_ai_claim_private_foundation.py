@@ -70,7 +70,7 @@ def verify(template, account):
         "CredentialVaultKeyArn": {"kms:Decrypt"},
     }
     secret, = endpoints["secretsmanager"]["PolicyDocument"]["Statement"]
-    assert secret["Resource"] == {"Ref": "IntakeTlsMaterialArn"}
+    assert secret["Resource"] == [{"Ref": "IntakeTlsMaterialArn"}, {"Ref": "BusinessTlsMaterialArn"}]
     pattern = template["Parameters"]["IntakeTlsMaterialArn"]["AllowedPattern"]
     secret_name = f"arn:aws:secretsmanager:{region}:{account}:secret:foodtech/ai-claim-intake-dev/tls-A1b2c3"
     assert re.fullmatch(pattern, secret_name) and not re.fullmatch(pattern, secret_name + "-other")

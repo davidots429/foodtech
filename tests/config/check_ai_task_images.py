@@ -32,8 +32,11 @@ def synth(output, changes):
 
 
 def check_claim_intake(output):
-    secret = 'arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:synthetic-intake-cccccc'
-    changes = {'provisionAiClaimIntakeTask': 'true', 'claimIntakeTlsSecretArn': secret}
+    secret = 'arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:foodtech/ai-claim-intake-dev/tls-cccccc'
+    kms = 'arn:aws:kms:ap-southeast-2:123456789012:key/11111111-1111-1111-1111-111111111111'
+    version = '11111111-1111-4111-8111-111111111111'
+    changes = {'provisionAiClaimIntakeTask': 'true', 'claimIntakeTlsSecretArn': secret,
+               'claimIntakeTlsKeyArn': kms, 'claimIntakeTlsVersion': version}
     result = synth(output, changes)
     assert result.returncode == 0, result.stderr
     template = json.loads((output / 'FoodtechAiServiceTasks-dev.template.json').read_text())
@@ -55,7 +58,15 @@ def check_claim_intake(output):
     assert values['FOODTECH_AI_CLAIM_PSEUDONYM_KEY_ARN'] == {'Ref': 'ClaimIntakePseudonymKeyArn'}
     assert 'FOODTECH_CREDENTIAL_VAULT_TABLE' not in values and 'FOODTECH_CREDENTIAL_KMS_KEY_ARNS' not in values
     assert intake['ContainerDefinitions'][0]['Image'] == gateway['ContainerDefinitions'][0]['Image']
-    assert all(item['ValueFrom'].startswith(secret + ':') for item in intake['ContainerDefinitions'][0]['Secrets'])
+    assert {item['ValueFrom'] for item in intake['ContainerDefinitions'][0]['Secrets']} == {
+        f'{secret}:{key}::{version}' for key in ('server_cert_pem', 'server_key_pem', 'business_ca_pem')}
+    execution_role, _ = intake['ExecutionRoleArn']['Fn::GetAtt']
+    decryption, = [statement for resource in template['Resources'].values()
+                   if resource['Type'] == 'AWS::IAM::Policy' and {'Ref': execution_role} in resource['Properties']['Roles']
+                   for statement in resource['Properties']['PolicyDocument']['Statement'] if statement['Action'] == 'kms:Decrypt']
+    assert decryption['Resource'] == kms
+    assert decryption['Condition']['StringEquals'] == {
+        'kms:ViaService': 'secretsmanager.ap-southeast-2.amazonaws.com', 'kms:EncryptionContext:SecretARN': secret}
     role_id, _ = intake['TaskRoleArn']['Fn::GetAtt']
     policy, = [r['Properties']['PolicyDocument']['Statement'] for r in template['Resources'].values()
                if r['Type'] == 'AWS::IAM::Policy' and {'Ref': role_id} in r['Properties']['Roles']]
@@ -67,6 +78,8 @@ def check_claim_intake(output):
     assert not any(item['Type'] in {'AWS::ECS::Service', 'AWS::Events::Rule'} for item in template['Resources'].values())
     result = synth(output / 'tls-reuse', {**changes, 'claimIntakeTlsSecretArn': CONTEXT['gatewayTlsSecretArn']})
     assert result.returncode != 0 and 'separate TLS material' in result.stderr
+    result = synth(output / 'unversioned-intake', {**changes, 'claimIntakeTlsVersion': 'AWSCURRENT'})
+    assert result.returncode != 0 and 'exact version' in result.stderr
 
 
 def main():

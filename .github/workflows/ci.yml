@@ -331,6 +331,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimQueue-dev --strict --no-lookups -c provisionAiClaimQueue=true --output /tmp/foodtech-ai-claim-queue-cdk > /dev/null
           python3 ../../tests/config/check_ai_claim_queue.py /tmp/foodtech-ai-claim-queue-cdk/FoodtechAiClaimQueue-dev.template.json
+      - name: Check separate TLS stores for AI claim intake
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimIntakeTls-dev --strict --no-lookups -c provisionAiClaimIntakeTls=true --output /tmp/foodtech-ai-claim-intake-tls > /dev/null
+          python3 ../../tests/config/check_ai_claim_intake_tls.py /tmp/foodtech-ai-claim-intake-tls/FoodtechAiClaimIntakeTls-dev.template.json 123456789012
       - name: Check isolated AWS endpoints for AI claim intake
         working-directory: infra/cdk
         run: |
@@ -512,6 +517,7 @@ jobs:
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_mock_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_tonkatsu_trial_tls*.py' -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config -p test_ai_claim_intake_tls.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_trial_preflight.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_worker_policy_update.py -v
       - run: uv run --no-sync python -c "from foodtech_business_api.main import app as business; from foodtech_ai_gateway.main import app as gateway; assert business.title and gateway.title"

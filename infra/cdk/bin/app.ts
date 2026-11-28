@@ -53,6 +53,7 @@ import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
 import { AiClaimPrivateFoundationStack } from "./ai-claim-private-foundation.js";
+import { AiClaimIntakeTlsStack, claimIntakeTlsName } from "./ai-claim-intake-tls.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
@@ -69,6 +70,11 @@ const app = new App();
 const stage = app.node.tryGetContext("stage") ?? "dev";
 if (!/^[a-z0-9-]+$/.test(stage)) throw new Error("stage must be lowercase letters, numbers or hyphens");
 const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: "ap-southeast-2" };
+if (app.node.tryGetContext("provisionAiClaimIntakeTls") === "true") {
+  const tls = new AiClaimIntakeTlsStack(app, `FoodtechAiClaimIntakeTls-${stage}`, { env, terminationProtection: true }, stage);
+  Tags.of(tls).add("Project", "foodtech");
+  Tags.of(tls).add("Environment", stage);
+}
 if (app.node.tryGetContext("provisionAiClaimPrivateFoundation") === "true") {
   const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage);
   Tags.of(foundation).add("Project", "foodtech");
@@ -1187,7 +1193,7 @@ class AiServiceTasksStack extends Stack {
     const registrationTls = tlsSecret("registrationTlsSecretArn");
     const gatewayTls = tlsSecret("gatewayTlsSecretArn");
     const definition = (name: string, role: iam.IRole, memory: number, secret: secretsmanager.ISecret,
-                        family?: string) => {
+                        family?: string, tlsVersion?: string) => {
       const task = new ecs.FargateTaskDefinition(this, `${name}Task`, {
         cpu: 512, memoryLimitMiB: memory, taskRole: role, family,
         runtimePlatform: { operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
@@ -1202,10 +1208,13 @@ class AiServiceTasksStack extends Stack {
         retention: logs.RetentionDays.ONE_WEEK,
         removalPolicy: RemovalPolicy.RETAIN,
       });
+      const field = (name: string) => tlsVersion
+        ? ecs.Secret.fromSecretsManagerVersion(secret, { versionId: tlsVersion }, name)
+        : ecs.Secret.fromSecretsManager(secret, name);
       const tlsSecrets = {
-        FOODTECH_TLS_SERVER_CERT_PEM: ecs.Secret.fromSecretsManager(secret, "server_cert_pem"),
-        FOODTECH_TLS_SERVER_KEY_PEM: ecs.Secret.fromSecretsManager(secret, "server_key_pem"),
-        FOODTECH_TLS_BUSINESS_CA_PEM: ecs.Secret.fromSecretsManager(secret, "business_ca_pem"),
+        FOODTECH_TLS_SERVER_CERT_PEM: field("server_cert_pem"),
+        FOODTECH_TLS_SERVER_KEY_PEM: field("server_key_pem"),
+        FOODTECH_TLS_BUSINESS_CA_PEM: field("business_ca_pem"),
       };
       return { task, logGroup, tlsSecrets };
     };
@@ -1259,9 +1268,19 @@ class AiServiceTasksStack extends Stack {
           required("claimIntakeTlsSecretArn") === required("registrationTlsSecretArn")) {
         throw new Error("Claim intake requires separate TLS material");
       }
+      const tlsArn = required("claimIntakeTlsSecretArn");
+      const tlsKey = required("claimIntakeTlsKeyArn");
+      const tlsVersion = required("claimIntakeTlsVersion");
+      const base = `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${claimIntakeTlsName}`;
+      const keyPattern = new RegExp(`^arn:aws:kms:${this.region}:${this.account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`);
+      const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+      if (!tlsArn.startsWith(base + "-") || !/^[A-Za-z0-9]{6}$/.test(tlsArn.slice(base.length + 1))
+          || !keyPattern.test(tlsKey) || !uuid.test(tlsVersion)) {
+        throw new Error("Claim intake requires the reviewed TLS Secret, KMS key and exact version");
+      }
       const claimTls = tlsSecret("claimIntakeTlsSecretArn");
       const claim = aiClaimIntake(this, stage);
-      const intake = definition("AiClaimIntake", claim.role, 1024, claimTls, "foodtech-ai-claim-intake-dev");
+      const intake = definition("AiClaimIntake", claim.role, 1024, claimTls, "foodtech-ai-claim-intake-dev", tlsVersion);
       intake.task.addContainer("App", {
         image: gatewayImage,
         essential: true,
@@ -1276,6 +1295,12 @@ class AiServiceTasksStack extends Stack {
           interval: Duration.seconds(15), timeout: Duration.seconds(5), retries: 3, startPeriod: Duration.seconds(45),
         },
       });
+      intake.task.executionRole!.addToPrincipalPolicy(new iam.PolicyStatement({
+        actions: ["kms:Decrypt"], resources: [tlsKey], conditions: { StringEquals: {
+          "kms:ViaService": `secretsmanager.${this.region}.amazonaws.com`,
+          "kms:EncryptionContext:SecretARN": tlsArn,
+        } },
+      }));
       claimTls.grantRead(intake.task.executionRole!);
       new CfnOutput(this, "AiClaimIntakeTaskArn", { value: intake.task.taskDefinitionArn });
     }

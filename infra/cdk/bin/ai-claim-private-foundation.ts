@@ -3,6 +3,7 @@ import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
+import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 
 export class AiClaimPrivateFoundationStack extends Stack {
   override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
@@ -24,9 +25,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const key = (name: string) => parameter(name,
       `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`, "Reviewed KMS key ARN");
     const envelope = key("ClaimEnvelopeKeyArn"), pseudonym = key("ClaimPseudonymKeyArn"), vault = key("CredentialVaultKeyArn");
-    const secret = parameter("IntakeTlsMaterialArn",
-      `^arn:aws:secretsmanager:${region}:${account}:secret:foodtech/ai-claim-intake-dev/tls-[a-zA-Z0-9]{6}$`,
-      "Reviewed separate Secrets Manager TLS material for AI claim intake");
+    const tls = (name: string, path: string) => parameter(name,
+      `^arn:aws:secretsmanager:${region}:${account}:secret:${path}-[a-zA-Z0-9]{6}$`,
+      "Reviewed complete Secrets Manager TLS ARN for this peer");
+    const intakeTls = tls("IntakeTlsMaterialArn", claimIntakeTlsName);
+    const businessTls = tls("BusinessTlsMaterialArn", claimBusinessTlsName);
     new CfnRule(this, "DistinctNetworkInputs", { assertions: [
       { assert: Fn.conditionNot(Fn.conditionEquals(s3Prefix, dynamoPrefix)),
         assertDescription: "Use the separate AWS-managed S3 and DynamoDB prefix lists" },
@@ -89,7 +92,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
     ]);
     endpoint("Secrets", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER, [
-      allow(["secretsmanager:GetSecretValue"], [secret]),
+      allow(["secretsmanager:GetSecretValue"], [intakeTls, businessTls]),
     ]);
     endpoint("Kms", ec2.InterfaceVpcEndpointAwsService.KMS, [
       allow(["kms:GenerateMac"], [pseudonym]),
