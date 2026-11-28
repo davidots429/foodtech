@@ -23,6 +23,7 @@ import { S3RecoveryIsolationStack } from "./s3-recovery-isolation.js";
 import { PromptStorageStack } from "./prompt-storage.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
+import { BillingLedgerStorageStack } from "./billing-ledger-storage.js";
 import { SourceGrantDeletionAccessStack } from "./source-grant-deletion-access.js";
 import { RecipeSourceAccessStack, RecipeSourceCatalogStack } from "./recipe-source-access.js";
 import { RecipeHistoryAccessStack } from "./recipe-history-access.js";
@@ -145,6 +146,14 @@ if (app.node.tryGetContext("provisionS3RecoveryAccess") === "true") {
   const access = new S3RecoveryAccessStack(app, `FoodtechS3RecoveryAccess-${stage}`, { env }, stage);
   Tags.of(access).add("Project", "foodtech");
   Tags.of(access).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionBillingLedgerStorage") === "true") {
+  const ledger = new BillingLedgerStorageStack(
+    app, `FoodtechBillingLedgerStorage-${stage}`, { env, terminationProtection: true }, stage,
+  );
+  Tags.of(ledger).add("Project", "foodtech");
+  Tags.of(ledger).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionSourceGrantDeletionAccess") === "true") {
