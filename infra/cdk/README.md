@@ -62,6 +62,20 @@ Vault의 등록기·Gateway 기본 정책은 인증 표의 `USER#*` 조건 검�
 이 구성은 저장소 정의에 한정되며 아직 배포되지 않았다. 각 사용자에 대한 IAM/STS 신뢰 경계, Vault·Capsule 조회 및 Registry 암호화 전용 역할과 JIT 복호화 역할, Capsule 사용자별 DEK와 감사, Gateway Endpoint와 삭제·복원 절차는 제공하지 않는다. KMS 기본 키 정책은 계정 IAM 위임을 허용하므로 실제 권한 분리는 후속 정책 설계·실제 역할 검증이 필요하다. 합성 검사는 `CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechPrivacyStorage-dev --strict -c provisionPrivacyStorage=true --output /tmp/foodtech-privacy-cdk`를 `infra/cdk`에서 실행한 뒤 `python3 tests/config/check_privacy_storage.py /tmp/foodtech-privacy-cdk/FoodtechPrivacyStorage-dev.template.json`으로 확인한다. 배포 시 별도 비용과 삭제 보호·RETAIN 자원 정리가 필요하며, 합성 성공을 배포 승인이나 보안 검증으로 취급하지 않는다.
 
 개인정보 스택에는 삭제 진행 체크포인트용 별도 DynamoDB 테이블과 테이블 저장 암호화 키, 체크포인트 봉투 암호화용 별도 KMS 키도 정의한다. 테이블은 다른 개인정보 테이블과 같은 On-demand·7일 PITR·삭제 보호·RETAIN을 적용한다. 이 정의는 역할 부여나 실제 배포를 포함하지 않으며 진행 기록의 보존·복원 절차와 전용 역할 검증은 남아 있다.
+
+### 복구세트의 공통 복원점 점검
+
+격리와 쓰기 정지를 별도로 확인한 뒤 검토한 개발용 복구세트 manifest를 사용한다.
+
+```sh
+uv run --package foodtech-business-api python -m foodtech_business_api.recovery_store_preflight reviewed-restore.json
+```
+
+manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`은 초 단위 UTC(`YYYY-MM-DDTHH:MM:SSZ`)다. `tables`에는 `identity_vault`, `link_capsule`, `billing_ledger`와 관련 테이블별 `source_arn`·`restored_arn`을 둔다. 개발 원천의 `-dev`를 `-restore-<recovery_id>`로 바꾼 같은 계정의 별도 테이블을 지정한다. `billing_ledger`는 검토한 원장 저장소에 연결한다. 삭제 재적용에는 현행 Deletion Registry 또는 독립 보호본을 사용한다.
+
+`s3`에는 서로 다른 `foodtech-…-dev` 형식의 `source_bucket`과 `restored_bucket`, `prefix` 및 이전 복원에서 확인한 `versions` 배열을 둔다. 각 버전 매핑은 `key`, `source_version_id`, `restored_version_id`를 포함한다. 호출자는 현재 계정의 검토된 읽기 전용 세션을 사용하며 해당 테이블 메타데이터, S3 버전 목록과 대상 버전 조회에 필요한 권한만 사용한다.
+
+결과는 각 테이블의 원천·복원점, S3 버전·삭제 마커와 객체 바이트 일치 여부를 묶어 확인하고 건수와 복원점만 출력한다. 애플리케이션 참조 무결성, Deletion Registry 재적용과 각 저장소 잔존 검증은 별도의 복구 승인 증거다.
 수집 격리 버킷은 `FoodtechMinimalDataFlow-dev`에 S3 관리형 암호화·공개 차단·TLS 강제·RETAIN으로 정의하고 `IngestionDlqBucketName`으로 출력한다. 이 정의는 아직 배포되지 않았다.
 
 수집 어댑터 Task 역할은 데이터 흐름 테이블의 조회·기록, `STREAM#` 파티션의 순서 복구 항목 삭제, Ordered FIFO 전송과 격리 버킷 `ingestion/` 객체 저장 권한을 갖도록 정의한다. CDK 합성과 합성 정책의 허용·거부 시뮬레이션만 확인했으며 아직 배포되지 않았다. 실제 ECS 실행 및 조직 정책 검증도 남았다.
