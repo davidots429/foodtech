@@ -1,0 +1,138 @@
+import { CfnOutput, CfnParameter, CfnRule, Fn, Stack, StackProps, Token } from "aws-cdk-lib";
+import * as ec2 from "aws-cdk-lib/aws-ec2";
+import * as ecs from "aws-cdk-lib/aws-ecs";
+import * as iam from "aws-cdk-lib/aws-iam";
+import { Construct } from "constructs";
+import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
+
+export class AiClaimPrivateFoundationStack extends Stack {
+  override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
+
+  constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+    super(scope, id, props);
+    const { account, region } = this;
+    if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
+      throw new Error("AI claim private foundation requires dev and an explicit regional account");
+    }
+    new CfnParameter(this, "AvailabilityZone", {
+      type: "AWS::EC2::AvailabilityZone::Name", allowedPattern: "^ap-southeast-2[a-z]$",
+    });
+    const parameter = (name: string, allowedPattern: string, description: string) =>
+      new CfnParameter(this, name, { type: "String", allowedPattern, description }).valueAsString;
+    const prefix = (name: string) => parameter(`${name}PrefixListId`, "^pl-(?:[a-f0-9]{8}|[a-f0-9]{17})$",
+      `AWS-managed regional ${name} prefix list`);
+    const s3Prefix = prefix("S3"), dynamoPrefix = prefix("DynamoDb");
+    const key = (name: string) => parameter(name,
+      `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`, "Reviewed KMS key ARN");
+    const envelope = key("ClaimEnvelopeKeyArn"), pseudonym = key("ClaimPseudonymKeyArn"), vault = key("CredentialVaultKeyArn");
+    const tls = (name: string, path: string) => parameter(name,
+      `^arn:aws:secretsmanager:${region}:${account}:secret:${path}-[a-zA-Z0-9]{6}$`,
+      "Reviewed complete Secrets Manager TLS ARN for this peer");
+    const intakeTls = tls("IntakeTlsMaterialArn", claimIntakeTlsName);
+    const businessTls = tls("BusinessTlsMaterialArn", claimBusinessTlsName);
+    new CfnRule(this, "DistinctNetworkInputs", { assertions: [
+      { assert: Fn.conditionNot(Fn.conditionEquals(s3Prefix, dynamoPrefix)),
+        assertDescription: "Use the separate AWS-managed S3 and DynamoDB prefix lists" },
+      ...[[envelope, pseudonym], [envelope, vault], [pseudonym, vault]].map(([left, right]) => ({
+        assert: Fn.conditionNot(Fn.conditionEquals(left, right)),
+        assertDescription: "Claim envelope, pseudonym and credential Vault keys must differ",
+      })),
+    ] });
+    const vpc = new ec2.Vpc(this, "Vpc", {
+      ipAddresses: ec2.IpAddresses.cidr("10.45.0.0/24"),
+      availabilityZones: this.availabilityZones,
+      natGateways: 0,
+      enableDnsSupport: true,
+      enableDnsHostnames: true,
+      subnetConfiguration: [{ name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 }],
+    });
+    const privateSubnet = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
+    const group = (name: string, description: string) => {
+      const resource = new ec2.CfnSecurityGroup(this, name, {
+        vpcId: vpc.vpcId, groupDescription: description,
+        // Inhibit EC2's default wildcard egress while keeping peer rules separate.
+        securityGroupEgress: [{ ipProtocol: "icmp", fromPort: 252, toPort: 86,
+          cidrIp: "255.255.255.255/32", description: "Suppress default wildcard egress" }],
+      });
+      return ec2.SecurityGroup.fromSecurityGroupId(this, `${name}Rules`, resource.attrGroupId, {
+        allowAllOutbound: false, mutable: true,
+      });
+    };
+    const business = group("BusinessApi", "Private Business API client for the AI intake service");
+    const maintenance = group("Maintenance", "Isolated AI claim expiry sweep and approved AWS metadata probes");
+    const endpoints = group("Endpoints", "Private AWS APIs for the AI claim trial");
+    for (const client of [business, maintenance]) {
+      client.addEgressRule(endpoints, ec2.Port.tcp(443), "Private AWS API traffic");
+      endpoints.addIngressRule(client, ec2.Port.tcp(443), "Specific trial task group");
+      client.addEgressRule(ec2.Peer.prefixList(s3Prefix), ec2.Port.tcp(443), "Private ECR image layer route");
+      client.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+    }
+
+    const allow = (actions: string[], resources: string[]) => new iam.PolicyStatement({
+      principals: [new iam.AnyPrincipal()], actions, resources,
+      conditions: { StringEquals: { "aws:PrincipalAccount": account } },
+    });
+    const endpoint = (name: string, service: ec2.InterfaceVpcEndpointService, policy: iam.PolicyStatement[]) => {
+      const result = vpc.addInterfaceEndpoint(name, {
+        service, open: false, privateDnsEnabled: true, securityGroups: [endpoints], subnets: privateSubnet,
+      });
+      for (const item of policy) result.addToPolicy(item);
+    };
+    const repositories = ["ai-gateway", "business-api"].map(name =>
+      `arn:aws:ecr:${region}:${account}:repository/foodtech/${name}`);
+    const pull = allow(["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"], repositories);
+    endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [allow(["ecr:GetAuthorizationToken"], ["*"]), pull]);
+    endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull]);
+    const streams = [
+      "aiclaimintake:log-stream:app/App/*", "ai-claim-sweep:log-stream:sweep/claims/*",
+      "ai-claim-worker:log-stream:worker/claim/*",
+      "claim-business-api:log-stream:app/business/*",
+    ].map(path => `arn:aws:logs:${region}:${account}:log-group:/foodtech/dev/${path}`);
+    endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
+      allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
+    ]);
+    endpoint("Secrets", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER, [
+      allow(["secretsmanager:GetSecretValue"], [intakeTls, businessTls]),
+    ]);
+    endpoint("Kms", ec2.InterfaceVpcEndpointAwsService.KMS, [
+      allow(["kms:GenerateMac"], [pseudonym]),
+      allow(["kms:GenerateDataKey", "kms:Decrypt"], [envelope]),
+      allow(["kms:Decrypt"], [vault]),
+    ]);
+    endpoint("Sqs", ec2.InterfaceVpcEndpointAwsService.SQS, [
+      allow(["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage"],
+        [`arn:aws:sqs:${region}:${account}:foodtech-ai-claims-dev`]),
+    ]);
+
+    const s3 = vpc.addGatewayEndpoint("ImageLayers", {
+      service: ec2.GatewayVpcEndpointAwsService.S3, subnets: [privateSubnet],
+    });
+    s3.addToPolicy(new iam.PolicyStatement({
+      principals: [new iam.AnyPrincipal()], actions: ["s3:GetObject"],
+      resources: [`arn:aws:s3:::prod-${region}-starport-layer-bucket/*`],
+    }));
+    const dynamo = vpc.addGatewayEndpoint("ClaimTables", {
+      service: ec2.GatewayVpcEndpointAwsService.DYNAMODB, subnets: [privateSubnet],
+    });
+    const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/foodtech-${name}-dev`;
+    dynamo.addToPolicy(allow(
+      ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"],
+      ["auth-sessions", "ai-execution-registry", "ai-claims"].map(table),
+    ));
+    dynamo.addToPolicy(allow(["dynamodb:GetItem"], [table("ai-credential-vault")]));
+    dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
+
+    const cluster = new ecs.CfnCluster(this, "Cluster", {
+      clusterName: "foodtech-ai-claim-private-dev", clusterSettings: [{ name: "containerInsights", value: "disabled" }],
+    });
+    const outputs = {
+      VpcId: vpc.vpcId, IntakeSubnetId: vpc.isolatedSubnets[0].subnetId, ClusterArn: cluster.attrArn,
+      BusinessApiSecurityGroupId: business.securityGroupId, EndpointSecurityGroupId: endpoints.securityGroupId,
+      MaintenanceSecurityGroupId: maintenance.securityGroupId,
+      S3GatewayPrefixListId: s3Prefix, DynamoDbGatewayPrefixListId: dynamoPrefix,
+    };
+    for (const [name, value] of Object.entries(outputs)) new CfnOutput(this, name, { value });
+    this.templateOptions.description = "Isolated development VPC for external AI claim intake and expiry verification";
+    this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
+  }
+}

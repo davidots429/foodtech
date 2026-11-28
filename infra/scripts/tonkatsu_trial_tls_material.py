@@ -186,6 +186,11 @@ def verify_bundles(business_api, broker, gateway, inference=None, *,
         lanes += ((inference["inference_client_ca_pem"], inference_host, _INFERENCE_CLIENT_ID,
                    inference["inference_server_cert_pem"], inference["inference_server_key_pem"],
                    gateway["inference_client_cert_pem"], gateway["inference_client_key_pem"]),)
+    return verify_tls_lanes(lanes)
+
+
+def verify_tls_lanes(lanes):
+    """Verify the certificate, identity and key boundaries of each private lane."""
     now = datetime.now(timezone.utc)
     bounds, public_keys, pins = set(), set(), []
     for ca_pem, host, uri, server_pem, server_key, client_pem, client_key in lanes:
