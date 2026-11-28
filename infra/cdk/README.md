@@ -518,6 +518,12 @@ uv run --package foodtech-business-api python -m foodtech_business_api.prompt_re
 
 객체 저장 시각으로 90일을 대조한다. 비현재 버전의 7일 판정에는 남아 있는 후속 버전 또는 삭제 마커의 시각을 사용한다. 후속 버전이 이미 삭제됐거나 시각이 겹쳐 만료 여부를 확정할 수 있는 근거가 부족하면 미확정 건수로 표시한다. 최신 마커만 남은 키와 목록의 페이지 누락·중복도 확인한다. 종료 코드 0은 조회 범위에서 만료·미확정 잔존을 발견하지 않은 경우, 2는 이를 발견한 경우, 1은 조회나 목록 검증에 실패한 경우다. 실제 삭제·감사 저장·재검증은 별도 실행 경계에서 수행한다. [S3 버전 만료 계산](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 
+### 승인된 만료 버전 정리
+
+`foodtech_business_api.prompt_retention_sweeper`는 잔존 검사와 같은 판정으로 전체 인벤토리를 읽고, 승인된 관찰·삭제 건수 한도 내에서 버전별 계획을 만든다. 실행 전 인벤토리를 다시 대조하고, 역사 버전이 남아 있는 동안 현재 버전 또는 현재 삭제 마커를 제거하지 않는다. 삭제는 정확한 버전 ID로 수행하며, 마지막에 대상 부재와 보존 대상 일치를 확인한다. 연관 버전의 나이를 확인할 수 없는 경우는 잔존 검사 결과에 남긴다. [S3 버전 삭제](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html)
+
+실행자는 검토된 접두사의 다른 쓰기·삭제를 차단할 수 있는 전용 권한 범위를 확보해야 한다. 실행 역할, 승인된 삭제 작업의 기록 및 Event Audit 연계는 별도 배포 검토에 포함한다.
+
 ## 개발 Event Audit 저장소
 
 합성 시 `-c provisionEventAuditStorage=true -c eventAuditRetentionDays=<일수>`를 지정하면 명시적 개발 계정의 `FoodtechEventAuditStorage-dev`를 합성한다. 전용 버킷 `foodtech-event-audit-<account>-dev`에 버전 관리·Governance Object Lock·TLS·공개 접근 차단·회전되는 전용 KMS 키를 적용한다. 스택 종료 보호를 사용하고 버킷·정책·키는 보존한다.
