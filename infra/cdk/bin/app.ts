@@ -50,6 +50,7 @@ import { CombiExecutionReadProbeStack } from "./combi-execution-probe.js";
 import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
+import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
 import { CollectionPublishingStack } from "./collection-publishing.js";
@@ -1234,6 +1235,26 @@ class AiServiceTasksStack extends Stack {
       portMappings: [{ containerPort: 8443, protocol: ecs.Protocol.TCP }],
     });
     gatewayTls.grantRead(gateway.task.executionRole!);
+    if (app.node.tryGetContext("provisionAiClaimIntakeTask") === "true") {
+      if (required("claimIntakeTlsSecretArn") === required("gatewayTlsSecretArn") ||
+          required("claimIntakeTlsSecretArn") === required("registrationTlsSecretArn")) {
+        throw new Error("Claim intake requires separate TLS material");
+      }
+      const claimTls = tlsSecret("claimIntakeTlsSecretArn");
+      const claim = aiClaimIntake(this, stage);
+      const intake = definition("AiClaimIntake", claim.role, 1024, claimTls);
+      intake.task.addContainer("App", {
+        image: gatewayImage,
+        essential: true,
+        user: "10001",
+        environment: claim.settings,
+        secrets: intake.tlsSecrets,
+        logging: ecs.LogDrivers.awsLogs({ streamPrefix: "app", logGroup: intake.logGroup }),
+        portMappings: [{ containerPort: 8443, protocol: ecs.Protocol.TCP }],
+      });
+      claimTls.grantRead(intake.task.executionRole!);
+      new CfnOutput(this, "AiClaimIntakeTaskArn", { value: intake.task.taskDefinitionArn });
+    }
     new CfnOutput(this, "CredentialRegistrationTaskArn", { value: registration.task.taskDefinitionArn });
     new CfnOutput(this, "AiGatewayTaskArn", { value: gateway.task.taskDefinitionArn });
   }
@@ -1431,6 +1452,10 @@ if (app.node.tryGetContext("provisionTierRequests") === "true") {
 if (app.node.tryGetContext("provisionAiExecutionRegistry") === "true") {
   const registry = new AiExecutionRegistryStack(app, `FoodtechAiExecutionRegistry-${stage}`, { env });
   Tags.of(registry).add("Project", "foodtech");
+}
+if (app.node.tryGetContext("provisionAiClaimIntakeTask") === "true" &&
+    app.node.tryGetContext("provisionAiServiceTasks") !== "true") {
+  throw new Error("provisionAiClaimIntakeTask requires provisionAiServiceTasks=true");
 }
 if (app.node.tryGetContext("provisionCredentialVault") === "true") {
   const vault = new CredentialVaultStack(app, `FoodtechCredentialVault-${stage}`, { env });

@@ -491,6 +491,33 @@ def _client(ca: str, cert: str, key: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=context, timeout=195, trust_env=False)
 
 
+def _external_gateway_connection() -> tuple[str, httpx.AsyncClient]:
+    from .combi_read_delivery import CombiDeliverySettings, _context
+    from cryptography import x509
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    prefix = "FOODTECH_EXTERNAL_GATEWAY_"
+    mode = os.getenv(prefix + "ENABLED", "false")
+    if mode == "false":
+        url, ca, cert, key = _gateway_settings()
+        return url, _client(ca, cert, key)
+    try:
+        if mode != "true":
+            raise ValueError
+        settings = CombiDeliverySettings(
+            gateway_url=os.environ[prefix + "URL"],
+            server_certificate=os.environ[prefix + "SERVER_CERT"],
+            broker_certificate=os.environ[prefix + "CLIENT_CERT"],
+            broker_key=os.environ[prefix + "CLIENT_KEY"],
+        )
+        context = _context(settings)
+    except (KeyError, ValueError, OSError, x509.ExtensionNotFound, x509.DuplicateExtension, UnsupportedAlgorithm):
+        raise HTTPException(503, "외부 AI Gateway 연결 준비가 완료되지 않았습니다.",
+                            headers={"Cache-Control": "no-store"}) from None
+    return settings.gateway_url, httpx.AsyncClient(verify=context, timeout=30, trust_env=False,
+                                                    follow_redirects=False)
+
+
 async def _invoke_local(tenant_id: str, prompt: str | None = None, *, messages: list[dict] | None = None) -> dict:
     url, ca, cert, key = _gateway_settings()
     try:
@@ -569,9 +596,9 @@ async def cooking_chat(request: Request, body: CookingChatRequest) -> dict:
 async def external_preview(request: Request, body: ExternalPreviewRequest) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
-    url, ca, cert, key = _gateway_settings()
     try:
-        async with _client(ca, cert, key) as client:
+        url, connection = _external_gateway_connection()
+        async with connection as client:
             result = await client.post(f"{url}/internal/ai/external/preview", json={
                 "tenant_id": session.subject, "model_id": body.model_id,
                 "credential_id": body.credential_id})
@@ -587,9 +614,9 @@ async def external_confirm(request: Request, quote_id: str, body: ExternalConfir
     _csrf(request, session)
     if len(quote_id) != 36:
         raise HTTPException(400, "견적 ID가 올바르지 않습니다.")
-    url, ca, cert, key = _gateway_settings()
     try:
-        async with _client(ca, cert, key) as client:
+        url, connection = _external_gateway_connection()
+        async with connection as client:
             result = await client.post(f"{url}/internal/ai/external/quotes/{quote_id}/confirm",
                                        json={"tenant_id": session.subject, "auth_epoch": session.epoch,
                                              "notice_version": body.notice_version})
@@ -608,9 +635,9 @@ async def execution_status(request: Request, execution_id: str) -> dict:
     session = await _session(request, "customer")
     if len(execution_id) != 36:
         raise HTTPException(400, "실행 ID가 올바르지 않습니다.")
-    url, ca, cert, key = _gateway_settings()
     try:
-        async with _client(ca, cert, key) as client:
+        url, connection = _external_gateway_connection()
+        async with connection as client:
             result = await client.get(f"{url}/internal/ai/executions/{execution_id}/status",
                                       params={"tenant_id": session.subject})
             result.raise_for_status()

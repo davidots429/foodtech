@@ -1,8 +1,10 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from fastapi import HTTPException
 
 from foodtech_business_api import ai
 from foodtech_business_api.main import app
@@ -95,6 +97,31 @@ class ExternalAiBffTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, status)
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     self.assertEqual(response.json(), body)
+
+
+    def test_private_external_connection_is_fail_closed_and_does_not_change_local_connection(self):
+        env = {"FOODTECH_EXTERNAL_GATEWAY_ENABLED": "true",
+               "FOODTECH_EXTERNAL_GATEWAY_URL": "https://claim.int.test:8443",
+               "FOODTECH_EXTERNAL_GATEWAY_SERVER_CERT": "server",
+               "FOODTECH_EXTERNAL_GATEWAY_CLIENT_CERT": "client",
+               "FOODTECH_EXTERNAL_GATEWAY_CLIENT_KEY": "key"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(ai, "_gateway_settings") as fallback, \
+             patch("foodtech_business_api.combi_read_delivery._context", side_effect=OSError):
+            with self.assertRaises(HTTPException) as error:
+                ai._external_gateway_connection()
+            self.assertEqual(error.exception.status_code, 503)
+            fallback.assert_not_called()
+        with patch.dict(os.environ, env, clear=True), \
+             patch("foodtech_business_api.combi_read_delivery._context") as context, \
+             patch.object(ai.httpx, "AsyncClient") as client:
+            url, result = ai._external_gateway_connection()
+            self.assertEqual(url, env["FOODTECH_EXTERNAL_GATEWAY_URL"])
+            self.assertIs(result, client.return_value)
+            self.assertEqual(context.call_args.args[0].server_certificate, "server")
+            self.assertIs(client.call_args.kwargs["verify"], context.return_value)
+            self.assertFalse(client.call_args.kwargs["follow_redirects"])
+            self.assertFalse(client.call_args.kwargs["trust_env"])
 
 
 if __name__ == "__main__":

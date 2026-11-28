@@ -31,6 +31,41 @@ def synth(output, changes):
                           env={**os.environ, 'CDK_DEFAULT_ACCOUNT': '123456789012'}, timeout=90)
 
 
+def check_claim_intake(output):
+    secret = 'arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:synthetic-intake-cccccc'
+    changes = {'provisionAiClaimIntakeTask': 'true', 'claimIntakeTlsSecretArn': secret}
+    result = synth(output, changes)
+    assert result.returncode == 0, result.stderr
+    template = json.loads((output / 'FoodtechAiServiceTasks-dev.template.json').read_text())
+    tasks = [item['Properties'] for item in template['Resources'].values()
+             if item['Type'] == 'AWS::ECS::TaskDefinition']
+    assert len(tasks) == 3
+    environment = lambda task: {value['Name']: value['Value']
+                                for value in task['ContainerDefinitions'][0]['Environment']}
+    intake, = [task for task in tasks if environment(task).get('FOODTECH_AI_CLAIM_INTAKE_ONLY') == 'true']
+    gateway, = [task for task in tasks if environment(task)['FOODTECH_SERVICE'] == 'ai-gateway' and task != intake]
+    assert environment(gateway)['FOODTECH_EXTERNAL_EXECUTION_ENABLED'] == 'false'
+    values = environment(intake)
+    assert values['FOODTECH_EXTERNAL_EXECUTION_ENABLED'] == values['FOODTECH_AI_CLAIM_ENABLED'] == 'true'
+    assert values['FOODTECH_AI_CLAIM_QUEUE_URL'].endswith('/foodtech-ai-claims-dev')
+    assert values['FOODTECH_AI_CLAIM_ENVELOPE_KEY_ARN'] == {'Ref': 'ClaimIntakeEnvelopeKeyArn'}
+    assert values['FOODTECH_AI_CLAIM_PSEUDONYM_KEY_ARN'] == {'Ref': 'ClaimIntakePseudonymKeyArn'}
+    assert 'FOODTECH_CREDENTIAL_VAULT_TABLE' not in values and 'FOODTECH_CREDENTIAL_KMS_KEY_ARNS' not in values
+    assert intake['ContainerDefinitions'][0]['Image'] == gateway['ContainerDefinitions'][0]['Image']
+    assert all(item['ValueFrom'].startswith(secret + ':') for item in intake['ContainerDefinitions'][0]['Secrets'])
+    role_id, _ = intake['TaskRoleArn']['Fn::GetAtt']
+    policy, = [r['Properties']['PolicyDocument']['Statement'] for r in template['Resources'].values()
+               if r['Type'] == 'AWS::IAM::Policy' and {'Ref': role_id} in r['Properties']['Roles']]
+    actions = {action for item in policy for action in (
+        item['Action'] if isinstance(item['Action'], list) else [item['Action']])}
+    assert actions == {'sqs:SendMessage', 'kms:GenerateMac', 'kms:GenerateDataKey', 'dynamodb:GetItem',
+                       'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem'}
+    assert all('credential-vault' not in json.dumps(item['Resource']) and item['Resource'] != '*' for item in policy)
+    assert not any(item['Type'] in {'AWS::ECS::Service', 'AWS::Events::Rule'} for item in template['Resources'].values())
+    result = synth(output / 'tls-reuse', {**changes, 'claimIntakeTlsSecretArn': CONTEXT['gatewayTlsSecretArn']})
+    assert result.returncode != 0 and 'separate TLS material' in result.stderr
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='foodtech-ai-task-image-') as temp:
         for mode in ('false', 'true'):
@@ -64,7 +99,8 @@ def main():
             ):
                 result = synth(Path(temp) / (name + label), changes)
                 assert result.returncode != 0 and error in result.stderr, (name, label, result.stderr)
-    print('Both AI tasks pinned by digest in both principal modes; 16 invalid/ambiguous inputs rejected.')
+        check_claim_intake(Path(temp) / 'claim-intake')
+    print('AI task digest and dedicated Claim Check intake contracts verified.')
 
 
 if __name__ == '__main__':

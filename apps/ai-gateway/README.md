@@ -212,3 +212,5 @@ Native TLS가 CA/클라이언트 인증서를 검증한 뒤 H11 연결 프로토
 개발용 mTLS Gateway는 `FOODTECH_AI_CLAIM_ENABLED=true`와 `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`로 비동기 견적 확인을 활성화한다. `FOODTECH_AI_CLAIM_TABLE`, `FOODTECH_AI_CLAIM_QUEUE_URL`, `FOODTECH_AI_CLAIM_ENVELOPE_KEY_ARN`은 개발 Claim Check 스택의 자원에 맞춘다. `FOODTECH_AI_CLAIM_PSEUDONYM_KEY_ARN`은 봉투 키와 분리된 KMS HMAC 키이며 키 버전·정책 버전·성능 목표 초는 명시적으로 설정한다. 월별 가명은 KMS에서 만들고 큐 본문에는 작업 참조만 전송한다.
 
 Worker는 별도 실행 역할의 Task에서 `FOODTECH_SERVICE=ai-claim-worker`, `FOODTECH_AI_CLAIM_WORKER_ENABLED=true`, `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`로 시작한다. 공통 Claim Check 설정과 인증·실행·자격증명 Vault 설정을 사용한다. 한 번 실행하여 최대 한 메시지를 처리하며, 빈 큐에서는 정상 종료한다. 재시도가 필요한 메시지는 큐에서 확인 처리하지 않고 오류 코드로 종료한다. 수동 시험과 상시 실행을 위한 AWS Task 및 실행 권한은 별도 정의에서 관리한다.
+
+`provisionAiClaimIntakeTask=true`는 기존 Gateway와 별도로 견적 생성·확인·상태 조회만 노출하는 개발용 mTLS Task 정의를 추가한다. `claimIntakeTlsSecretArn`으로 전용 TLS 자료를 지정한다. 업무 API에서 `FOODTECH_EXTERNAL_GATEWAY_ENABLED=true`와 외부 Gateway URL·서버 leaf·클라이언트 인증서·키 경로를 지정하면 외부 AI 경로만 해당 접수기로 보낸다. 연결이 실패하면 동기 경로로 재전송하지 않는다.
