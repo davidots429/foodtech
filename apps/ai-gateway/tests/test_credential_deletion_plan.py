@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from foodtech_ai_gateway.credential_deletion_plan import CredentialDeletionPlan
-from foodtech_ai_gateway.legacy_tenant_inventory import VaultLocation
+from foodtech_ai_gateway.legacy_tenant_inventory import RegistryDeletionFence, VaultLocation
 
 
 class PlanTests(unittest.TestCase):
@@ -70,6 +70,57 @@ class PlanTests(unittest.TestCase):
         with patch('foodtech_ai_gateway.credential_deletion_plan.resolve_credential_vault', side_effect=[original, changed]):
             with self.assertRaises(ValueError):
                 self.planner.observe_readiness(observer=observer, **self.scope)
+
+    def test_fenced_pair_recovers_after_lost_delete_response(self):
+        fence = RegistryDeletionFence('progress', 3, 'withdrawal-7d-v1', 'a' * 64)
+        self.capture.scoped_fence = Mock(return_value=fence)
+        self.progress.client.transact_get_items.return_value = {'Responses': [{}, {}]}
+        location = VaultLocation({'pk': 'CREDENTIAL#key', 'sk': 'META'}, 'private-pseudonym')
+
+        with patch('foodtech_ai_gateway.credential_deletion_plan.resolve_credential_vault',
+                   return_value=location) as resolve, \
+             patch('foodtech_ai_gateway.credential_deletion_plan.delete_credential_pair') as delete:
+            delete.side_effect = [TimeoutError('transaction response lost'), None]
+            with self.assertRaises(TimeoutError):
+                self.planner.remove_pair(**self.scope, fence=fence)
+            setup = self.progress.save_checkpoint.call_args.kwargs
+            self.assertEqual(setup['domain'], f'AI_CRED_{fence.binding}_000000000000')
+            self.assertEqual(setup['expected_version'], 0)
+
+            self.progress.load_checkpoint.return_value = {'state': 'IN_PROGRESS', 'version': 1,
+                                                          'checkpoint': setup['checkpoint']}
+            self.progress.save_checkpoint.return_value = 2
+            result = self.planner.remove_pair(**self.scope, fence=fence)
+            self.assertEqual(result, {'index': 0, 'state': 'VERIFYING', 'version': 2})
+            self.assertEqual(delete.call_args.kwargs['location'], location)
+            self.assertIs(delete.call_args.kwargs['fence'], fence)
+            proof = self.progress.client.transact_get_items.call_args.kwargs['TransactItems']
+            self.assertEqual([(item['Get']['TableName'], item['Get']['ProjectionExpression']) for item in proof],
+                             [('registry', 'pk'), ('vault', 'pk')])
+
+            self.progress.load_checkpoint.return_value.update(state='VERIFYING', version=2)
+            self.progress.client.transact_get_items.return_value = {'Responses': [None, {'Item': {}}]}
+            self.assertEqual(self.planner.remove_pair(**self.scope, fence=fence), result)
+            self.assertNotIn('private-pseudonym', repr(result))
+            self.assertEqual(delete.call_count, 2)
+            resolve.assert_called_once()
+
+    def test_credential_verification_requires_both_items_absent_under_current_fence(self):
+        fence = RegistryDeletionFence('progress', 3, 'withdrawal-7d-v1', 'a' * 64)
+        self.capture.scoped_fence = Mock(return_value=fence)
+        checkpoint = json.dumps({'schema': 1, 'partition': 'CREDENTIAL#key', 'vault_arn': self.vault.table_arn,
+                                 'tenant_pseudonym': 'private-pseudonym'}).encode()
+        self.progress.load_checkpoint.return_value = {'state': 'IN_PROGRESS', 'version': 1, 'checkpoint': checkpoint}
+        self.progress.client.transact_get_items.return_value = {'Responses': [{}, {'Item': {'pk': {'S': 'CREDENTIAL#key'}}}]}
+        with patch('foodtech_ai_gateway.credential_deletion_plan.delete_credential_pair') as delete:
+            with self.assertRaisesRegex(ValueError, 'absence could not be verified'):
+                self.planner.remove_pair(**self.scope, fence=fence)
+            delete.assert_called_once()
+            self.capture.scoped_fence.return_value = RegistryDeletionFence('progress', 4, 'withdrawal-7d-v1', 'b' * 64)
+            with self.assertRaisesRegex(ValueError, 'matching AI inventory writer fence'):
+                self.planner.remove_pair(**self.scope, fence=fence)
+            delete.assert_called_once()
+        self.progress.save_checkpoint.assert_not_called()
 
     def test_invalid_or_changed_metadata_cannot_create_plan(self):
         with patch('foodtech_ai_gateway.credential_deletion_plan.resolve_credential_vault', side_effect=ValueError('mismatch')):

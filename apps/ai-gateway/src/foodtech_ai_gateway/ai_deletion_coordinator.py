@@ -6,7 +6,9 @@ Credential deletion and all-store/backup verification remain separate.
 """
 import json
 
+from .credential_deletion_plan import CredentialDeletionPlan
 from .execution_quiescence import ExecutionQuiescence
+from .tenant_deletion_residual import TenantDeletionResidual
 from .tenant_inventory_capture import TenantInventoryCapture
 from .tenant_partition_worker import TenantPartitionWorker
 
@@ -81,10 +83,28 @@ class AiDeletionCoordinator:
 
     def remove_fenced_partition_page(self, *, subject, request_id, index, limit=20):
         """Require a fresh inventory and an exact fence in every deletion transaction."""
+        scope = {'subject': subject, 'request_id': request_id}
+        fence = self._require_clear_fence(**scope)
+        return self.fenced_worker.run_page(**scope, index=index, limit=limit, fence=fence)
+
+    def remove_fenced_credential_pair(self, *, subject, request_id, index):
+        scope = {'subject': subject, 'request_id': request_id}
+        fence = self._require_clear_fence(**scope)
+        planner = CredentialDeletionPlan(capture=self.fenced_inventory, progress_store=self.progress, cipher=self.cipher,
+                                         source_table=self.capture.source_table, vault_table=self.credentials.vault_table)
+        return planner.remove_pair(**scope, index=index, fence=fence)
+
+    def observe_fenced_residual(self, *, subject, request_id, start=0, limit=20):
+        if self.fenced_inventory is None:
+            raise ValueError('verified AI inventory required')
+        observer = TenantDeletionResidual(capture=self.fenced_inventory, vault_table=self.credentials.vault_table)
+        return observer.observe_slice(subject=subject, request_id=request_id, start=start, limit=limit)
+
+    def _require_clear_fence(self, *, subject, request_id):
         if self.fenced_inventory is None:
             raise ValueError('verified AI inventory required')
         scope = {'subject': subject, 'request_id': request_id}
         fence = self.fenced_inventory.scoped_fence(**scope)
         if self.fenced_observer.observe(**scope)['observation'] != 'CLEAR_OBSERVED':
             raise ValueError('AI executions are not clear for deletion')
-        return self.fenced_worker.run_page(**scope, index=index, limit=limit, fence=fence)
+        return fence
