@@ -51,6 +51,8 @@ export class DeletionAuditResumeTaskStack extends Stack {
         }),
       ],
     });
+    const outboxEnvironment = this.node.tryGetContext("deletionAuditOutboxDelivery") === "true"
+      ? [{ name: "FOODTECH_DELETION_AUDIT_OUTBOX_ENABLED", value: "true" }] : [];
     const task = new ecs.CfnTaskDefinition(this, "WorkerTask", {
       family: "foodtech-deletion-audit-resume-dev",
       requiresCompatibilities: ["FARGATE"],
@@ -65,6 +67,7 @@ export class DeletionAuditResumeTaskStack extends Stack {
           { name: "FOODTECH_DELETION_AUDIT_RESUME_ENABLED", value: "true" },
           { name: "FOODTECH_DELETION_AUDIT_ROLE_ARN", value: publisher },
           { name: "FOODTECH_DELETION_AUDIT_STORAGE_KEY_ARN", value: bucketKey.valueAsString },
+          ...outboxEnvironment,
         ],
         logConfiguration: { logDriver: "awslogs", options: {
           "awslogs-group": group.logGroupName, "awslogs-region": this.region, "awslogs-stream-prefix": "worker",

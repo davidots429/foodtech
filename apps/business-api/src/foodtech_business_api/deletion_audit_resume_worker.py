@@ -1,4 +1,4 @@
-"""Resume one durable deletion audit command with the reviewed ECS task role."""
+"""Deliver or resume one durable deletion audit command under the reviewed ECS role."""
 
 import json
 import os
@@ -10,13 +10,18 @@ from botocore.config import Config
 
 from .deletion_audit_chain import DeletionAuditChain
 from .deletion_audit_dispatch import DeletionAuditDispatcher
+from .deletion_audit_outbox import DeletionAuditOutbox, audit_outbox_key
 from .withdrawal_identity_worker import deadline
 
 _REGION = "ap-southeast-2"
 _ROLE_NAME = "foodtech-deletion-audit-publisher-dev"
 
 
-def configured_resume():
+def configured_resume(receipt=None):
+    if receipt is not None:
+        audit_outbox_key(receipt)
+        if os.getenv("FOODTECH_DELETION_AUDIT_OUTBOX_ENABLED") != "true":
+            raise ValueError("explicit deletion audit outbox configuration required")
     if (os.getenv("FOODTECH_DELETION_AUDIT_RESUME_ENABLED") != "true"
             or os.getenv("AWS_EXECUTION_ENV") != "AWS_ECS_FARGATE"):
         raise ValueError("explicit deletion audit Fargate configuration required")
@@ -46,20 +51,29 @@ def configured_resume():
     if identity.get("Account") != account or not re.fullmatch(assumed_role, identity.get("Arn", "")):
         raise ValueError("unexpected audit publisher identity")
     chain = DeletionAuditChain(client("s3", attempts=1), owner=account, storage_key_arn=key)
-    publisher = DeletionAuditDispatcher(client("dynamodb"), chain, owner=account)
-    return publisher.resume_pending()
+    dynamodb = client("dynamodb")
+    publisher = DeletionAuditDispatcher(dynamodb, chain, owner=account)
+    if receipt is None:
+        return publisher.resume_pending()
+    return DeletionAuditOutbox(dynamodb, account=account, publisher=publisher).deliver(receipt)
 
 
-def main():
+def main(args=()):
     try:
         with deadline(120):
-            head = configured_resume()
+            if not args:
+                head = configured_resume()
+            elif len(args) == 2 and args[0] == "--receipt":
+                head = configured_resume(args[1])
+            else:
+                raise ValueError("invalid audit worker arguments")
     except Exception:
         print("Deletion audit resume stopped. Inspect the reserved command before retrying.", file=sys.stderr)
         return 1
-    print(json.dumps({"resumed": int(head is not None)}, sort_keys=True))
+    operation = "delivered" if args else "resumed"
+    print(json.dumps({operation: int(head is not None)}, sort_keys=True))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

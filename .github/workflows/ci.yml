@@ -211,6 +211,13 @@ jobs:
             -c provisionDeletionAuditResumeTask=true -c deletionAuditMaintenanceImage="$image" \
             --output /tmp/foodtech-audit-resume-cdk >/dev/null
           python3 ../../tests/config/check_deletion_audit_resume_task.py /tmp/foodtech-audit-resume-cdk/FoodtechDeletionAuditResumeTask-dev.template.json
+          "${cdk[@]}" synth FoodtechDeletionAuditResumeTask-dev FoodtechDeletionAuditPublisherAccess-dev --strict --no-lookups \
+            -c provisionDeletionAuditResumeTask=true -c deletionAuditMaintenanceImage="$image" \
+            -c provisionDeletionAuditPublisherAccess=true -c deletionAuditOutboxDelivery=true \
+            --output /tmp/foodtech-audit-outbox-cdk >/dev/null
+          python3 ../../tests/config/check_deletion_audit_resume_task.py /tmp/foodtech-audit-outbox-cdk/FoodtechDeletionAuditResumeTask-dev.template.json --outbox
+          python3 ../../tests/config/check_deletion_audit_publisher_access.py \
+            /tmp/foodtech-audit-publisher-closed /tmp/foodtech-audit-publisher-open /tmp/foodtech-audit-outbox-cdk
           "${cdk[@]}" synth FoodtechRuntimeFoundation-dev --strict --no-lookups -c provisionRuntimeFoundation=true \
             -c runtimeImageRepositoryMode=existing -c runtimeEgressMode=nat -c runtimeDeletionAuditMode=private-resume \
             --output /tmp/foodtech-audit-resume-network-cdk >/dev/null

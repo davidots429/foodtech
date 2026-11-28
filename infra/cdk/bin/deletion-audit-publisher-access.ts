@@ -34,6 +34,33 @@ export class DeletionAuditPublisherAccessStack extends Stack {
     };
     const dynamoScope = { ...regional, "aws:SourceVpce": dynamoEndpoint };
 
+    const outboxStatements: iam.PolicyStatement[] = [];
+    if (this.node.tryGetContext("deletionAuditOutboxDelivery") === "true") {
+      const outboxKey = parameter("AuditOutboxTableKeyArn", keyPattern, "Reviewed deletion progress table encryption key");
+      const progressName = "foodtech-deletion-progress-dev";
+      const progress = `arn:aws:dynamodb:${this.region}:${this.account}:table/${progressName}`;
+      outboxStatements.push(
+        new iam.PolicyStatement({
+          sid: "DeliverExactAuditOutboxCommand",
+          actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+          resources: [progress],
+          conditions: {
+            StringEquals: dynamoScope,
+            "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["OUTBOX#DELETION_AUDIT"] },
+            Null: { "dynamodb:LeadingKeys": "false", "dynamodb:EnclosingOperation": "true" },
+            StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+          },
+        }),
+        new iam.PolicyStatement({
+          sid: "UseAuditOutboxTableKeyViaDynamoDb",
+          actions: ["kms:Decrypt"], resources: [outboxKey],
+          conditions: { StringEquals: { ...regional, "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
+            "kms:EncryptionContext:aws:dynamodb:subscriberId": this.account,
+            "kms:EncryptionContext:aws:dynamodb:tableName": progressName } },
+        }),
+      );
+    }
+
     const policy = new iam.ManagedPolicy(this, "PublisherPolicy", {
       description: "Bound audit publishing to the private deletion chain and coordination partition",
       statements: [
@@ -58,6 +85,7 @@ export class DeletionAuditPublisherAccessStack extends Stack {
             "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
             "kms:EncryptionContext:aws:dynamodb:subscriberId": this.account,
             "kms:EncryptionContext:aws:dynamodb:tableName": tableName } } }),
+        ...outboxStatements,
       ],
     });
     const role = new iam.Role(this, "PublisherRole", {

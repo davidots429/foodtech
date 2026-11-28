@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def verify(path):
+def verify(path, outbox_enabled=False):
     resources = json.loads(path.read_text())["Resources"]
     assert {row["Type"] for row in resources.values()} == {
         "AWS::ECS::TaskDefinition", "AWS::IAM::Role", "AWS::IAM::Policy", "AWS::Logs::LogGroup", "AWS::CDK::Metadata",
@@ -43,14 +43,17 @@ def verify(path):
     assert worker["EntryPoint"] == ["python", "-m", "foodtech_business_api.deletion_audit_resume_worker"]
     assert worker["ReadonlyRootFilesystem"] is True and worker["Privileged"] is False and worker["User"] == "10001:10001"
     assert worker["LinuxParameters"]["Capabilities"] == {"Drop": ["ALL"]}
-    assert {row["Name"]: row["Value"] for row in worker["Environment"]} == {
+    expected_env = {
         "FOODTECH_DELETION_AUDIT_RESUME_ENABLED": "true",
         "FOODTECH_DELETION_AUDIT_ROLE_ARN": role,
         "FOODTECH_DELETION_AUDIT_STORAGE_KEY_ARN": {"Ref": "AuditBucketKeyArn"},
     }
+    if outbox_enabled:
+        expected_env["FOODTECH_DELETION_AUDIT_OUTBOX_ENABLED"] = "true"
+    assert {row["Name"]: row["Value"] for row in worker["Environment"]} == expected_env
     assert worker["LogConfiguration"]["Options"]["awslogs-group"] == {"Ref": logs_id}
     assert "Secrets" not in worker and "PortMappings" not in worker
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]))
+    verify(Path(sys.argv[1]), sys.argv[2:] == ["--outbox"])
