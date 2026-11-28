@@ -68,6 +68,39 @@ class TonkatsuBrokerPublisherTests(unittest.TestCase):
                 publish.verify_repository(environment, {"repositories": [repository]}, service="gateway")
         self.assertNotEqual(publish.WORKFLOW, publish.workflow("gateway"))
 
+    def test_withdrawal_publisher_matches_the_worker_repository_and_rejects_tonkatsu(self):
+        env = {**self.env, "PUBLISH_ROLE_ARN":
+               "arn:aws:iam::123456789012:role/foodtech-withdrawal-gateway-publish-dev"}
+        repository = {key: value.replace("tonkatsu-broker-dev", "ai-gateway") if isinstance(value, str) else value
+                      for key, value in self.repository.items()}
+        manifest = publish.manifest(env, "sha256:" + "f" * 64, service="withdrawal")
+        self.assertIn("/foodtech/ai-gateway@sha256:", manifest["image_uri"])
+        self.assertEqual(publish.verify_repository(env, {"repositories": [repository]}, service="withdrawal"),
+                         {"repository_verified": True})
+        for candidate_env, candidate_repo in ((self.env, repository), (env, self.repository)):
+            with self.assertRaises(ValueError):
+                publish.verify_repository(candidate_env, {"repositories": [candidate_repo]}, service="withdrawal")
+
+        workflow_path = ".github/workflows/publish-withdrawal-gateway-image.yml"
+        self.assertEqual(publish.workflow("withdrawal"),
+                         f"{publish.common.REPOSITORY}/{workflow_path}@refs/heads/main")
+        workflow = yaml.load((ROOT / workflow_path).read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["operation"]["default"], "inspect")
+        job, = workflow["jobs"].values()
+        steps = job["steps"]
+        smoke = next(i for i, step in enumerate(steps)
+                     if "-m foodtech_ai_gateway.withdrawal_reservation_worker" in step.get("run", ""))
+        credentials = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("aws-actions/"))
+        self.assertLess(smoke, credentials)
+        self.assertIn('--network none --read-only', steps[smoke]["run"])
+        self.assertIn('test "$status" -eq 2', steps[smoke]["run"])
+        for step in steps:
+            if "aws " in step.get("run", "") or step.get("uses", "").startswith(("aws-actions/", "docker/")):
+                self.assertEqual(step["if"], "inputs.operation == 'publish'")
+            if "run" in step:
+                subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
     def test_ollama_build_does_not_authenticate_to_aws_or_upload_model_layers(self):
         source = (ROOT / ".github/workflows/publish-tonkatsu-ollama-image.yml").read_text()
         workflow = yaml.load(source, Loader=yaml.BaseLoader)

@@ -12,13 +12,16 @@ def validate(template, service="broker"):
     ecr_id, ecr = next((name, resource) for name, resource in resources.items()
                        if resource["Type"] == "AWS::ECR::Repository")
     assert ecr["DeletionPolicy"] == ecr["UpdateReplacePolicy"] == "Retain"
-    assert ecr["Properties"]["RepositoryName"] == f"foodtech/tonkatsu-{service}-dev"
+    repository_name = "foodtech/ai-gateway" if service == "withdrawal" else f"foodtech/tonkatsu-{service}-dev"
+    assert ecr["Properties"]["RepositoryName"] == repository_name
     assert ecr["Properties"]["ImageTagMutability"] == "IMMUTABLE"
     assert ecr["Properties"]["EncryptionConfiguration"] == {"EncryptionType": "AES256"}
     assert ecr["Properties"]["ImageScanningConfiguration"] == {"ScanOnPush": True}
     role_id, role = next((name, resource["Properties"]) for name, resource in resources.items()
                          if resource["Type"] == "AWS::IAM::Role")
-    assert role["RoleName"] == f"foodtech-tonkatsu-{service}-publish-dev" and role["MaxSessionDuration"] == 3600
+    role_name = ("foodtech-withdrawal-gateway-publish-dev" if service == "withdrawal"
+                 else f"foodtech-tonkatsu-{service}-publish-dev")
+    assert role["RoleName"] == role_name and role["MaxSessionDuration"] == 3600
     assert "ManagedPolicyArns" not in role and "Policies" not in role
     assert role["AssumeRolePolicyDocument"]["Statement"] == [{
         "Action": "sts:AssumeRoleWithWebIdentity", "Effect": "Allow",
@@ -50,6 +53,6 @@ def validate(template, service="broker"):
 
 if __name__ == "__main__":
     validate(json.loads(Path(sys.argv[1]).read_text()))
-    for service, path in zip(("gateway", "ollama"), sys.argv[2:]):
+    for service, path in zip(("gateway", "ollama", "withdrawal"), sys.argv[2:]):
         validate(json.loads(Path(path).read_text()), service)
-    print("Tonkatsu publishing definitions verified")
+    print("Private publishing definitions verified")
