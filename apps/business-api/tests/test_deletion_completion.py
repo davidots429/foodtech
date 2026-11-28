@@ -23,14 +23,14 @@ class DeletionCompletionTests(unittest.TestCase):
                                          "2026-11-29T00:00:00Z", "WITHDRAWAL_WORKER", "withdrawal-7d-v1")
         completed = int(datetime.fromisoformat(evidence.completed_at).timestamp())
         self.now = completed + 1
-        self.plan = CompletionPlan(str(uuid4()), 4, "2026-11-22T00:00:00+00:00", "b" * 64,
+        self.plan = CompletionPlan(str(uuid4()), 4, "2026-11-22T00:00:00+00:00", "b" * 64, "d" * 64,
                                    completed + 604800, completed + 604900, completed + 605000, evidence)
         self.store = DeletionCompletionStore(self.client, account="123456789012", clock=lambda: self.now)
 
     def failed_condition(self, stub):
         stub.add_client_error("transact_write_items", service_error_code="TransactionCanceledException",
                               http_status_code=400, modeled_fields={"CancellationReasons": [
-                                  {"Code": "ConditionalCheckFailed"}, {"Code": "None"}, {"Code": "None"},
+                                  {"Code": "ConditionalCheckFailed"}, {"Code": "None"}, {"Code": "None"}, {"Code": "None"},
                               ]})
 
     def test_atomic_proof_check_registry_completion_and_minimal_outbox(self):
@@ -38,7 +38,7 @@ class DeletionCompletionTests(unittest.TestCase):
             stub.add_response("transact_write_items", {})
             self.assertTrue(self.store.finalize(self.plan))
             stub.assert_no_pending_responses()
-        proof, registry, outbox = self.calls[0]
+        proof, identity, registry, outbox = self.calls[0]
         proof = proof["ConditionCheck"]
         self.assertEqual(proof["Key"], {"pk": {"S": "COMPLETION_PROOF#" + self.plan.request_id},
                                          "sk": {"S": "VERIFIED"}})
@@ -48,6 +48,12 @@ class DeletionCompletionTests(unittest.TestCase):
         self.assertIn("proof_digest = :digest", proof["ConditionExpression"])
         self.assertEqual(proof["ExpressionAttributeValues"][":receipt"], {"S": self.plan.audit.deletion_receipt})
         self.assertIn("audit_event_id = :event", proof["ConditionExpression"])
+        receipt = identity["ConditionCheck"]
+        self.assertEqual(receipt["Key"], {"pk": {"S": "IDENTITY_PURGE#" + self.plan.request_id},
+                                         "sk": {"S": "VERIFIED"}})
+        self.assertEqual(receipt["ExpressionAttributeValues"][":purged"], {"S": "PURGED"})
+        self.assertEqual(receipt["ExpressionAttributeValues"][":operational"],
+                         proof["ExpressionAttributeValues"][":operational"])
         update = registry["Update"]
         self.assertIn("#status = :deleting AND #version = :expected", update["ConditionExpression"])
         self.assertIn("attribute_not_exists(reconciliation_hold_until)", update["ConditionExpression"])
