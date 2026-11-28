@@ -5,6 +5,7 @@ separate encrypted credential vault and is never accepted here.
 """
 
 import os
+from base64 import b64encode
 import re
 from dataclasses import asdict
 from contextvars import ContextVar
@@ -41,8 +42,15 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
+def _transaction_binary(value: object) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        return b64encode(value).decode("ascii")
+    raise TypeError(f"unsupported DynamoDB transaction value: {type(value).__name__}")
+
+
 def _transaction_token(table: str, operation: str, identifier: str, items: list[dict]) -> str:
-    digest = hashlib.sha256(json.dumps(items, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    encoded = json.dumps(items, sort_keys=True, separators=(",", ":"), default=_transaction_binary)
+    digest = hashlib.sha256(encoded.encode()).hexdigest()
     return str(uuid5(NAMESPACE_URL, f"{table}:{operation}:{identifier}:{digest}"))
 
 
@@ -187,8 +195,8 @@ class DynamoRegistry:
     def quote(self, quote_id: str) -> dict[str, Any] | None:
         return self._get("QUOTE", quote_id)
 
-    def confirm_quote(self, quote: dict[str, Any], consent: Consent,
-                      execution: Execution) -> None:
+    def confirm_quote(self, quote: dict[str, Any], consent: Consent, execution: Execution, *,
+                      expected_epoch: int | None = None, queued_claim=None) -> None:
         """Consume a preview and create its consent and execution atomically."""
         if quote["quote_id"] != consent.consent_id or quote["execution_id"] != execution.execution_id or \
                 quote["tenant_id"] != execution.tenant_id or consent.tenant_id != execution.tenant_id or \
@@ -206,8 +214,16 @@ class DynamoRegistry:
         execution_fields["feature"] = execution.feature.value
         execution_fields["state"] = "PENDING"
         now = int(datetime.now(timezone.utc).timestamp())
+        if queued_claim is not None:
+            from .claim_check import ClaimReference, MAX_RETENTION_SECONDS
+
+            reference, _ = queued_claim
+            if (not isinstance(reference, ClaimReference) or reference.job_id != execution.execution_id
+                    or type(expected_epoch) is not int or not now < reference.expires_at <= now + MAX_RETENTION_SECONDS):
+                raise RegistryConflict("invalid queued execution confirmation")
+            execution_fields.update(claim_reference=asdict(reference), claim_auth_epoch=expected_epoch)
         items = [self._active_tenant_guard(execution.tenant_id, expected_epoch=(
-                    execution.combi_binding.auth_epoch if execution.combi_binding else None)),
+                    execution.combi_binding.auth_epoch if execution.combi_binding else expected_epoch)),
                  {"Update": {"TableName": self.table_name, "Key": self._av(quote_key),
                   "UpdateExpression": "SET #s = :used, #v = #v + :one",
                   "ConditionExpression": "#s = :open AND #v = :v AND expires > :now AND tenant_id = :tenant",
@@ -226,6 +242,8 @@ class DynamoRegistry:
         for kind, identifier in (("MODEL", execution.model_id),
                                  ("CREDENTIAL", execution.credential_id)):
             items.append(self._condition(kind, identifier))
+        if queued_claim is not None:
+            items.append(queued_claim[1])
         try:
             token = _transaction_token(self.table_name, "confirm", quote["quote_id"], items)
             self.client.transact_write_items(TransactItems=items, ClientRequestToken=token)
@@ -608,7 +626,7 @@ class DynamoRegistry:
     def reserve(self, execution: Execution, provider: str, *,
                 combi_source_guard: ReceivedCombiReads | None = None,
                 tonkatsu_source_guard: ReceivedTonkatsuReads | None = None,
-                track_external_dispatch: bool = False) -> None:
+                track_external_dispatch: bool = False, expected_epoch: int | None = None) -> None:
         """Claim one execution and all three limits in one DynamoDB transaction."""
         cost = execution.estimated_cost_usd
         key = _key("EXEC", execution.execution_id)
@@ -626,7 +644,7 @@ class DynamoRegistry:
         elif combi_source_guard is not None:
             raise ValueError('unexpected combi source guard')
         items = [self._active_tenant_guard(execution.tenant_id, expected_epoch=(
-                    execution.combi_binding.auth_epoch if execution.combi_binding else None)),
+                    execution.combi_binding.auth_epoch if execution.combi_binding else expected_epoch)),
                  {"Update": {"TableName": self.table_name, "Key": self._av(key),
                   "UpdateExpression": "SET #s = :reserved, #v = #v + :one, reserved_provider = :provider",
                   "ConditionExpression": "#s = :pending AND #v = :v AND tenant_id = :tenant",
@@ -686,7 +704,8 @@ class DynamoRegistry:
         except self.client.exceptions.TransactionCanceledException as error:
             raise RegistryConflict("execution or authorization record changed, or limit exhausted") from error
 
-    def authorize_external_dispatch(self, execution: Execution, provider: str) -> None:
+    def authorize_external_dispatch(self, execution: Execution, provider: str, *,
+                                    expected_epoch: int | None = None) -> None:
         """Claim one outbound call against the still-current reservation and grants."""
         if (execution.feature == Feature.RECIPE_CORRECTION or not execution.credential_id
                 or not execution.external_transfer_consent_id or not provider or provider == "ollama"):
@@ -697,7 +716,7 @@ class DynamoRegistry:
                 or item.get("external_dispatch_protocol") != "MARKER_V1" or item.get("external_dispatch_period") != self.period
                 or self._execution_from_item(item) != execution):
             raise RegistryConflict("reservation changed before external dispatch")
-        actions = [self._active_tenant_guard(execution.tenant_id), {
+        actions = [self._active_tenant_guard(execution.tenant_id, expected_epoch=expected_epoch), {
             "Update": {"TableName": self.table_name, "Key": self._av(key),
                 "ConditionExpression": "#s = :reserved AND #v = :v AND tenant_id = :tenant AND reserved_provider = :provider "
                                        "AND external_dispatch_protocol = :protocol AND external_dispatch_period = :period "

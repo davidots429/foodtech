@@ -87,7 +87,8 @@ class ExternalFlow:
                 "expires_at": expires_at.isoformat(), "transmission_location": "EXTERNAL",
                 "data_classification": "SYNTHETIC"}
 
-    def confirm(self, tenant_id: str, quote_id: str, notice_version: str) -> str:
+    def confirm(self, tenant_id: str, quote_id: str, notice_version: str, *,
+                expected_epoch: int | None = None, prepare_claim=None) -> str:
         self.registry.begin_request()
         quote = self.registry.quote(quote_id)
         if not quote or quote["tenant_id"] != tenant_id or quote["state"] != "OPEN" or \
@@ -116,7 +117,11 @@ class ExternalFlow:
                           transmission_location="EXTERNAL",
                           estimated_cost_usd=quote["estimated_cost_usd"])
         try:
-            self.registry.confirm_quote(quote, consent, execution)
+            if prepare_claim is None:
+                self.registry.confirm_quote(quote, consent, execution)
+            else:
+                self.registry.confirm_quote(quote, consent, execution, expected_epoch=expected_epoch,
+                                            queued_claim=prepare_claim(execution.execution_id))
         except RegistryConflict:
             raise ExternalFlowError("QUOTE_CONFLICT") from None
         return execution.execution_id

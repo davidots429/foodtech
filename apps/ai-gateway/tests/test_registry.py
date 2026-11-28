@@ -81,8 +81,8 @@ class AtomicClient:
     def _decode(self, values):
         return {name: self.decoder.deserialize(value) for name, value in values.items()}
 
-    def transact_write_items(self, *, TransactItems, ClientRequestToken):
-        assert len(ClientRequestToken) == 36
+    def transact_write_items(self, *, TransactItems, ClientRequestToken=None):
+        assert ClientRequestToken is None or len(ClientRequestToken) == 36
         if self.before_commit:
             self.before_commit()
             self.before_commit = None
@@ -130,7 +130,7 @@ class AtomicClient:
                     raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 expected = self._decode(spec['ExpressionAttributeValues']).get(':expected_epoch')
                 if expected is not None and state.get('epoch') != expected:
-                    raise TransactionCanceledException()
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 continue
             if spec["TableName"] == "deletion-registry-test":
                 request = self._decode(spec["ExpressionAttributeValues"])[":request"]
@@ -144,6 +144,12 @@ class AtomicClient:
                 continue
             values = self._decode(spec["ExpressionAttributeValues"])
             item = self.table.items.get((key["pk"], key["sk"]))
+            if "ConditionCheck" in action and "claim_reference = :reference" in spec["ConditionExpression"]:
+                if (not item or (item.get("state"), item.get("tenant_id"), item.get("claim_reference"),
+                                 item.get("claim_auth_epoch")) !=
+                        (values[":pending"], values[":owner"], values[":reference"], values[":epoch"])):
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                continue
             if key["pk"].startswith("ACTIVE#") and "external_dispatch_authorized" in spec.get("UpdateExpression", ""):
                 if not item or "external_dispatch_authorized" in item:
                     raise TransactionCanceledException.failed_condition(index, len(TransactItems))

@@ -1,0 +1,42 @@
+"""Verify synthesized retention, encryption and dead-letter boundaries."""
+
+import json
+import sys
+from pathlib import Path
+
+
+def verify(template):
+    resources = template['Resources']
+    queues = {resource['Properties']['QueueName']: (name, resource['Properties'])
+              for name, resource in resources.items() if resource['Type'] == 'AWS::SQS::Queue'}
+    queue_id, queue = queues['foodtech-ai-claims-dev']
+    dead_id, dead = queues['foodtech-ai-claims-dlq-dev']
+    assert len(queues) == 2
+    assert queue['RedrivePolicy'] == {'deadLetterTargetArn': {'Fn::GetAtt': [dead_id, 'Arn']}, 'maxReceiveCount': 3}
+    assert queue['SqsManagedSseEnabled'] is dead['SqsManagedSseEnabled'] is True
+    assert dead['RedriveAllowPolicy'] == {
+        'redrivePermission': 'byQueue',
+        'sourceQueueArns': [{'Fn::Join': ['', ['arn:', {'Ref': 'AWS::Partition'},
+                                              ':sqs:ap-southeast-2:123456789012:foodtech-ai-claims-dev']]}],
+    }
+    assert queue['VisibilityTimeout'] == {'Ref': 'VisibilityTimeoutSeconds'}
+    assert 'Default' not in template['Parameters']['VisibilityTimeoutSeconds']
+    assert dead['MessageRetentionPeriod'] > queue['MessageRetentionPeriod']
+    protected = {resource['Properties']['Queues'][0]['Ref'] for resource in resources.values()
+                 if resource['Type'] == 'AWS::SQS::QueuePolicy'
+                 and resource['Properties']['PolicyDocument']['Statement'][0]['Condition']
+                 == {'Bool': {'aws:SecureTransport': 'false'}}}
+    assert protected == {queue_id, dead_id}
+
+    table, = [resource['Properties'] for resource in resources.values() if resource['Type'] == 'AWS::DynamoDB::Table']
+    assert table['TableName'] == 'foodtech-ai-claims-dev'
+    assert table['TimeToLiveSpecification'] == {'AttributeName': 'expires_at', 'Enabled': True}
+    assert table['PointInTimeRecoverySpecification'] == {'PointInTimeRecoveryEnabled': False}
+    assert table['SSESpecification'] == {'SSEEnabled': True}
+    key, = [resource['Properties'] for resource in resources.values() if resource['Type'] == 'AWS::KMS::Key']
+    assert key['EnableKeyRotation'] is True
+    assert not any(resource['Type'].startswith(('AWS::IAM::', 'AWS::ECS::')) for resource in resources.values())
+
+
+if __name__ == '__main__':
+    verify(json.loads(Path(sys.argv[1]).read_text()))

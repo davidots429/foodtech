@@ -2,10 +2,13 @@ import os
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
+from foodtech_ai_gateway.claim_check import EncryptedClaim
+from foodtech_ai_gateway.claim_check_queue import ClaimCheckQueue, DynamoClaimStore
+from foodtech_ai_gateway.external_claim_intake import ExternalClaimIntake
 from foodtech_ai_gateway.external_flow import ExternalFlow, ExternalFlowError, FIXTURE_PROMPT
 from foodtech_ai_gateway.main import app
 from foodtech_ai_gateway.policy import Caller, Credential, Model, Tier
@@ -77,6 +80,56 @@ class ExternalFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.budget("tenant-a", "openai").calls_remaining, 0)
         self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd,
                          Decimal("0.9998"))
+
+    async def test_gateway_retries_failed_queue_publication_without_rewriting_quote_and_claim(self):
+        registry = self.registry
+        registry.client.auth_states['USER#tenant-a']['epoch'] = 5
+        cipher, sqs = Mock(), Mock()
+
+        def get_item(**request):
+            key = registry.client._decode(request['Key'])
+            record = registry.resource.table.items.get((key['pk'], key['sk']))
+            return {} if record is None else {'Item': registry._av(record)}
+
+        registry.client.get_item = get_item
+        store = DynamoClaimStore(client=registry.client, table_name='claims-test', registry=registry)
+        cipher.seal.side_effect = lambda ref, *, policy_version, payload: EncryptedClaim(
+            ref, policy_version, b'encrypted fixture', b'wrapped-dek')
+        queue = ClaimCheckQueue(store=store, kms_cipher=cipher, sqs=sqs, queue_url='fake',
+                                 clock=lambda: datetime.now(timezone.utc).timestamp())
+        intake = ExternalClaimIntake(queue=queue, pseudonym=lambda *_: 'psn.synthetic.queue',
+                                     performance_target_seconds=5, policy_version='queue-v1')
+        sqs.send_message.side_effect = [OSError('response lost'), {'MessageId': 'fixture'}]
+        quote = ExternalFlow(registry).preview('tenant-a', 'gpt-4o-mini', 'key-1')
+        url = f"/internal/ai/external/quotes/{quote['quote_id']}/confirm"
+        body = {'tenant_id': 'tenant-a', 'notice_version': quote['notice_version'], 'auth_epoch': 5}
+
+        with patch.dict(os.environ, {'FOODTECH_EXTERNAL_EXECUTION_ENABLED': 'true'}), \
+             patch.object(app.state, 'mtls_listener', True, create=True), \
+             patch.object(app.state, 'gateway_service', self.service, create=True), \
+             patch.object(app.state, 'external_claim_intake', intake, create=True):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://gateway') as client:
+                response = await client.post(url, json=body)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(registry.quote(quote['quote_id'])['state'], 'USED')
+                metadata = registry.resource.table.items[(f"EXEC#{quote['execution_id']}", "META")]
+                claim = registry.resource.table.items[(f"CLAIM#{quote['execution_id']}", "META")]
+                self.assertEqual(metadata['claim_reference']['attempt_id'], claim['attempt_id'])
+                self.assertEqual(claim['encrypted_dek'], b'wrapped-dek')
+                initial_txn = next(txn for txn in registry.client.calls
+                                   if any(entry.get('Put', {}).get('TableName') == 'claims-test' for entry in txn))
+                self.assertEqual([entry['Put']['TableName'] for entry in initial_txn if 'Put' in entry],
+                                 ['registry-test', 'registry-test', 'claims-test'])
+                response = await client.post(url, json=body)
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(response.json(), {'execution_id': quote['execution_id'], 'state': 'PENDING'})
+                self.assertEqual(sqs.send_message.call_args_list[0], sqs.send_message.call_args_list[1])
+                self.assertNotIn(FIXTURE_PROMPT, sqs.send_message.call_args.kwargs['MessageBody'])
+                registry.client.auth_states['USER#tenant-a']['epoch'] = 6
+                self.assertEqual((await client.post(url, json=body)).status_code, 503)
+                self.assertEqual(sqs.send_message.call_count, 2)
+                cipher.seal.assert_called_once()
+                self.assertEqual(self.provider.calls, 0)
 
     async def test_gateway_route_is_disabled_by_default_and_uses_fixture(self):
         app.state.mtls_listener = True
