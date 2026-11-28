@@ -130,7 +130,7 @@ class AtomicClient:
                     raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 expected = self._decode(spec['ExpressionAttributeValues']).get(':expected_epoch')
                 if expected is not None and state.get('epoch') != expected:
-                    raise TransactionCanceledException()
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 continue
             if spec["TableName"] == "deletion-registry-test":
                 request = self._decode(spec["ExpressionAttributeValues"])[":request"]

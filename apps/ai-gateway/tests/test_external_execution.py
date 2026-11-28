@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from foodtech_ai_gateway.policy import Caller, Consent, Credential, Execution, Feature, Model, Tier
@@ -80,6 +81,30 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd,
                          Decimal("0.99"))
         self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
+
+    async def test_expiry_after_dispatch_authorization_preserves_reservation_without_call(self):
+        with patch('foodtech_ai_gateway.service.time', side_effect=[1000, 1000, 1001]):
+            result = await self.service.execute_external(self.caller, 'run-1', 'synthetic prompt', expires_at=1001)
+        self.assertEqual((result.state, result.error_code), ('INDETERMINATE', 'DISPATCH_RECONCILIATION_REQUIRED'))
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(self.registry.execution_state('run-1'), 'RESERVED')
+        self.assertTrue(self.registry.resource.table.items['EXEC#run-1', 'META']['external_dispatch_authorized'])
+        self.assertIsNone(self.registry.execution_result('run-1'))
+
+    async def test_queued_execution_rechecks_epoch_after_credential_decryption(self):
+        account = self.registry.client.auth_states['USER#tenant-a']
+        account['epoch'] = 5
+        decrypt = self.vault.decrypt
+
+        def revoke_session(record):
+            secret = decrypt(record)
+            account['epoch'] = 6
+            return secret
+
+        self.vault.decrypt = revoke_session
+        outcome = await self.service.execute_external(self.caller, 'run-1', 'synthetic prompt', expected_epoch=5)
+        self.assertEqual((outcome.state, outcome.error_code), ('FAILED', 'EXTERNAL_DISPATCH_REJECTED'))
+        self.assertEqual(self.provider.calls, 0)
 
     async def test_provider_failure_is_redacted_and_keeps_reservation(self):
         self.service.provider = FakeProvider(fail=True)

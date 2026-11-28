@@ -1,6 +1,7 @@
 """DynamoDB persistence and SQS metadata transport for encrypted AI claims."""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 
 from boto3.dynamodb.types import Binary, TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
@@ -10,6 +11,13 @@ from .claim_check import ClaimReference, EncryptedClaim, MAX_RETENTION_SECONDS
 
 class ClaimConflict(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ClaimExecution:
+    tenant_id: str = field(repr=False)
+    epoch: int
+    state: str
 
 
 class DynamoClaimStore:
@@ -42,11 +50,15 @@ class DynamoClaimStore:
         try:
             self.client.transact_write_items(TransactItems=[
                 self.registry._active_tenant_guard(tenant_id, expected_epoch=auth_epoch),
-                {'ConditionCheck': {'TableName': self.registry.table_name,
+                {'Update': {'TableName': self.registry.table_name,
                     'Key': self._encode({'pk': f'EXEC#{reference.job_id}', 'sk': 'META'}),
-                    'ConditionExpression': '#state = :pending AND tenant_id = :owner',
-                    'ExpressionAttributeNames': {'#state': 'state'},
-                    'ExpressionAttributeValues': self._encode({':pending': 'PENDING', ':owner': tenant_id}),
+                    'ConditionExpression': '#state = :pending AND tenant_id = :owner '
+                        'AND (attribute_not_exists(claim_reference) OR '
+                        '(claim_reference = :reference AND claim_auth_epoch = :epoch))',
+                    'UpdateExpression': 'SET claim_reference = :reference, claim_auth_epoch = :epoch, #version = #version + :one',
+                    'ExpressionAttributeNames': {'#state': 'state', '#version': 'version'},
+                    'ExpressionAttributeValues': self._encode({':pending': 'PENDING', ':owner': tenant_id,
+                        ':reference': asdict(reference), ':epoch': auth_epoch, ':one': 1}),
                     'ReturnValuesOnConditionCheckFailure': 'NONE'}},
                 {'Put': {'TableName': self.table_name, 'Item': attributes,
                          'ConditionExpression': f'attribute_not_exists(pk) OR ({condition})',
@@ -59,6 +71,57 @@ class DynamoClaimStore:
                     for reason in (error.response.get('CancellationReasons') or [])):
                 raise ClaimConflict('AI claim or account state changed') from None
             raise
+
+    def execution_binding(self, reference):
+        item = self.client.get_item(TableName=self.registry.table_name,
+            Key=self._encode({'pk': f'EXEC#{reference.job_id}', 'sk': 'META'}), ConsistentRead=True,
+            ProjectionExpression='tenant_id, claim_reference, claim_auth_epoch, #state',
+            ExpressionAttributeNames={'#state': 'state'}).get('Item')
+        if not item or item.get('claim_reference') != self._encode({'ref': asdict(reference)})['ref']:
+            return None
+        try:
+            row = {name: self.deserializer.deserialize(value) for name, value in item.items()}
+            epoch, tenant, state = row['claim_auth_epoch'], row['tenant_id'], row['state']
+            if (not isinstance(epoch, Decimal) or not epoch.is_finite() or not 0 <= epoch < 2**63
+                    or epoch != int(epoch) or not isinstance(tenant, str) or not tenant or len(tenant) > 128
+                    or state not in {'PENDING', 'RESERVED', 'SUCCEEDED', 'FAILED'}):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ClaimConflict('invalid AI claim execution binding') from None
+        return ClaimExecution(tenant, int(epoch), state)
+
+    def record_expired(self, reference, *, now):
+        binding = self.execution_binding(reference)
+        if binding is None or binding.state != 'PENDING':
+            return False
+        pk = f'EXEC#{reference.job_id}'
+        try:
+            self.client.transact_write_items(TransactItems=[
+                self.registry._active_tenant_guard(binding.tenant_id, expected_epoch=binding.epoch),
+                {'Update': {'TableName': self.registry.table_name, 'Key': self._encode({'pk': pk, 'sk': 'META'}),
+                    'ConditionExpression': '#state = :pending AND tenant_id = :owner '
+                                           'AND claim_reference = :reference AND claim_auth_epoch = :epoch',
+                    'UpdateExpression': 'SET #state = :failed, #version = #version + :one',
+                    'ExpressionAttributeNames': {'#state': 'state', '#version': 'version'},
+                    'ExpressionAttributeValues': self._encode({':pending': 'PENDING', ':owner': binding.tenant_id,
+                        ':reference': asdict(reference), ':epoch': binding.epoch, ':failed': 'FAILED', ':one': 1}),
+                    'ReturnValuesOnConditionCheckFailure': 'NONE'}},
+                {'Put': {'TableName': self.registry.table_name, 'ConditionExpression': 'attribute_not_exists(pk)',
+                         'Item': self._encode({'pk': pk, 'sk': 'RESULT', 'state': 'FAILED',
+                             'error_code': 'EXPIRED_RETRY_REQUIRED', 'actual_cost_usd': 0,
+                             'expires': now + 90 * 86400}),
+                         'ReturnValuesOnConditionCheckFailure': 'NONE'}},
+            ])
+        except ClientError as error:
+            if not (error.response.get('Error', {}).get('Code') == 'TransactionCanceledException'
+                    and any(reason.get('Code') == 'ConditionalCheckFailed'
+                            for reason in (error.response.get('CancellationReasons') or []))):
+                raise
+            current = self.execution_binding(reference)
+            if current is not None and current.state == 'PENDING':
+                raise ClaimConflict('AI claim expiry could not be recorded') from None
+            return False
+        return True
 
     def get(self, reference):
         item = self.client.get_item(TableName=self.table_name, Key=self._encode(self._key(reference)),
@@ -108,7 +171,7 @@ class ClaimCheckQueue:
         return self.sqs.receive_message(QueueUrl=self.queue_url, MaxNumberOfMessages=1,
             WaitTimeSeconds=wait_seconds, MessageSystemAttributeNames=['ApproximateReceiveCount']).get('Messages', [])
 
-    def process(self, message, *, execute, record_expired):
+    def process(self, message, *, execute, record_expired, already_started=None):
         if not isinstance(message, dict):
             raise ValueError('invalid SQS AI claim message')
         reference = ClaimReference.from_queue_body(message.get('Body'))
@@ -117,6 +180,10 @@ class ClaimCheckQueue:
         count = attributes.get('ApproximateReceiveCount') if isinstance(attributes, dict) else None
         if not isinstance(receipt, str) or not receipt or not isinstance(count, str) or count not in {'1', '2', '3'}:
             return 'RETRY_UNAVAILABLE'
+        if already_started is not None and already_started(reference):
+            self.store.purge(reference)
+            self._acknowledge(receipt)
+            return 'SETTLED'
         if self.clock() >= reference.expires_at:
             return self._expire(reference, receipt, record_expired)
         claim = self.store.get(reference)

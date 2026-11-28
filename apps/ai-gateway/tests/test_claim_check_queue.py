@@ -2,7 +2,7 @@ import json
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from aws_cryptographic_material_providers.mpl import AwsCryptographicMaterialProviders
@@ -12,6 +12,8 @@ from botocore.exceptions import ClientError
 
 from foodtech_ai_gateway.claim_check import ClaimCipher, ClaimReference, EncryptedClaim
 from foodtech_ai_gateway.claim_check_queue import ClaimCheckQueue, ClaimConflict, DynamoClaimStore
+from foodtech_ai_gateway.external_claim_worker import ExternalClaimWorker
+from foodtech_ai_gateway.external_flow import FIXTURE_PROMPT
 from foodtech_ai_gateway.registry import DynamoRegistry
 
 
@@ -68,9 +70,11 @@ class ClaimStoreTests(unittest.TestCase):
         auth = operations[0]['ConditionCheck']
         self.assertIn('deletion_lock_request', auth['ConditionExpression'])
         self.assertEqual(auth['ExpressionAttributeValues'][':expected_epoch'], {'N': '5'})
-        select = operations[1]['ConditionCheck']
+        select = operations[1]['Update']
         self.assertEqual(select['Key']['pk'], {'S': f'EXEC#{self.claim.reference.job_id}'})
-        self.assertEqual(select['ExpressionAttributeValues'], {':pending': {'S': 'PENDING'}, ':owner': {'S': 'alice'}})
+        self.assertEqual(select['ExpressionAttributeValues'][':owner'], {'S': 'alice'})
+        self.assertEqual(select['ExpressionAttributeValues'][':pending'], {'S': 'PENDING'})
+        self.assertIn('claim_reference = :reference AND claim_auth_epoch = :epoch', select['ConditionExpression'])
         put = operations[2]['Put']
         self.assertIn('attribute_not_exists(pk) OR', put['ConditionExpression'])
         self.assertNotIn('alice', str(put))
@@ -99,6 +103,24 @@ class ClaimStoreTests(unittest.TestCase):
         self.assertIn('attempt_id = :attempt', delete['ConditionExpression'])
         self.assertIn('expires_at = :expires', delete['ConditionExpression'])
         self.assertEqual(delete['ReturnValuesOnConditionCheckFailure'], 'NONE')
+
+
+    def test_expiry_records_only_pending_bound_execution_without_charging(self):
+        self.store.stage(self.claim, tenant_id='alice', auth_epoch=5, now=1000)
+        binding = self.client.transact_write_items.call_args.kwargs['TransactItems'][1]['Update']['ExpressionAttributeValues']
+        self.client.get_item.return_value = {'Item': {'tenant_id': {'S': 'alice'}, 'state': {'S': 'RESERVED'},
+            'claim_reference': binding[':reference'], 'claim_auth_epoch': binding[':epoch']}}
+        self.client.transact_write_items.reset_mock()
+        self.assertFalse(self.store.record_expired(self.claim.reference, now=1050))
+        self.client.transact_write_items.assert_not_called()
+        self.client.get_item.return_value['Item']['state'] = {'S': 'PENDING'}
+        self.assertTrue(self.store.record_expired(self.claim.reference, now=1050))
+        ops = self.client.transact_write_items.call_args.kwargs['TransactItems']
+        account, execution, result = [next(iter(op.values())) for op in ops]
+        self.assertEqual(account['ExpressionAttributeValues'][':expected_epoch'], {'N': '5'})
+        self.assertIn('#state = :pending AND tenant_id = :owner', execution['ConditionExpression'])
+        self.assertEqual(result['Item']['error_code'], {'S': 'EXPIRED_RETRY_REQUIRED'})
+        self.assertEqual(result['Item']['actual_cost_usd'], {'N': '0'})
 
 
 class ClaimQueueTests(unittest.TestCase):
@@ -170,3 +192,42 @@ class ClaimQueueTests(unittest.TestCase):
         self.assertTrue(all(call.args[0] == self.claim.reference for call in execute.call_args_list))
         self.store.purge.assert_not_called()
         self.sqs.delete_message.assert_not_called()
+
+
+class ClaimWorkerTests(unittest.TestCase):
+    def setUp(self):
+        store, cipher, sqs, self.clock = Mock(), Mock(), Mock(), Mock(return_value=1000)
+        self.queue = ClaimCheckQueue(store=store, kms_cipher=cipher, sqs=sqs, queue_url='fake', clock=self.clock)
+        self.service = SimpleNamespace(registry=store.registry, execute_external=AsyncMock(
+            return_value=SimpleNamespace(state='SUCCEEDED')))
+        self.worker = ExternalClaimWorker(queue=self.queue, service=self.service)
+        self.reference = reference()
+        self.message = {'Body': self.reference.queue_body(), 'ReceiptHandle': 'receipt',
+                        'Attributes': {'ApproximateReceiveCount': '1'}}
+        store.execution_binding.return_value = SimpleNamespace(tenant_id='alice', epoch=5, state='PENDING')
+        cipher.open.return_value = bytearray(json.dumps({'tenant_id': 'alice', 'prompt': FIXTURE_PROMPT}).encode())
+
+    def test_worker_uses_bound_owner_epoch_and_expiry(self):
+        self.assertEqual(self.worker.process(self.message), 'SETTLED')
+        run = self.service.execute_external.await_args
+        self.assertEqual(run.args[0].tenant_id, 'alice')
+        self.assertEqual(run.args[1], self.reference.job_id)
+        self.assertEqual(run.kwargs, {'expected_epoch': 5, 'expires_at': self.reference.expires_at})
+        self.queue.store.purge.assert_called_once_with(self.reference)
+
+    def test_duplicate_reserved_claim_skips_plaintext_and_provider(self):
+        self.queue.store.execution_binding.return_value.state = 'RESERVED'
+        self.assertEqual(self.worker.process(self.message), 'SETTLED')
+        self.queue.store.get.assert_not_called()
+        self.queue.cipher.open.assert_not_called()
+        self.service.execute_external.assert_not_awaited()
+        self.queue.store.record_expired.assert_not_called()
+
+    def test_worker_does_not_accept_other_tenant_and_wipes_invalid_payload(self):
+        payload = bytearray(json.dumps({'tenant_id': 'other', 'prompt': FIXTURE_PROMPT}).encode())
+        self.queue.cipher.open.return_value = payload
+        with self.assertRaises(ClaimConflict):
+            self.worker.process(self.message)
+        self.assertEqual(payload, bytes(len(payload)))
+        self.service.execute_external.assert_not_awaited()
+        self.queue.sqs.delete_message.assert_not_called()

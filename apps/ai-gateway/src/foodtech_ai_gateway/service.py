@@ -1,5 +1,6 @@
 """Execution-ID-only gateway entry point for the authenticated internal caller."""
 
+from time import time
 from dataclasses import dataclass
 import asyncio
 from datetime import datetime, timezone
@@ -55,7 +56,7 @@ class GatewayService:
 
     def prepare(self, caller: Caller, execution_id: str, *, local_recipe: bool = False,
                 disallow_recipe: bool = False, combi_source_guard: ReceivedCombiReads | None = None,
-                track_external_dispatch: bool = False) -> Decision:
+                track_external_dispatch: bool = False, expected_epoch: int | None = None) -> Decision:
         # The caller supplies no model, credential, consent or cost fields.
         self.registry.begin_request()
         decision = self.policy.authorize(caller, execution_id)
@@ -82,6 +83,8 @@ class GatewayService:
                 options["combi_source_guard"] = combi_source_guard
             if track_external_dispatch:
                 options["track_external_dispatch"] = True
+            if expected_epoch is not None:
+                options["expected_epoch"] = expected_epoch
             self.registry.reserve(execution, model.provider, **options)
         except RegistryConflict:
             return Decision(False, "EXECUTION_CONFLICT_OR_LIMIT_EXCEEDED")
@@ -424,7 +427,10 @@ class GatewayService:
         return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"), response_text=result.text)
 
     async def execute_external(self, caller: Caller, execution_id: str,
-                               prompt: str) -> ExecutionOutcome:
+                               prompt: str, *, expected_epoch: int | None = None,
+                               expires_at: int | None = None) -> ExecutionOutcome:
+        if expires_at is not None and time() >= expires_at:
+            return ExecutionOutcome(execution_id, "DENIED", error_code="EXPIRED_RETRY_REQUIRED")
         if not self.vault or not self.provider:
             return ExecutionOutcome(execution_id, "DENIED",
                                     error_code="EXTERNAL_GATEWAY_NOT_CONFIGURED")
@@ -436,7 +442,8 @@ class GatewayService:
         model = self.registry.model(execution.model_id)
         if not model or model.local or not execution.credential_id:
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_MODEL_REQUIRED")
-        decision = self.prepare(caller, execution_id, disallow_recipe=True, track_external_dispatch=True)
+        options = {} if expected_epoch is None else {"expected_epoch": expected_epoch}
+        decision = self.prepare(caller, execution_id, disallow_recipe=True, track_external_dispatch=True, **options)
         if not decision.allowed:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
         secret: bytearray | None = None
@@ -458,15 +465,18 @@ class GatewayService:
                 raise VaultFailure("CREDENTIAL_NOT_USABLE")
             record = self.vault.read(credential)
             secret = self.vault.decrypt(record)
-            if credential.expires_at and credential.expires_at <= datetime.now(timezone.utc):
+            if ((credential.expires_at and credential.expires_at <= datetime.now(timezone.utc))
+                    or (expires_at is not None and time() >= expires_at)):
                 return self._close_rejected_dispatch(execution)
             try:
-                self.registry.authorize_external_dispatch(execution, model.provider)
+                self.registry.authorize_external_dispatch(execution, model.provider, **options)
             except ExternalDispatchRejected:
                 return self._close_rejected_dispatch(execution)
             except Exception:
                 # The transaction's result can be uncertain. Retain the
                 # reservation for reconciliation rather than start a call.
+                return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="DISPATCH_RECONCILIATION_REQUIRED")
+            if expires_at is not None and time() >= expires_at:
                 return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="DISPATCH_RECONCILIATION_REQUIRED")
             provider_invoked = True
             result = await self.provider.generate(model.provider, model.model_id, prompt, secret)
