@@ -488,3 +488,11 @@ probe 키 부재 확인·최대 시도 횟수·Task 관찰/중지 한도·현재
 `provisionTonkatsuPrivateProbe=true`는 BFF·Broker·Gateway의 사설 연결 확인용 단일 컨테이너 태스크 정의 세 개를 합성한다. 정의를 만든 뒤 실제 시험을 승인받으면 각 원래 송신자의 사설 서브넷과 보안 그룹을 지정해 공인 IP 없이 한 번씩 실행한다. 업무 IAM 역할과 인바운드 리스너는 없으며, 실행 역할은 기존 로그·이미지·TLS 저장소 경계를 사용한다. 각 태스크에는 발신 연결에 필요한 클라이언트 인증서·개인키와 상대 서버 공개 인증서만 주입한다.
 
 프로브는 지정한 사설 호스트를 DNS로 해석하고 서버 핀과 mTLS를 확인한다. 업무 핸들러가 없는 경로에서 404를 받으면 해당 연결을 기록하고 바로 종료한다. 이 증거의 범위는 네 연결의 DNS/TLS이며 업무 권한·데이터 처리·모델 응답은 별도 종단간 시험에서 확인한다.
+
+## 개발 프롬프트·피드백 원문 저장소
+
+`-c provisionPromptStorage=true`는 명시적 개발 계정의 `FoodtechPromptStorage-dev`를 합성한다. 전용 버킷 `foodtech-prompts-<account>-dev`는 공개 접근 차단, 버킷 소유자 강제, TLS, 별도 고객 관리 KMS 키 및 버전 관리를 적용한다. 버킷·정책·키는 보존하며 스택 종료 보호를 설정한다. 객체 저장·읽기·버전 조회·삭제는 전용 역할과 Gateway Endpoint 경계를 적용하기 전까지 차단된다.
+
+현재 버전은 90일, 비현재 버전은 비현재가 된 뒤 7일에 Lifecycle 만료 대상이 된다. 다른 버전이 없는 만료 삭제 마커에는 별도 정리 규칙을 적용한다. 현재 버전 만료 시 S3는 삭제 마커를 추가하며 처리는 비동기다. 90일 원문 Hard Delete와 삭제 승인 후 모든 버전·마커 파기는 전용 Worker와 전수 잔존 검증으로 증명한다. [S3 Lifecycle 만료 동작](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html)
+
+객체 키에는 무작위 ID를 사용하고 사용자 ID·이메일·tenant 명칭을 넣지 않는다. 테스트와 운영 접근 역할, 로그 및 CloudTrail 데이터 이벤트 등 관측 설정은 저장 접근을 열기 전에 검토한다. 실제 생성 후 저장·요청·KMS 비용이 발생할 수 있다. [S3 요금](https://aws.amazon.com/s3/pricing/) · [KMS 요금](https://aws.amazon.com/kms/pricing/)
