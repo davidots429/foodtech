@@ -412,6 +412,12 @@ jobs:
           python3 -c "from pathlib import Path; assert 'sourceGrantImageUri must be the reviewed immutable maintenance workload image' in Path('/tmp/foodtech-source-grant-runtime-mutable-rejected.log').read_text()"
           if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechSourceGrantRuntime-dev --strict --no-lookups -c provisionSourceGrantRuntime=true -c principalProvisioningEnabled=true -c sourceGrantImageUri="$image" --output /tmp/foodtech-source-grant-no-target > /tmp/foodtech-source-grant-no-target.log 2>&1; then exit 1; fi
           python3 -c "from pathlib import Path; assert 'sourceGrantTargetSubject must be an explicit valid reviewed subject' in Path('/tmp/foodtech-source-grant-no-target.log').read_text()"
+      - name: Check manual source access proof task
+        working-directory: infra/cdk
+        run: |
+          image="123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/maintenance-dev@sha256:$(printf 'a%.0s' {1..64})"
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechSourceAccessProofTask-dev --strict --no-lookups -c provisionSourceAccessProofTask=true -c sourceAccessProofImage="$image" --output /tmp/foodtech-source-access-proof-cdk > /dev/null
+          python3 ../../tests/config/check_source_access_proof_task.py /tmp/foodtech-source-access-proof-cdk/FoodtechSourceAccessProofTask-dev.template.json
       - name: Check manual identity role read probe
         working-directory: infra/cdk
         run: |

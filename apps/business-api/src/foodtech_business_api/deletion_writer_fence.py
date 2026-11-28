@@ -1,9 +1,17 @@
 """Read a separately verified writer fence for one locked deletion request."""
 
 import re
+from dataclasses import dataclass
 from uuid import UUID
 
 from .subject_identity import valid_subject
+
+
+@dataclass(frozen=True)
+class VerifiedWriterFence:
+    registry_version: int
+    policy_version: str
+    verification_digest: str
 
 
 class DeletionWriterFence:
@@ -17,6 +25,9 @@ class DeletionWriterFence:
         self.store = progress_store
 
     def held(self, *, subject: str, request_id: str) -> bool:
+        return self.snapshot(subject=subject, request_id=request_id) is not None
+
+    def snapshot(self, *, subject: str, request_id: str) -> VerifiedWriterFence | None:
         try:
             if not valid_subject(subject) or str(UUID(request_id)) != request_id:
                 raise ValueError
@@ -42,24 +53,25 @@ class DeletionWriterFence:
         ])
         rows = result.get("Responses")
         if not isinstance(rows, list) or len(rows) != len(keys):
-            return False
+            return None
         items = [row.get("Item") if isinstance(row, dict) else None for row in rows]
         if any(not isinstance(item, dict) or any(item.get(name) != value for name, value in encode(key).items())
                for key, item in zip(keys, items, strict=True)):
-            return False
+            return None
         auth, registry, fence = items
         if (auth.get("suspended") != {"BOOL": True} or auth.get("deletion_lock_request") != {"S": request_id}
                 or registry.get("status") != {"S": "DELETING"} or registry.get("request_id") != {"S": request_id}
                 or "reconciliation_hold_until" in registry or fence.get("state") != {"S": "HELD"}):
-            return False
+            return None
         try:
             version = registry["version"]["N"]
             policy = registry["policy_version"]["S"]
             digest = fence["verification_digest"]["S"]
-            return (re.fullmatch(r"[1-9][0-9]{0,18}", version) is not None and int(version) < 2**63
+            valid = (re.fullmatch(r"[1-9][0-9]{0,18}", version) is not None and int(version) < 2**63
                     and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", policy) is not None
                     and re.fullmatch(r"[a-f0-9]{64}", digest) is not None
                     and fence["registry_version"] == registry["version"]
                     and fence["policy_version"] == registry["policy_version"])
         except (KeyError, TypeError, ValueError):
-            return False
+            return None
+        return VerifiedWriterFence(int(version), policy, digest) if valid else None
