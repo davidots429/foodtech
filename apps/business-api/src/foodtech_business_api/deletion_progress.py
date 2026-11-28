@@ -46,7 +46,8 @@ class DeletionProgressStore:
             {'Get': {'TableName': self.auth_table, 'Key': encode({'pk': f'USER#{subject}'}),
                      'ProjectionExpression': 'suspended, deletion_lock_request'}},
             {'Get': {'TableName': self.registry_table, 'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
-                     'ProjectionExpression': '#status', 'ExpressionAttributeNames': {'#status': 'status'}}},
+                     'ProjectionExpression': '#status, request_id, reconciliation_hold_until',
+                     'ExpressionAttributeNames': {'#status': 'status'}}},
             {'Get': {'TableName': self.progress_table, 'Key': encode({'pk': f'REQ#{request_id}', 'sk': f'DOMAIN#{domain}'}),
                      'ProjectionExpression': '#version, #state, encrypted_checkpoint',
                      'ExpressionAttributeNames': {'#version': 'version', '#state': 'state'}}},
@@ -58,7 +59,8 @@ class DeletionProgressStore:
             auth, registry, progress = (entry.get('Item') for entry in entries)
             if not auth or auth.get('deletion_lock_request') != {'S': request_id} or \
                     auth.get('suspended') != {'BOOL': True} or not registry or \
-                    registry.get('status') != {'S': 'DELETING'}:
+                    registry.get('status') != {'S': 'DELETING'} or registry.get('request_id') != {'S': request_id} or \
+                    'reconciliation_hold_until' in registry:
                 raise DeletionProgressConflict
             if progress is None:
                 return None
@@ -120,8 +122,10 @@ class DeletionProgressStore:
                     'ReturnValuesOnConditionCheckFailure': 'NONE'}},
                 {'ConditionCheck': {'TableName': self.registry_table,
                     'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
-                    'ConditionExpression': '#status = :active', 'ExpressionAttributeNames': {'#status': 'status'},
-                    'ExpressionAttributeValues': encode({':active': 'DELETING'}),
+                    'ConditionExpression': '#status = :active AND request_id = :request '
+                                           'AND attribute_not_exists(reconciliation_hold_until)',
+                    'ExpressionAttributeNames': {'#status': 'status'},
+                    'ExpressionAttributeValues': encode({':active': 'DELETING', ':request': request_id}),
                     'ReturnValuesOnConditionCheckFailure': 'NONE'}},
                 {'Update': {'TableName': self.progress_table,
                     'Key': encode({'pk': f'REQ#{request_id}', 'sk': f'DOMAIN#{domain}'}),

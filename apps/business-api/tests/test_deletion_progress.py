@@ -33,7 +33,11 @@ class ProgressTests(unittest.TestCase):
         ops = self.client.calls[-1]['TransactItems']
         self.assertEqual([next(iter(op)) for op in ops], ['ConditionCheck', 'ConditionCheck', 'Update'])
         self.assertIn('deletion_lock_request', ops[0]['ConditionCheck']['ConditionExpression'])
-        self.assertEqual(ops[1]['ConditionCheck']['ExpressionAttributeValues'][':active'], {'S': 'DELETING'})
+        guard = ops[1]['ConditionCheck']
+        self.assertEqual(guard['ExpressionAttributeValues'],
+                         {':active': {'S': 'DELETING'}, ':request': {'S': self.args['request_id']}})
+        self.assertIn('request_id = :request', guard['ConditionExpression'])
+        self.assertIn('attribute_not_exists(reconciliation_hold_until)', guard['ConditionExpression'])
         self.assertEqual(ops[2]['Update']['ConditionExpression'], 'attribute_not_exists(pk)')
         self.assertEqual(self.store.save(**{**self.args, 'expected_version': 1, 'state': 'VERIFYING'}), 2)
         update = self.client.calls[-1]['TransactItems'][2]['Update']
@@ -61,7 +65,7 @@ class ProgressTests(unittest.TestCase):
                 return b'cursor'
         self.client.responses = [
             {'Item': {'deletion_lock_request': {'S': self.args['request_id']}, 'suspended': {'BOOL': True}}},
-            {'Item': {'status': {'S': 'DELETING'}}},
+            {'Item': {'status': {'S': 'DELETING'}, 'request_id': {'S': self.args['request_id']}}},
             {'Item': {'version': {'N': '3'}, 'state': {'S': 'VERIFYING'}, 'encrypted_checkpoint': {'B': b'sealed'}}},
         ]
         scope = {k: self.args[k] for k in ('subject', 'request_id', 'domain')}
@@ -72,6 +76,16 @@ class ProgressTests(unittest.TestCase):
         with self.assertRaises(DeletionProgressConflict):
             self.store.load_checkpoint(cipher=Cipher(), **scope)
         self.client.responses[0]['Item']['deletion_lock_request'] = {'S': self.args['request_id']}
+        registry = self.client.responses[1]['Item']
+        self.assertIn('reconciliation_hold_until', self.client.calls[-1]['TransactItems'][1]['Get']['ProjectionExpression'])
+        registry['reconciliation_hold_until'] = {'N': '1'}
+        with self.assertRaises(DeletionProgressConflict):
+            self.store.load_checkpoint(cipher=Cipher(), **scope)
+        del registry['reconciliation_hold_until']
+        registry['request_id'] = {'S': str(uuid4())}
+        with self.assertRaises(DeletionProgressConflict):
+            self.store.load_checkpoint(cipher=Cipher(), **scope)
+        registry['request_id'] = {'S': self.args['request_id']}
         self.client.responses[2] = {}
         self.assertIsNone(self.store.load_checkpoint(cipher=Cipher(), **scope))
 

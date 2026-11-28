@@ -5,7 +5,7 @@ from uuid import UUID
 
 from boto3.dynamodb.types import Binary, TypeSerializer
 
-from .legacy_tenant_inventory import reconcile_reserved_page
+from .legacy_tenant_inventory import _deletion_request_check, reconcile_reserved_page
 
 _INITIAL = {'pk': '__initial__', 'sk': '__initial__'}
 _FINISHED = {'pk': '__finished__', 'sk': '__finished__'}
@@ -43,10 +43,7 @@ class InventoryScanProgressStore:
                                    'ExpressionAttributeValues': self._av({':request': request_id, ':yes':True})}}
 
     def _request(self, request_id):
-        return {'ConditionCheck': {'TableName':self.deletion_registry_table,
-            'Key':self._av({'pk':'REGISTRY','sk':f'REQ#{request_id}'}),
-            'ConditionExpression':'#status = :active','ExpressionAttributeNames':{'#status':'status'},
-            'ExpressionAttributeValues':self._av({':active':'DELETING'})}}
+        return _deletion_request_check(self.deletion_registry_table, request_id, self._av)
 
     def start(self, job_id, subject, request_id, source_arn):
         key = self._job(job_id)

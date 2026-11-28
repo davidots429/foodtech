@@ -20,7 +20,7 @@ u,q,x=str(uuid4()),str(uuid4()),uuid4().hex;ak={'pk':f'USER#{u}'};rk={'pk':'REGI
 created=[]
 if progress.query(KeyConditionExpression=Key('pk').eq(f'REQ#{q}'),ConsistentRead=True)['Items']:raise RuntimeError('request collision')
 try:
- for table,item in [(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(registry,{**rk,'status':'DELETING'}),(source,{**sk,'tenant_id':u})]:
+ for table,item in [(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(registry,{**rk,'request_id':q,'status':'DELETING'}),(source,{**sk,'tenant_id':u})]:
   table.put_item(Item=item,ConditionExpression='attribute_not_exists(pk)');created.append((table,{k:item[k] for k in ('pk','sk') if k in item}))
  store=DeletionProgressStore(auth_table=auth.name,registry_table=registry.name,progress_table=progress.name,client=s.client('dynamodb'))
  cipher=DeletionCheckpointCipher(key,'dev',source_table_arn=source.table_arn,kms_client=s.client('kms'))

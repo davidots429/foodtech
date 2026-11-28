@@ -24,7 +24,7 @@ db=s.resource('dynamodb'); auth=db.Table('foodtech-auth-sessions-dev'); reg=db.T
 outputs=s.client('cloudformation').describe_stacks(StackName='FoodtechCredentialVault-dev')['Stacks'][0]['Outputs']; key=next(x['OutputValue'] for x in outputs if x['OutputKey']=='CredentialStorageKeyArn')
 u,q=str(uuid4()),str(uuid4()); pk=f'SCOPE#USER#{u}#JOB#job'; other=f'SCOPE#USER#{uuid4()}#JOB#other'
 ak={'pk':f'USER#{u}'}; rk={'pk':'REGISTRY','sk':f'REQ#{q}'}
-entries=[(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(reg,{**rk,'status':'DELETING'}),
+entries=[(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(reg,{**rk,'request_id':q,'status':'DELETING'}),
  (src,{'pk':pk,'sk':'META','owner_subject':u,'job_id':'job','version':1,'menu':'JEYUK',
        'source_binding':{'source_id':'synthetic-rest','device_id':'mockprofile-110-a-001','batch_id':'jeyuk-'+u}}),
  (src,{'pk':'JEYUK#jeyuk-'+u,'sk':'BINDING','job_pk':pk,'job_id':'job'}),

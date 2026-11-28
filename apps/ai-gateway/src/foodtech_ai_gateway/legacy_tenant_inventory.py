@@ -37,6 +37,18 @@ class RegistryDeletionConflict(Exception):
     pass
 
 
+def _deletion_request_check(table: str, request_id: str, encode) -> dict:
+    return {'ConditionCheck': {
+        'TableName': table,
+        'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
+        'ConditionExpression': '#status = :active AND request_id = :request '
+                               'AND attribute_not_exists(reconciliation_hold_until)',
+        'ExpressionAttributeNames': {'#status': 'status'},
+        'ExpressionAttributeValues': encode({':active': 'DELETING', ':request': request_id}),
+        'ReturnValuesOnConditionCheckFailure': 'NONE',
+    }}
+
+
 def _scope(tenant: str, limit: int) -> None:
     if not isinstance(tenant, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', tenant) or \
             type(limit) is not int or not 1 <= limit <= 100:
@@ -175,10 +187,7 @@ def ensure_reserved_marker(client, *, auth_table: str, registry_table: str, dele
             {'ConditionCheck': {'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
                                 'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
                                 'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
-            {'ConditionCheck': {'TableName': deletion_registry_table,
-                                'Key': encode({'pk':'REGISTRY','sk':f'REQ#{request_id}'}),
-                                'ConditionExpression':'#status = :active', 'ExpressionAttributeNames':{'#status':'status'},
-                                'ExpressionAttributeValues':encode({':active':'DELETING'})}},
+            _deletion_request_check(deletion_registry_table, request_id, encode),
             {'ConditionCheck': {'TableName': registry_table,
                                 'Key': encode({'pk': f'EXEC#{execution_id}', 'sk': 'META'}),
                                 'ConditionExpression': 'tenant_id = :tenant AND #state = :reserved',
@@ -221,10 +230,7 @@ def reconcile_reserved_page(table, client, *, auth_table: str, registry_table: s
                 'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
                 'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
                 'ExpressionAttributeValues': encode({':request': request_id, ':yes':True})}},
-                {'ConditionCheck': {'TableName':deletion_registry_table,
-                 'Key':encode({'pk':'REGISTRY','sk':f'REQ#{request_id}'}),
-                 'ConditionExpression':'#status = :active','ExpressionAttributeNames':{'#status':'status'},
-                 'ExpressionAttributeValues':encode({':active':'DELETING'})}}])
+                _deletion_request_check(deletion_registry_table, request_id, encode)])
         except client.exceptions.TransactionCanceledException as exc:
             if any(reason.get('Code') == 'ConditionalCheckFailed' for reason in exc.response.get('CancellationReasons', [])):
                 raise ActiveReconciliationConflict from exc
@@ -269,10 +275,7 @@ def observe_active_markers(table, client, *, auth_table: str, deletion_registry_
                 'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
                 'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
                 'ExpressionAttributeValues': encode({':request': request_id, ':yes':True})}},
-                {'ConditionCheck': {'TableName':deletion_registry_table,
-                 'Key':encode({'pk':'REGISTRY','sk':f'REQ#{request_id}'}),
-                 'ConditionExpression':'#status = :active','ExpressionAttributeNames':{'#status':'status'},
-                 'ExpressionAttributeValues':encode({':active':'DELETING'})}}])
+                _deletion_request_check(deletion_registry_table, request_id, encode)])
         except client.exceptions.TransactionCanceledException as exc:
             if any(reason.get('Code') == 'ConditionalCheckFailed'
                    for reason in (exc.response.get('CancellationReasons') or [])):
@@ -333,10 +336,7 @@ def delete_registry_key(table, client, *, auth_table: str, deletion_registry_tab
     operations = [{'ConditionCheck': {'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
         'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
         'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
-        {'ConditionCheck': {'TableName': deletion_registry_table,
-        'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
-        'ConditionExpression': '#status = :active', 'ExpressionAttributeNames': {'#status': 'status'},
-        'ExpressionAttributeValues': encode({':active': 'DELETING'})}}]
+        _deletion_request_check(deletion_registry_table, request_id, encode)]
     if execution:
         operations.append({'ConditionCheck': {'TableName': table_name,
             'Key': encode({'pk': f'ACTIVE#{tenant}', 'sk': partition}),
@@ -424,10 +424,7 @@ def delete_credential_pair(client, *, auth_table: str, registry_table: str, vaul
             {'ConditionCheck': {'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
                                 'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
                                 'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
-            {'ConditionCheck': {'TableName': deletion_registry_table,
-                                'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
-                                'ConditionExpression': '#status = :active', 'ExpressionAttributeNames': {'#status': 'status'},
-                                'ExpressionAttributeValues': encode({':active': 'DELETING'})}},
+            _deletion_request_check(deletion_registry_table, request_id, encode),
             {'Delete': {'TableName': registry_table, 'Key': encode(key),
                         'ConditionExpression': 'attribute_not_exists(pk) OR (tenant_id = :tenant AND credential_id = :id AND tenant_pseudonym = :pseudonym AND vault_ref = :vault)',
                         'ExpressionAttributeValues': encode({':tenant': tenant, ':id': credential_id,
