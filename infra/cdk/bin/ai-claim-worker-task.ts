@@ -17,7 +17,6 @@ export class AiClaimWorkerTaskStack extends Stack {
     }).valueAsString;
     const image = parameter("WorkerImageUri",
       `^${account}[.]dkr[.]ecr[.]${region}[.]amazonaws[.]com/foodtech/ai-gateway@sha256:[a-f0-9]{64}$`);
-    const workerRoleArn = parameter("WorkerTaskRoleArn", `^arn:aws:iam::${account}:role/foodtech-ai-claim-worker-task-dev$`);
     const key = (name: string) => parameter(name,
       `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`);
     const envelopeKey = key("ClaimEnvelopeKeyArn");
@@ -32,13 +31,76 @@ export class AiClaimWorkerTaskStack extends Stack {
       retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.RETAIN,
     });
-    const executionRole = new iam.Role(this, "ExecutionRole", {
-      assumedBy: new iam.ServicePrincipal("ecs-tasks.amazonaws.com", { conditions: {
-        StringEquals: { "aws:SourceAccount": account },
-        ArnLike: { "aws:SourceArn": `arn:aws:ecs:${region}:${account}:*` },
-      } }),
+    const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com", { conditions: {
+      StringEquals: { "aws:SourceAccount": account },
+      ArnLike: { "aws:SourceArn": `arn:aws:ecs:${region}:${account}:*` },
+    } });
+    const executionRole = new iam.Role(this, "ExecutionRole", { assumedBy: taskPrincipal() });
+    const workerRole = new iam.Role(this, "WorkerTaskRole", {
+      roleName: "foodtech-ai-claim-worker-task-dev", assumedBy: taskPrincipal(),
     });
     const regional = { StringEquals: { "aws:RequestedRegion": region } };
+    const addWorkerPolicy = (actions: string[], resource: string, conditions: Record<string, unknown>) => {
+      workerRole.addToPolicy(new iam.PolicyStatement({ actions, resources: [resource], conditions }));
+    };
+
+    addWorkerPolicy(["sqs:ReceiveMessage", "sqs:DeleteMessage"],
+      `arn:aws:sqs:${region}:${account}:foodtech-ai-claims-dev`, regional);
+    const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/foodtech-${name}-dev`;
+    const addressed = (
+      leading: string[], options: { transactional?: boolean; writes?: boolean; attributes?: string[] } = {},
+    ) => ({
+      StringEquals: { "aws:RequestedRegion": region },
+      ...(options.transactional
+        ? { "ForAnyValue:StringEquals": { "dynamodb:EnclosingOperation": ["TransactWriteItems"] } }
+        : {}),
+      ...(options.writes ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
+      "ForAllValues:StringLike": { "dynamodb:LeadingKeys": leading },
+      ...(options.attributes ? { "ForAllValues:StringEquals": { "dynamodb:Attributes": options.attributes } } : {}),
+      Null: {
+        "dynamodb:LeadingKeys": "false",
+        ...(options.attributes ? { "dynamodb:Attributes": "false" } : {}),
+      },
+    });
+    addWorkerPolicy(["dynamodb:GetItem"], table("ai-claims"), addressed(["CLAIM#*"]));
+    addWorkerPolicy(["dynamodb:DeleteItem"], table("ai-claims"), addressed(["CLAIM#*"], { writes: true }));
+    addWorkerPolicy(["dynamodb:GetItem"], table("ai-credential-vault"), addressed(["CREDENTIAL#*"]));
+    addWorkerPolicy(["dynamodb:ConditionCheckItem"], table("auth-sessions"), addressed(["USER#*"], {
+      writes: true, attributes: ["pk", "epoch", "suspended", "deletion_lock_request"],
+    }));
+
+    const registry = table("ai-execution-registry");
+    const limits = ["LIMIT#????-??#TENANT#*", "LIMIT#????-??#PROJECT#GLOBAL",
+      ...["openai", "anthropic", "google"].map(provider => `LIMIT#????-??#PROVIDER#${provider}`)];
+    const versioned = ["MODEL#*", "CREDENTIAL#*", "CONSENT#*"];
+    addWorkerPolicy(["dynamodb:GetItem"], registry, addressed([
+      "EXEC#*", ...versioned, ...limits, "LIMIT#????-??#PROVIDER#ollama",
+    ]));
+    const transaction = { transactional: true, writes: true };
+    addWorkerPolicy(["dynamodb:ConditionCheckItem"], registry, addressed(versioned, { writes: true }));
+    addWorkerPolicy(["dynamodb:UpdateItem"], registry, addressed(["EXEC#*"], { ...transaction,
+      attributes: ["pk", "sk", "state", "version", "tenant_id", "claim_reference", "claim_auth_epoch",
+        "reserved_provider", "external_dispatch_protocol", "external_dispatch_period", "external_dispatch_authorized",
+        "actual_cost_usd", "settlement_status", "unreconciled_usd", "result_suppressed"],
+    }));
+    addWorkerPolicy(["dynamodb:UpdateItem"], registry, addressed(limits, { ...transaction,
+      attributes: ["pk", "sk", "version", "remaining_usd", "calls_remaining"],
+    }));
+    addWorkerPolicy(["dynamodb:PutItem"], registry, addressed(["EXEC#*"], { ...transaction,
+      attributes: ["pk", "sk", "state", "model_id", "provider", "actual_cost_usd", "settlement_status",
+        "unreconciled_usd", "completed_at", "expires", "response_text", "error_code"],
+    }));
+    addWorkerPolicy(["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"], registry,
+      addressed(["ACTIVE#*"], { ...transaction, attributes: ["pk", "sk", "external_dispatch_authorized"] }));
+
+    for (const [arn, purpose] of [[envelopeKey, "AI_CLAIM_CHECK"], [vaultKey, "EXTERNAL_AI_CREDENTIAL"]]) {
+      addWorkerPolicy(["kms:Decrypt"], arn, { StringEquals: {
+        "aws:RequestedRegion": region,
+        "kms:EncryptionContext:purpose": purpose,
+        "kms:EncryptionContext:environment": stage,
+        "kms:EncryptionContext:schema_version": "1",
+      } });
+    }
     executionRole.addToPolicy(new iam.PolicyStatement({
       actions: ["ecr:GetAuthorizationToken"], resources: ["*"], conditions: regional,
     }));
@@ -74,7 +136,7 @@ export class AiClaimWorkerTaskStack extends Stack {
       networkMode: "awsvpc",
       cpu: "256",
       memory: "512",
-      taskRoleArn: workerRoleArn,
+      taskRoleArn: workerRole.roleArn,
       executionRoleArn: executionRole.roleArn,
       containerDefinitions: [{
         name: "claim", image, essential: true, user: "10001:10001",
@@ -89,7 +151,8 @@ export class AiClaimWorkerTaskStack extends Stack {
         },
       }],
     });
-    task.node.addDependency(executionRole.node.findChild("DefaultPolicy"));
+    task.node.addDependency(executionRole.node.findChild("DefaultPolicy"), workerRole.node.findChild("DefaultPolicy"));
     new CfnOutput(this, "ClaimWorkerTaskDefinitionArn", { value: task.ref });
+    new CfnOutput(this, "ClaimWorkerTaskRoleArn", { value: workerRole.roleArn });
   }
 }
