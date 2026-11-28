@@ -208,7 +208,7 @@ TypeScript·strict synth와 네트워크/저장소 경계 검사를 통과했다
 
 게시 역할은 `foodtech/maintenance-dev` 저장소의 업로드·필요한 조회와 ECR 인증 토큰만 허용한다. [ECR push 권한](https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-push-iam.html)에 기록된 작업에 digest 확인용 DescribeImages를 더했으며 리전은 ap-southeast-2다. CloudFormation·IAM 변경·PassRole·ECS 실행·DynamoDB·KMS 권한은 부여하지 않는다. 이미지 게시 역할과 배포·Task/실행 역할을 분리한다.
 
-실제 역할·저장소를 검토·생성한 뒤 저장소 변수 `FOODTECH_AWS_ACCOUNT_ID`, `FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN`을 설정한다. 장기 AWS 키를 GitHub Secrets에 저장하지 않는다. `operation=publish`는 SHA로 고정한 main 소스의 유지보수 Dockerfile을 빌드하고, 그 뒤에만 900초 OIDC 세션을 받아 게시한다. 태그는 source SHA·run·attempt로 구분해 불변 태그의 덮어쓰기를 피한다. Docker 인증 파일은 runner 임시 경로에서 사용하고 단계 종료 때 정리하며 AWS 세션은 action의 종료 정리를 사용한다.
+실제 역할·저장소를 검토·생성한 뒤 저장소 변수 `FOODTECH_AWS_ACCOUNT_ID`, `FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN`을 설정한다. 장기 AWS 키를 GitHub Secrets에 저장하지 않는다. `operation=publish`에는 검토한 main의 40자리 전체 커밋 SHA를 `expected_sha`로 전달한다. 실행 커밋이 일치하면 이미지를 빌드하고 안전한 기본 종료를 검사한 뒤 900초 OIDC 세션으로 게시한다. `inspect`에서는 `expected_sha`를 생략할 수 있다. 태그는 source SHA·run·attempt로 구분해 불변 태그의 덮어쓰기를 피한다. Docker 인증 파일은 runner 임시 경로에서 사용하고 단계 종료 때 정리하며 AWS 세션은 action의 종료 정리를 사용한다.
 
 게시 후 ECR에서 조회한 digest·source SHA·run·attempt·플랫폼을 `maintenance-image-<run>-<attempt>` artifact에 기록한다. 실행에는 태그 대신 이 manifest의 `image_uri`(`@sha256`)를 사용한다. 재시도마다 다른 빌드가 생길 수 있고 base 이미지 태그는 변할 수 있으므로 같은 source SHA의 모든 빌드가 같은 digest라고 가정하지 않는다. Push 응답 유실·실패 때는 성공 manifest를 만들지 않으며 기존 태그를 임의 삭제하거나 덮어쓰지 않는다. 기본 스캔 설정이나 digest 기록만으로 이미지 보안 검토·실제 Task 실행 완료를 표시하지 않는다.
 

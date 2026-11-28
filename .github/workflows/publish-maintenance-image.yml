@@ -10,6 +10,11 @@ on:
         type: choice
         options: [inspect, publish]
 
+      expected_sha:
+        description: Full reviewed main commit SHA required for publication
+        required: false
+        type: string
+
       workload:
         description: Explicit finite worker image to publish
         required: true
@@ -36,6 +41,7 @@ jobs:
       PUBLISH_ROLE_ARN: ${{ vars.FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN }}
       PUBLISH_ACCOUNT_ID: ${{ vars.FOODTECH_AWS_ACCOUNT_ID }}
       OPERATION: ${{ inputs.operation }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
       IMAGE_WORKLOAD: ${{ inputs.workload }}
     steps:
       - name: Require manual trusted main context
@@ -137,6 +143,17 @@ jobs:
           if [ "$WORKLOAD" = standardization ]; then
             status=0
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_standardization_worker.runtime || status=$?
+            test "$status" -eq 2
+          fi
+      - name: Verify disabled S3 recovery worker before obtaining AWS credentials
+        if: inputs.operation == 'publish'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          WORKLOAD: ${{ steps.target.outputs.workload }}
+        run: |
+          if [ "$WORKLOAD" = maintenance ]; then
+            status=0
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.s3_recovery_worker || status=$?
             test "$status" -eq 2
           fi
       - name: Verify patched maintenance library before obtaining AWS credentials
