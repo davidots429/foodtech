@@ -524,6 +524,12 @@ uv run --package foodtech-business-api python -m foodtech_business_api.prompt_re
 
 실행자는 검토된 접두사의 다른 쓰기·삭제를 차단할 수 있는 전용 권한 범위를 확보해야 한다. 실행 역할, 승인된 삭제 작업의 기록 및 Event Audit 연계는 별도 배포 검토에 포함한다.
 
+### 계정 삭제의 프롬프트 객체 정리
+
+`prompt_object_purge`는 신뢰할 수 있는 소유권 인덱스에서 확인된 무작위 UUID의 `objects/v1/<uuid>` 키만 대상으로 삼는다. 지정 키의 전체 버전 목록과 삭제 마커를 고정하고, 쓰기·삭제 경쟁을 차단한 실행 범위에서 각 버전을 제거한다. 계정 삭제 시에는 보존 기한 전 버전도 범위에 포함하며 비슷한 접두사의 다른 키는 처리하지 않는다. 정리 결과는 계획에서 지정한 키의 버전이 모두 없는지를 확인한다.
+
+Capsule의 가명 digest만으로는 모든 UUID 소유권이 증명되지 않는다. 소유권 인덱스의 완전성 확인과 역할, 실제 계정 삭제 경로의 연결은 별도 적용 범위다.
+
 ## 개발 Event Audit 저장소
 
 합성 시 `-c provisionEventAuditStorage=true -c eventAuditRetentionDays=<일수>`를 지정하면 명시적 개발 계정의 `FoodtechEventAuditStorage-dev`를 합성한다. 전용 버킷 `foodtech-event-audit-<account>-dev`에 버전 관리·Governance Object Lock·TLS·공개 접근 차단·회전되는 전용 KMS 키를 적용한다. 스택 종료 보호를 사용하고 버킷·정책·키는 보존한다.

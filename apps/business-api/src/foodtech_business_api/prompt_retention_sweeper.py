@@ -74,21 +74,26 @@ def sweep(s3, plan: SweepPlan) -> int:
     if not retained <= observed <= set(plan.inventory):
         raise ValueError("the prompt inventory changed after the sweep was planned")
 
-    bucket = f"foodtech-prompts-{plan.owner}-dev"
-    for row in targets:
-        if row not in observed:
-            continue
-        if row.latest:
-            # A latest marker or object must never expose a prior object.
-            versions_left = [(entry["VersionId"], marker, entry["IsLatest"])
-                             for entry, marker in list_s3_versions(s3, bucket, plan.owner, row.key)
-                             if entry["Key"] == row.key]
-            if versions_left != [(row.version, row.marker, True)]:
-                raise ValueError("cannot purge the current prompt version while other history is present")
-        s3.delete_object(Bucket=bucket, ExpectedBucketOwner=plan.owner, Key=row.key, VersionId=row.version)
+    delete_reviewed_prompt_versions(s3, owner=plan.owner, targets=targets, observed=observed)
 
     actual = set(prompt_inventory(s3, owner=plan.owner, prefix=plan.prefix, observed_at=plan.observed_at,
                                   max_versions=plan.max_versions))
     if actual != retained:
         raise ValueError("prompt sweep did not reproduce the expected retained inventory")
     return len(targets)  # Verified absent, including targets removed before a retry.
+
+
+def delete_reviewed_prompt_versions(s3, *, owner, targets, observed):
+    """Delete reviewed versions in order without revealing any prior object."""
+    bucket = f"foodtech-prompts-{owner}-dev"
+    for row in targets:
+        if row not in observed:
+            continue
+        if row.latest:
+            # A latest marker or object must never expose a prior object.
+            versions_left = [(entry["VersionId"], marker, entry["IsLatest"])
+                             for entry, marker in list_s3_versions(s3, bucket, owner, row.key)
+                             if entry["Key"] == row.key]
+            if versions_left != [(row.version, row.marker, True)]:
+                raise ValueError("cannot purge the current prompt version while other history is present")
+        s3.delete_object(Bucket=bucket, ExpectedBucketOwner=owner, Key=row.key, VersionId=row.version)
