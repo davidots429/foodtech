@@ -15,7 +15,7 @@ from foodtech_business_api.deletion_audit_chain import (
     AuditChainHead, DeletionAuditChain, DeletionAuditEvidence, _record,
 )
 from foodtech_business_api.deletion_audit_dispatch import (
-    AuditDispatchConflict, AuditDispatchRetry, DeletionAuditDispatcher, _attributes, _fingerprint,
+    AuditDispatchConflict, AuditDispatchRetry, DeletionAuditDispatcher, _attributes, audit_evidence_fingerprint,
 )
 
 
@@ -49,7 +49,7 @@ class DeletionAuditDispatchTest(unittest.TestCase):
 
     def event(self, phase, digest=None):
         content = ({"evidence": asdict(self.evidence)} if phase == "PENDING"
-                   else {"fingerprint": _fingerprint(self.evidence)})
+                   else {"fingerprint": audit_evidence_fingerprint(self.evidence)})
         self.read(self.event_key, {**content, "phase": phase, "sequence": 1, "digest": digest})
 
     def cursor_pending(self):
@@ -80,7 +80,7 @@ class DeletionAuditDispatchTest(unittest.TestCase):
         receipt_update = commit[1]["Update"]
         self.assertEqual(receipt_update["ExpressionAttributeValues"][":published"], {"S": "PUBLISHED"})
         self.assertIn("REMOVE #evidence", receipt_update["UpdateExpression"])
-        self.assertEqual(receipt_update["ExpressionAttributeValues"][":fingerprint"], {"S": _fingerprint(self.evidence)})
+        self.assertEqual(receipt_update["ExpressionAttributeValues"][":fingerprint"], {"S": audit_evidence_fingerprint(self.evidence)})
         self.confirm()
 
     def test_resume_after_s3_committed_but_cursor_update_was_interrupted(self):

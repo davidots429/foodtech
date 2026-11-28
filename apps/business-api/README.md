@@ -766,3 +766,9 @@ BFF clientAuth 인증서의 SAN URI는 `urn:foodtech:service:business-api`, Gate
 `DeletionAuditDispatcher`는 별도의 개발 DynamoDB 조정 표 `foodtech-audit-dispatch-dev`가 준비되면 완료 증적을 발행할 수 있다. 먼저 한 트랜잭션에서 발행할 증적과 다음 순번을 예약한다. S3 쓰기 성공 후 별도 트랜잭션에서 체인 위치를 갱신하고 영수증을 발행 완료로 기록한다. 같은 갱신에서 증적 본문을 제거하고 순번과 digest, 재시도 대조용 지문만 남긴다. 쓰기 결과가 불확실하거나 그 사이에 프로세스가 종료된 경우 `resume_pending()`은 보존된 증적과 같은 순번을 재사용한다. 예약이 남는 동안 다른 증적에 같은 순번을 재할당하지 않는다.
 
 `-c provisionDeletionAuditDispatchStorage=true`는 개발 조정 표와 전용 KMS 키를 합성한다. 조정 표에는 7일 PITR과 삭제 보호를 적용한다. 실행 역할은 실제 발행 전에 별도로 준비한다. 계정 전체 삭제 완료를 확인한 호출자만 발행할 수 있다. 체인 위치의 독립 검증과 조정 데이터 보존·만료, 기간 종료 후 새 체인 시작은 배포 구성에서 검토한다.
+
+### 삭제 완료와 감사 명령의 연결
+
+`DeletionCompletionStore`는 기존 Registry의 요청 버전과 삭제 상태, 별도 `COMPLETION_PROOF#<request>` 파티션의 전체 계정 검증 결과를 조건으로 확인한다. 그 결과와 고정한 감사 ID·비가역 영수증·완료 시각이 일치하면 하나의 DynamoDB 트랜잭션으로 Tombstone의 완료 상태와 `OUTBOX#DELETION_AUDIT`의 발행 대기 건을 기록한다. 대기 건에는 감사 증적에 필요한 메타데이터만 저장한다.
+
+전체 검증 결과의 생성 주체는 저장소 목록의 완전성, 작성 중지, 독립 잔존 조회, Vault·Capsule과 키 삭제를 증명해야 한다. 기존 저장소별 `VERIFYING` 상태는 완료 조건에 포함되지 않는다. 검증 결과를 만들 별도 작업자와 권한은 실제 적용 전에 연결한다. `DeletionAuditOutbox.deliver`는 저장된 대기 건만 동일 영수증으로 발행하고, 승인된 발행 결과를 확인하면 대기 건의 본문을 제거한다. 단일 건 전달 호출의 실행 권한과 예약·재시도 운영은 실제 사용 전에 구분한다.
