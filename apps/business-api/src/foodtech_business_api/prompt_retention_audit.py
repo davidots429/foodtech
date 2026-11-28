@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 
@@ -21,47 +22,72 @@ OBJECT_RETENTION = timedelta(days=90)
 NONCURRENT_RETENTION = timedelta(days=7)
 
 
-def audit(s3, *, owner: str, prefix: str, observed_at: datetime) -> dict[str, int]:
+@dataclass(frozen=True)
+class PromptVersion:
+    key: str = field(repr=False)
+    version: str = field(repr=False)
+    modified_at: datetime
+    marker: bool
+    latest: bool
+
+
+def prompt_inventory(s3, *, owner: str, prefix: str, observed_at: datetime, max_versions: int | None = None):
     if (not isinstance(owner, str) or not re.fullmatch("[0-9]{12}", owner)
             or not isinstance(prefix, str) or len(prefix) > 900 or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*", prefix)
             or not aware_timestamp(observed_at)):
         raise ValueError("an explicit development prompt scope and observation time are required")
     bucket = f"foodtech-prompts-{owner}-dev"
-    inventory = defaultdict(dict)
+    inventory = {}
     for row, marker in list_s3_versions(s3, bucket, owner, prefix):
         key, version, stamp = row["Key"], row["VersionId"], row.get("LastModified")
-        if version in inventory[key] or version == "null" or not aware_timestamp(stamp) or stamp > observed_at:
+        if (key, version) in inventory or version == "null" or not aware_timestamp(stamp) or stamp > observed_at:
             raise ValueError("version metadata differs from the reviewed observation")
-        inventory[key][version] = (stamp, marker, row["IsLatest"])
+        if max_versions is not None and len(inventory) >= max_versions:
+            raise ValueError("prompt inventory exceeds the approved observation bound")
+        inventory[key, version] = PromptVersion(key, version, stamp, marker, row["IsLatest"])
+    return tuple(inventory[pair] for pair in sorted(inventory))
 
-    counts = dict(object_versions=0, delete_markers=0, expired_current_objects=0, expired_noncurrent_objects=0,
-                  expired_noncurrent_markers=0, expired_delete_markers=0, unresolved_noncurrent_age=0)
+
+def classify_prompt_versions(versions, observed_at):
+    by_key = defaultdict(list)
+    for version in versions:
+        by_key[version.key].append(version)
     object_cutoff = observed_at - OBJECT_RETENTION
     noncurrent_cutoff = observed_at - NONCURRENT_RETENTION
-    for versions in inventory.values():
-        items = sorted(versions.values(), key=lambda row: row[0], reverse=True)
-        latest = [row for row in items if row[2]]
-        if len(latest) != 1 or latest[0][0] != items[0][0]:
+    for items in by_key.values():
+        items.sort(key=lambda row: row.modified_at, reverse=True)
+        latest = [row for row in items if row.latest]
+        if len(latest) != 1 or latest[0].modified_at != items[0].modified_at:
             raise ValueError("the current S3 version is missing or inconsistent")
-        if len(items) == 1 and latest[0][1]:
-            counts["expired_delete_markers"] += 1
-
-        newer_stamp = items[0][0]
-        for stamp, group in groupby(items, key=lambda row: row[0]):
+        newer_stamp = items[0].modified_at
+        for stamp, group in groupby(items, key=lambda row: row.modified_at):
             cohort = tuple(group)
-            upper_bound = stamp if any(row[2] for row in cohort) else newer_stamp
-            for _, marker, is_latest in cohort:
-                counts["delete_markers" if marker else "object_versions"] += 1
-                object_expired = not marker and stamp <= object_cutoff
-                if is_latest:
-                    counts["expired_current_objects"] += int(object_expired)
+            upper_bound = stamp if any(row.latest for row in cohort) else newer_stamp
+            for row in cohort:
+                status = None
+                object_expired = not row.marker and stamp <= object_cutoff
+                if row.latest:
+                    if object_expired:
+                        status = "expired_current_objects"
+                    elif row.marker and len(items) == 1:
+                        status = "expired_delete_markers"
                 elif object_expired or upper_bound <= noncurrent_cutoff:
-                    counts["expired_noncurrent_markers" if marker else "expired_noncurrent_objects"] += 1
-                # An earlier successor may already have disappeared. The
-                # surviving list supplies an upper bound, not a write history.
+                    status = "expired_noncurrent_markers" if row.marker else "expired_noncurrent_objects"
+                # A disappeared successor can leave only an upper bound.
                 elif stamp <= noncurrent_cutoff:
-                    counts["unresolved_noncurrent_age"] += 1
+                    status = "unresolved_noncurrent_age"
+                yield row, status
             newer_stamp = stamp
+
+
+def audit(s3, *, owner: str, prefix: str, observed_at: datetime) -> dict[str, int]:
+    inventory = prompt_inventory(s3, owner=owner, prefix=prefix, observed_at=observed_at)
+    counts = dict(object_versions=0, delete_markers=0, expired_current_objects=0, expired_noncurrent_objects=0,
+                  expired_noncurrent_markers=0, expired_delete_markers=0, unresolved_noncurrent_age=0)
+    for row, status in classify_prompt_versions(inventory, observed_at):
+        counts["delete_markers" if row.marker else "object_versions"] += 1
+        if status is not None:
+            counts[status] += 1
     return counts
 
 
