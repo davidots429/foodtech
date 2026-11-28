@@ -52,6 +52,21 @@ jobs:
             exit 1
           fi
           grep -F "billing ledger storage requires dev" /tmp/foodtech-billing-ledger-prod.log
+      - name: Check isolated deletion audit dispatch storage
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts')
+          "${cdk[@]}" synth FoodtechDeletionAuditDispatchStorage-dev --strict --no-lookups \
+            -c provisionDeletionAuditDispatchStorage=true --output /tmp/foodtech-audit-dispatch-cdk >/dev/null
+          python3 ../../tests/config/check_deletion_audit_dispatch_storage.py /tmp/foodtech-audit-dispatch-cdk
+          if "${cdk[@]}" list -c stage=prod -c provisionDeletionAuditDispatchStorage=true \
+            --output /tmp/foodtech-audit-dispatch-prod >/tmp/foodtech-audit-dispatch-prod.log 2>&1; then
+            echo 'Production deletion audit dispatch storage was accepted'
+            exit 1
+          fi
+          grep -F 'deletion audit dispatch storage requires dev' /tmp/foodtech-audit-dispatch-prod.log
       - name: Check immutable collection task images
         run: python3 tests/config/check_collection_image.py
       - name: Check manual maintenance publishing roles

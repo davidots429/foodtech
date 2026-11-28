@@ -25,6 +25,7 @@ import { EventAuditStorageStack } from "./event-audit-storage.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
 import { BillingLedgerStorageStack } from "./billing-ledger-storage.js";
+import { DeletionAuditDispatchStorageStack } from "./deletion-audit-dispatch-storage.js";
 import { SourceGrantDeletionAccessStack } from "./source-grant-deletion-access.js";
 import { RecipeSourceAccessStack, RecipeSourceCatalogStack } from "./recipe-source-access.js";
 import { RecipeHistoryAccessStack } from "./recipe-history-access.js";
@@ -155,6 +156,14 @@ if (app.node.tryGetContext("provisionS3RecoveryAccess") === "true") {
   const access = new S3RecoveryAccessStack(app, `FoodtechS3RecoveryAccess-${stage}`, { env }, stage);
   Tags.of(access).add("Project", "foodtech");
   Tags.of(access).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionDeletionAuditDispatchStorage") === "true") {
+  const dispatch = new DeletionAuditDispatchStorageStack(
+    app, `FoodtechDeletionAuditDispatchStorage-${stage}`, { env, terminationProtection: true }, stage,
+  );
+  Tags.of(dispatch).add("Project", "foodtech");
+  Tags.of(dispatch).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionBillingLedgerStorage") === "true") {
