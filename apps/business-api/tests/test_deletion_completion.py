@@ -7,9 +7,11 @@ import boto3
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
-from foodtech_business_api.deletion_audit_chain import DeletionAuditEvidence
+from foodtech_business_api.deletion_audit_chain import DeletionAuditEvidence, deletion_audit_receipt
 from foodtech_business_api.deletion_audit_dispatch import audit_evidence_fingerprint
-from foodtech_business_api.deletion_completion import CompletionPlan, DeletionCompletionConflict, DeletionCompletionStore
+from foodtech_business_api.deletion_completion import (
+    CompletionPlan, DeletionCompletionConflict, DeletionCompletionProofStore, DeletionCompletionStore,
+)
 
 
 class DeletionCompletionTests(unittest.TestCase):
@@ -19,13 +21,18 @@ class DeletionCompletionTests(unittest.TestCase):
         self.calls = []
         self.client.meta.events.register("before-parameter-build.dynamodb.TransactWriteItems",
                                          lambda params, **_: self.calls.append(params["TransactItems"]))
-        evidence = DeletionAuditEvidence(str(uuid4()), "a" * 64, "2026-11-22T00:00:00Z",
+        request_id = str(uuid4())
+        def derive_receipt(value):
+            return deletion_audit_receipt(value, receipt_key=b"synthetic-receipt-key-for-tests-only")
+        evidence = DeletionAuditEvidence(str(uuid4()), derive_receipt(request_id), "2026-11-22T00:00:00Z",
                                          "2026-11-29T00:00:00Z", "WITHDRAWAL_WORKER", "withdrawal-7d-v1")
         completed = int(datetime.fromisoformat(evidence.completed_at).timestamp())
         self.now = completed + 1
-        self.plan = CompletionPlan(str(uuid4()), 4, "2026-11-22T00:00:00+00:00", "b" * 64, "d" * 64,
+        self.plan = CompletionPlan(request_id, 4, "2026-11-22T00:00:00+00:00", "b" * 64, "d" * 64,
                                    completed + 604800, completed + 604900, completed + 605000, evidence)
         self.store = DeletionCompletionStore(self.client, account="123456789012", clock=lambda: self.now)
+        self.proofs = DeletionCompletionProofStore(self.client, account="123456789012", clock=lambda: self.now,
+            derive_receipt=derive_receipt)
 
     def failed_condition(self, stub):
         stub.add_client_error("transact_write_items", service_error_code="TransactionCanceledException",
@@ -117,4 +124,61 @@ class DeletionCompletionTests(unittest.TestCase):
                 self.now = time
                 with self.assertRaisesRegex(ValueError, "reviewed retention"):
                     self.store.finalize(self.plan)
+            stub.assert_no_pending_responses()
+
+    def record(self, **changes):
+        arguments = dict(
+            request_id=self.plan.request_id, registry_version=self.plan.registry_version,
+            requested_at=self.plan.requested_at, operational_proof_digest=self.plan.operational_proof_digest,
+            reconcile_until=self.plan.reconcile_until, expires_at=self.plan.expires_at,
+            ttl_delete_after=self.plan.ttl_delete_after, audit=self.plan.audit,
+        )
+        return self.proofs.record_verified(**(arguments | changes))
+
+    def test_records_join_of_operational_and_identity_attestations_before_completion(self):
+        with Stubber(self.client) as stub:
+            stub.add_response("transact_write_items", {})
+            plan = self.record()
+            stub.add_response("transact_write_items", {})
+            self.assertTrue(self.store.finalize(plan))
+            stub.assert_no_pending_responses()
+        recorded, finalized = self.calls
+        registry, operational, identity = (action["ConditionCheck"] for action in recorded[:3])
+        self.assertIn("attribute_not_exists(reconciliation_hold_until)", registry["ConditionExpression"])
+        self.assertEqual(operational["Key"]["pk"], {"S": "OPERATIONAL_PROOF#" + plan.request_id})
+        self.assertEqual(operational["ExpressionAttributeValues"][":scope"], {"S": "OPERATIONAL_STORES"})
+        self.assertEqual(identity["Key"]["pk"], {"S": "IDENTITY_PURGE#" + plan.request_id})
+        self.assertEqual(identity["ExpressionAttributeValues"][":operational"], {"S": plan.operational_proof_digest})
+        put = recorded[-1]["Put"]
+        self.assertEqual(put["ConditionExpression"], "attribute_not_exists(pk)")
+        self.assertNotIn("capsule_locator", put["Item"])
+        consumed = finalized[0]["ConditionCheck"]
+        for field in ("requested_at", "reconcile_until", "expires_at", "ttl_delete_after"):
+            name = "requested" if field == "requested_at" else field
+            self.assertIn(f"{field} = :{name}", consumed["ConditionExpression"])
+            self.assertEqual(consumed["ExpressionAttributeValues"][f":{name}"], put["Item"][field])
+        self.assertEqual(consumed["ExpressionAttributeValues"][":digest"], put["Item"]["proof_digest"])
+
+    def test_verified_join_can_retry_only_the_same_bound_evidence(self):
+        with Stubber(self.client) as stub:
+            stub.add_response("transact_write_items", {})
+            plan = self.record()
+            stored = self.calls[0][-1]["Put"]["Item"]
+            self.failed_condition(stub)
+            stub.add_response("get_item", {"Item": stored}, {
+                "TableName": self.proofs.progress, "ConsistentRead": True,
+                "Key": {field: stored[field] for field in ("pk", "sk")},
+            })
+            self.assertEqual(self.record(), plan)
+            for response, changes in (({}, {}), ({"Item": stored}, {"expires_at": plan.expires_at + 1})):
+                self.failed_condition(stub)
+                stub.add_response("get_item", response)
+                with self.assertRaises(DeletionCompletionConflict):
+                    self.record(**changes)
+            stub.assert_no_pending_responses()
+
+    def test_invalid_receipt_stops_before_claiming_another_requests_proof(self):
+        with Stubber(self.client) as stub:
+            with self.assertRaisesRegex(ValueError, "receipt does not belong"):
+                self.record(request_id=str(uuid4()))
             stub.assert_no_pending_responses()
