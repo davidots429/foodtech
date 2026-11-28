@@ -488,6 +488,15 @@ jobs:
           version: "0.12.17"
           python-version: "3.12"
       - run: uv sync --all-packages --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - name: Verify synthetic queued external AI through the customer web proxy
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: timeout 60s uv run --no-sync python tests/live/customer_external_browser_harness.py --queued --smoke-only
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_maintenance_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_collection_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_mock_publish.py -v

@@ -152,6 +152,8 @@
 
 고객의 합성 외부 AI 시험은 `/api/customer/ai/external/preview`에서 모델·자격증명 ID를 보내 견적을 받고, 표시된 외부 전송과 비용 가능성에 명시 동의한 경우에만 `/api/customer/ai/external/quotes/{id}/confirm`으로 실행한다. 두 요청 모두 고객 세션과 CSRF를 검사하고 tenant ID는 서버 세션에서만 가져온다. `/api/customer/ai/executions/{id}/status`는 확인 요청이 끊긴 경우 결과를 다시 읽는다. 업무 API는 Gateway에 고정된 합성 질문의 내용이나 저장된 API 키를 받지 않는다. Gateway의 외부 실행 설정이 꺼져 있으면 견적을 만들 수 없다.
 
+비동기 접수 후 고객 화면은 같은 실행 ID의 `GET /api/customer/ai/executions/{id}/events`를 연결한다. 업무 API는 5초 간격으로 저장 상태를 확인하고 이벤트 직전에 고객 세션을 다시 검사한다. 변경된 상태만 전달하며 재연결 시 `Last-Event-ID`와 최신 상태를 비교한다. 15초 heartbeat, 90초 연결 상한, 브라우저 재연결 간격 4초를 사용한다. 일반 상태 조회는 유지하고 실행 요청을 자동으로 다시 보내지 않는다. 실제 배포 프록시에서 이벤트 응답 버퍼링을 끄고 유휴 제한을 heartbeat와 상태 확인 여유보다 길게 설정한 뒤 시연 환경에서 검증한다.
+
 `POST /api/customer/ai/guidance`는 고객 세션·CSRF를 확인한 뒤 업무 API의 클라이언트 인증서로 Gateway에 mTLS 연결한다. Gateway에서 실행 ID를 만들고 그 ID로 로컬 AI 실행을 요청한다. 브라우저는 Gateway URL·인증서·모델 ID·자격증명을 받지 않는다. 이 첫 흐름은 `GENERAL_GUIDE`와 로컬 `llama3.1:8b`에 한정되며 실제 과금은 없다. Gateway mTLS 설정이 없으면 503으로 거절한다.
 
 고객 공개 가입과 로그인은 Cognito 관리형 화면에서 시작한다. Business API가 Authorization Code + PKCE의 state·verifier를 관리하고 코드 교환, ID·Access 토큰의 서명·발급자·client·용도를 확인한다. 브라우저에는 HttpOnly 세션 쿠키만 전달한다. 관리형 로그인 토큰에 `acr`·`amr`가 제공되지 않는 시험 Pool에서는 관리자 화면이 별도 App Client의 Cognito `USER_PASSWORD_AUTH` → `SOFTWARE_TOKEN_MFA` 챌린지를 사용한다. 관리자 세션은 Cognito가 실제 TOTP 응답을 승인하고 `foodtech-admin` 그룹과 현재 계정 상태를 확인한 경우에만 발급한다.
@@ -166,7 +168,7 @@
 
 ### 고객 외부 AI 흐름의 로컬 브라우저 검증
 
-저장소 루트에서 `uv run --no-sync python tests/live/customer_external_browser_harness.py`를 실행하면 고객 웹, 업무 API, 자격증명 등록 서비스와 AI Gateway가 로컬 HTTP/mTLS 경로로 시작한다. 출력된 주소에서 합성 키 `synthetic-browser-key`를 등록하면 생성된 자격증명 ID가 외부 AI 시험 화면에 자동 입력된다. 이어서 견적 확인, 외부 전송 고지 동의, 실행 및 결과·정산을 확인한다. 종료는 `Ctrl+C`다. 브라우저 없이 같은 경로를 검사하려면 `--smoke-only`를 붙인다.
+저장소 루트에서 `uv run --no-sync python tests/live/customer_external_browser_harness.py`를 실행하면 고객 웹, 업무 API, 자격증명 등록 서비스와 AI Gateway가 로컬 HTTP/mTLS 경로로 시작한다. 출력된 주소에서 합성 키 `synthetic-browser-key`를 등록하면 생성된 자격증명 ID가 외부 AI 시험 화면에 자동 입력된다. 이어서 견적 확인, 외부 전송 고지 동의, 실행 및 결과·정산을 확인한다. 종료는 `Ctrl+C`다. 브라우저 없이 같은 경로를 검사하려면 `--smoke-only`를 붙인다. `--queued --smoke-only`는 별도 mTLS 접수, 암호화 입력과 최소 SQS 메시지, Worker 정산, 상태 이벤트, 완료 후 삭제와 중복 메시지의 재호출 차단을 로컬 웹 프록시를 통해 검증한다.
 
 2026-11-08에 위 합성 경로의 HTTP 검사와 고객 화면 클릭 검증을 마쳤다. 등록·견적·동의·실행·정산이 완료됐고 mTLS 서비스 연결을 확인했다. 이 하네스의 고객 세션, 레지스트리, KMS·Vault와 외부 공급자는 명시적인 메모리 시험 대역이다. AWS API나 유료 공급자 API를 호출하지 않으며 실제 자격증명을 입력하지 않는다. 실제 Cognito 로그인과 AWS 저장소를 결합한 브라우저 검증, 서비스 Task 배포와 실제 공급자 응답은 별도 검증 대상이다.
 

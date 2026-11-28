@@ -1,5 +1,6 @@
 """Customer request path through the mutually authenticated AI Gateway."""
 
+import asyncio
 import os
 import ssl
 import json
@@ -11,10 +12,11 @@ from urllib.parse import urlparse
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from .auth import _csrf, _session
+from .external_status_events import CHECK_TIMEOUT_SECONDS, ExternalStatus, status_event_stream
 from .recipe_candidate_jobs import CandidateJobRequest
 from foodtech_contracts.recipe_execution_scope import validate_recipe_status_payload
 from foodtech_contracts.recipe_result_view import recipe_proposal_digest, validate_recipe_result_payload
@@ -630,20 +632,55 @@ async def external_confirm(request: Request, quote_id: str, body: ExternalConfir
         raise HTTPException(502, "외부 실행 결과를 확인하지 못했습니다. 실행 상태를 조회해 주세요.") from None
 
 
-@router.get("/executions/{execution_id}/status")
-async def execution_status(request: Request, execution_id: str) -> dict:
-    session = await _session(request, "customer")
-    if len(execution_id) != 36:
-        raise HTTPException(400, "실행 ID가 올바르지 않습니다.")
+async def _external_execution_status(execution_id: str, tenant_id: str) -> ExternalStatus:
     try:
         url, connection = _external_gateway_connection()
         async with connection as client:
-            result = await client.get(f"{url}/internal/ai/executions/{execution_id}/status",
-                                      params={"tenant_id": session.subject})
-            result.raise_for_status()
-            return JSONResponse(result.json(), headers={'Cache-Control': 'no-store'})
+            response = await client.get(f"{url}/internal/ai/executions/{execution_id}/status",
+                                        params={"tenant_id": tenant_id})
+            if response.status_code == 404:
+                raise HTTPException(404, "실행을 찾을 수 없습니다.")
+            response.raise_for_status()
+            status = ExternalStatus.model_validate(response.json())
+            if status.execution_id != execution_id:
+                raise ValueError("execution response does not match request")
+            return status
     except (httpx.HTTPError, ValueError, OSError):
         raise HTTPException(502, "실행 상태를 읽지 못했습니다.") from None
+
+
+@router.get("/executions/{execution_id}/status")
+async def execution_status(request: Request, execution_id: str) -> JSONResponse:
+    session = await _session(request, "customer")
+    if len(execution_id) != 36:
+        raise HTTPException(400, "실행 ID가 올바르지 않습니다.")
+    status = await _external_execution_status(execution_id, session.subject)
+    return JSONResponse(status.model_dump(), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/executions/{execution_id}/events")
+async def external_status_events(request: Request, execution_id: UUID) -> StreamingResponse:
+    async def load():
+        return await _external_execution_status(str(execution_id), session.subject)
+
+    async def authorize():
+        current = await _session(request, "customer")
+        if (current.subject, current.epoch) != (session.subject, session.epoch):
+            raise HTTPException(401, "세션 권한이 회수되었습니다.")
+
+    try:
+        async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
+            session = await _session(request, "customer")
+            initial = await load()
+    except (TimeoutError, BotoCoreError, ClientError):
+        raise HTTPException(503, "실행 상태를 읽지 못했습니다.") from None
+
+    return StreamingResponse(status_event_stream(
+        initial=initial, cursor=request.headers.get("Last-Event-ID", ""), authorize=authorize,
+        load=load, disconnected=request.is_disconnected,
+    ), media_type="text/event-stream", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+    })
 
 
 @router.post("/tonkatsu-recipe-executions/{execution_id}/invoke")

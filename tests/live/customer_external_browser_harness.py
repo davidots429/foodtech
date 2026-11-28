@@ -13,6 +13,8 @@ import json
 import os
 import signal
 import socket
+import threading
+import time
 import ssl
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from types import SimpleNamespace
 from uuid import uuid4
 from unittest.mock import patch
@@ -27,6 +30,10 @@ from unittest.mock import patch
 import httpx
 import uvicorn
 import boto3
+from aws_cryptographic_material_providers.mpl import AwsCryptographicMaterialProviders
+from aws_cryptographic_material_providers.mpl.config import MaterialProvidersConfig
+from aws_cryptographic_material_providers.mpl.models import AesWrappingAlg, CreateRawAesKeyringInput
+from botocore.exceptions import ClientError
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -36,6 +43,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps" / "ai-gateway" / "tests"))
 from test_registry import AtomicClient, MemoryResource  # noqa: E402
 
+from foodtech_ai_gateway import serve as gateway_serve  # noqa: E402
+from foodtech_ai_gateway.claim_check import ClaimCipher  # noqa: E402
+from foodtech_ai_gateway.claim_check_queue import ClaimCheckQueue, DynamoClaimStore  # noqa: E402
+from foodtech_ai_gateway.external_claim_intake import ExternalClaimIntake  # noqa: E402
+from foodtech_ai_gateway.external_claim_worker import ExternalClaimWorker  # noqa: E402
+from foodtech_ai_gateway.external_flow import FIXTURE_PROMPT  # noqa: E402
 from foodtech_ai_gateway.main import app as gateway_app  # noqa: E402
 from foodtech_ai_gateway.policy import Credential, Model, Tier  # noqa: E402
 from foodtech_ai_gateway.provider import ProviderResult  # noqa: E402
@@ -158,13 +171,91 @@ class SyntheticVault:
 
 
 class SyntheticProvider:
+    def __init__(self):
+        self.calls = 0
+
     async def generate(self, provider: str, model_id: str, prompt: str,
                        api_key: bytearray) -> ProviderResult:
         if provider != "openai" or model_id != MODEL or \
                 bytes(api_key) != DUMMY_KEY.encode() or "synthetic" not in prompt:
             raise ValueError("synthetic provider contract rejected")
+        self.calls += 1
         return ProviderResult("합성 공급자 응답: 권장 조리조건은 운영자가 검토한 뒤 활용합니다.",
                               Decimal("0.0002"), 24, 30)
+
+
+class SyntheticClaimClient(AtomicClient):
+    """Provide the low-level claim item API on the real transaction fixture."""
+
+    def get_item(self, *, TableName, Key, ConsistentRead, **_projection):
+        assert TableName in {"synthetic-browser-registry", "synthetic-claims"}
+        row = self.table.get_item(Key=self._decode(Key), ConsistentRead=ConsistentRead).get("Item")
+        return {"Item": self.registry._av(row)} if row else {}
+
+    def delete_item(self, *, TableName, Key, ExpressionAttributeValues, **kwargs):
+        assert TableName == "synthetic-claims"
+        assert kwargs["ReturnValues"] == kwargs["ReturnValuesOnConditionCheckFailure"] == "NONE"
+        key, expected = self._decode(Key), self._decode(ExpressionAttributeValues)
+        locator = (key["pk"], key["sk"])
+        row = self.table.items.get(locator)
+        if row is None:
+            return {}
+        if (row["attempt_id"], row["tenant_pseudonym"], row["expires_at"]) != (
+            expected[":attempt"], expected[":tenant"], expected[":expires"],
+        ):
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "DeleteItem")
+        del self.table.items[locator]
+        return {}
+
+
+class SyntheticClaimQueue:
+    def __init__(self):
+        self.pending: SimpleQueue = SimpleQueue()
+        self.sent: list[dict] = []
+        self.deleted: list[str] = []
+
+    def send_message(self, *, QueueUrl, MessageBody):
+        assert QueueUrl == "synthetic-claims"
+        assert set(json.loads(MessageBody)) == {"job_id", "attempt_id", "tenant_pseudonym", "expires_at"}
+        message = {"Body": MessageBody, "ReceiptHandle": str(uuid4()),
+                   "Attributes": {"ApproximateReceiveCount": "1"}}
+        self.sent.append(message)
+        self.pending.put(message)
+        return {"MessageId": message["ReceiptHandle"]}
+
+    def receive_message(self, *, QueueUrl, MaxNumberOfMessages, **_options):
+        assert QueueUrl == "synthetic-claims" and MaxNumberOfMessages == 1
+        try:
+            return {"Messages": [self.pending.get_nowait()]}
+        except Empty:
+            return {"Messages": []}
+
+    def delete_message(self, *, QueueUrl, ReceiptHandle):
+        assert QueueUrl == "synthetic-claims"
+        self.deleted.append(ReceiptHandle)
+
+
+def synthetic_claim_cipher():
+    providers = AwsCryptographicMaterialProviders(config=MaterialProvidersConfig())
+    keyring = providers.create_raw_aes_keyring(input=CreateRawAesKeyringInput(
+        key_namespace="synthetic-browser", key_name="synthetic-claims", wrapping_key=os.urandom(32),
+        wrapping_alg=AesWrappingAlg.ALG_AES256_GCM_IV12_TAG16,
+    ))
+    return ClaimCipher(kms_client=object(), key_arn=f"arn:aws:kms:{REGION}:000000000000:key/synthetic",
+                       environment="dev", providers=SimpleNamespace(create_aws_kms_keyring=lambda **_: keyring))
+
+
+async def run_synthetic_claim_worker(queue, worker, ready):
+    while not ready.is_set():
+        await asyncio.sleep(0.05)
+    while True:
+        messages = queue.receive(wait_seconds=0)
+        if messages:
+            outcome = await asyncio.to_thread(worker.process, messages[0])
+            if outcome != "SETTLED":
+                raise RuntimeError("synthetic queued execution did not settle")
+        else:
+            await asyncio.sleep(0.05)
 
 
 async def start_server(app, listener: socket.socket, *, cert: str | None = None,
@@ -196,7 +287,7 @@ async def wait_for_web(web_url: str) -> None:
     raise TimeoutError("customer web did not start")
 
 
-async def smoke_test(created: dict[str, str], web_url: str) -> dict:
+async def smoke_test(created: dict[str, str], web_url: str, release_claim=None) -> dict:
     async with httpx.AsyncClient(base_url=web_url, timeout=90,
                                  trust_env=False) as client:
         account = await client.get("/api/customer/me")
@@ -224,8 +315,24 @@ async def smoke_test(created: dict[str, str], web_url: str) -> dict:
         confirmed = await client.post(
             f"/api/customer/ai/external/quotes/{quote['quote_id']}/confirm",
             headers=headers, json={"notice_version": quote["notice_version"]})
-        assert confirmed.status_code == 200, confirmed.text
-        assert confirmed.json()["state"] == "SUCCEEDED"
+        if release_claim is None:
+            assert confirmed.status_code == 200 and confirmed.json()["state"] == "SUCCEEDED", confirmed.text
+        else:
+            assert confirmed.status_code == 202 and confirmed.json()["state"] == "PENDING", confirmed.text
+            states = []
+            stream = f"/api/customer/ai/executions/{quote['execution_id']}/events"
+            async with client.stream("GET", stream) as events:
+                assert events.status_code == 200
+                async for line in events.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data = json.loads(line[6:])
+                    if "state" in data:
+                        assert data["execution_id"] == quote["execution_id"]
+                        states.append(data["state"])
+                        if data["state"] == "PENDING":
+                            release_claim(quote["execution_id"])
+            assert states[0] == "PENDING" and states[-1] == "SUCCEEDED", states
         status = await client.get(f"/api/customer/ai/executions/{quote['execution_id']}/status")
         assert status.status_code == 200 and status.json()["actual_cost_usd"] == "0.0002"
         return {"registration": True, "preview": True, "consent": True,
@@ -282,16 +389,22 @@ def cleanup_aws(resource, period: str, created: dict[str, str]) -> None:
             registry_table.delete_item(Key={"pk": f"{kind}#{identifier}", "sk": sort})
 
 
-async def main(*, smoke_only: bool, aws: bool) -> None:
+async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
     period = datetime.now(timezone.utc).strftime("%Y-%m")
     resource = None
+    if aws and queued:
+        raise ValueError("queued browser harness uses synthetic resources only")
     if aws:
         registry, registrar, vault, resource = aws_backends()
     else:
         registry_resource = MemoryResource()
+        factory = SyntheticClaimClient if queued else AtomicClient
         registry = DynamoRegistry("synthetic-browser-registry", period,
                                   resource=registry_resource,
-                                  client=AtomicClient(registry_resource.table), auth_table="auth-test")
+                                  client=factory(registry_resource.table), auth_table="auth-test")
+        if queued:
+            registry.client.registry = registry
+            registry.client.auth_states[f"USER#{TENANT}"] = {"epoch": 0}
         secrets: dict[str, bytes] = {}
         registrar = SyntheticRegistrar(registry, secrets)
         vault = SyntheticVault(secrets)
@@ -300,6 +413,7 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
     servers = []
     listeners = []
     vite = None
+    worker_task = None
     try:
         now = datetime.now(timezone.utc)
         registry.create_model(Model(MODEL, "openai", Tier.TIER_3, "ACTIVE", False,
@@ -318,9 +432,40 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
         gateway_port = gateway_listener.getsockname()[1]
         registration_port = registration_listener.getsockname()[1]
         business_port = business_listener.getsockname()[1]
-        gateway_app.state.mtls_listener = True
-        gateway_app.state.gateway_service = GatewayService(
-            registry, vault=vault, provider=SyntheticProvider())
+        provider = SyntheticProvider()
+        gateway = gateway_app
+        release_claim = None
+        service = GatewayService(registry, vault=vault, provider=provider)
+        if queued:
+            store = DynamoClaimStore(client=registry.client, table_name="synthetic-claims", registry=registry)
+            sqs = SyntheticClaimQueue()
+            claim_queue = ClaimCheckQueue(store=store, kms_cipher=synthetic_claim_cipher(),
+                                          sqs=sqs, queue_url="synthetic-claims", clock=time.time)
+            intake = ExternalClaimIntake(queue=claim_queue, pseudonym=lambda *_: "synthetic.claim.owner",
+                                         performance_target_seconds=5, policy_version="synthetic-v1")
+            listener_env = {"FOODTECH_GATEWAY_SERVER_CERT": gateway_cert, "FOODTECH_GATEWAY_SERVER_KEY": gateway_key,
+                            "FOODTECH_GATEWAY_BUSINESS_CA": ca, "FOODTECH_AI_REGISTRY_TABLE": registry.table_name,
+                            "FOODTECH_AUTH_TABLE": registry.auth_table, "FOODTECH_AI_CLAIM_INTAKE_ONLY": "true"}
+            with patch.dict(os.environ, listener_env), \
+                 patch.object(gateway_serve, "intake_factory", return_value=lambda _: intake), \
+                 patch.object(gateway_serve.uvicorn, "run") as run:
+                gateway_serve.main()
+            gateway = run.call_args.args[0]
+            gateway.state.gateway_service = GatewayService(registry)
+            ready = threading.Event()
+
+            def release_claim(execution_id):
+                row = registry_resource.table.items[(f"CLAIM#{execution_id}", "META")]
+                assert FIXTURE_PROMPT.encode("utf-8") not in bytes(row["encrypted_payload"])
+                assert bytes(row["encrypted_dek"])
+                ready.set()
+
+            worker_task = asyncio.create_task(run_synthetic_claim_worker(
+                claim_queue, ExternalClaimWorker(queue=claim_queue, service=service), ready,
+            ))
+        else:
+            gateway.state.mtls_listener = True
+            gateway.state.gateway_service = service
         registration_app.state.mtls_listener = True
         registration_app.state.credential_registrar = registrar
 
@@ -332,12 +477,19 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
                                    access_expires=None, expires=9999999999)
 
         config = {"FOODTECH_EXTERNAL_EXECUTION_ENABLED": "true", "FOODTECH_SECURE_COOKIES": "false",
+                  "FOODTECH_EXTERNAL_GATEWAY_ENABLED": "false",
                   "FOODTECH_GATEWAY_URL": f"https://127.0.0.1:{gateway_port}",
                   "FOODTECH_GATEWAY_CA": ca,
                   "FOODTECH_REGISTRATION_URL": f"https://127.0.0.1:{registration_port}",
                   "FOODTECH_REGISTRATION_CA": ca,
                   "FOODTECH_BUSINESS_CLIENT_CERT": client_cert,
                   "FOODTECH_BUSINESS_CLIENT_KEY": client_key}
+        if queued:
+            config.update(FOODTECH_EXTERNAL_GATEWAY_ENABLED="true",
+                          FOODTECH_EXTERNAL_GATEWAY_URL=f"https://127.0.0.1:{gateway_port}",
+                          FOODTECH_EXTERNAL_GATEWAY_SERVER_CERT=gateway_cert,
+                          FOODTECH_EXTERNAL_GATEWAY_CLIENT_CERT=client_cert,
+                          FOODTECH_EXTERNAL_GATEWAY_CLIENT_KEY=client_key)
         web_listener = free_listener()
         web_port = web_listener.getsockname()[1]
         web_listener.close()
@@ -346,7 +498,7 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
              patch.object(business_auth, "_session", side_effect=synthetic_session), \
              patch.object(business_ai, "_session", side_effect=synthetic_session), \
              patch.object(business_credentials, "_session", side_effect=synthetic_session):
-            servers.append(await start_server(gateway_app, gateway_listener,
+            servers.append(await start_server(gateway, gateway_listener,
                                               cert=gateway_cert, key=gateway_key, ca=ca))
             servers.append(await start_server(registration_app, registration_listener,
                                               cert=registration_cert, key=registration_key, ca=ca))
@@ -360,7 +512,34 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
                 await wait_for_web(web_url)
                 # AWS SDK calls are synchronous inside the service handlers. Keep
                 # the test client on its own loop so they do not stall its timeout.
-                result = await asyncio.to_thread(lambda: asyncio.run(smoke_test(created, web_url)))
+                smoke = asyncio.create_task(asyncio.to_thread(
+                    lambda: asyncio.run(smoke_test(created, web_url, release_claim))))
+                if worker_task is not None:
+                    await asyncio.wait((smoke, worker_task), return_when=asyncio.FIRST_COMPLETED)
+                    if worker_task.done():
+                        smoke.cancel()
+                        await worker_task
+                result = await smoke
+                if queued:
+                    for _ in range(20):
+                        if sqs.deleted:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert provider.calls == 1 and len(sqs.sent) == 1 and len(sqs.deleted) == 1
+                    assert (f"CLAIM#{created['execution_id']}", "META") not in registry_resource.table.items
+                    settled_budget = registry.budget(TENANT, "openai")
+                    assert settled_budget.calls_remaining == 2
+                    assert settled_budget.user_remaining_usd == Decimal("0.9998")
+                    original = sqs.sent[0]
+                    duplicate = {**original, "ReceiptHandle": str(uuid4()), "Attributes": {"ApproximateReceiveCount": "2"}}
+                    sqs.pending.put(duplicate)
+                    for _ in range(100):
+                        if len(sqs.deleted) == 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    assert len(sqs.deleted) == 2 and provider.calls == 1
+                    assert registry.budget(TENANT, "openai") == settled_budget
+                    result.update(queue=True, sse=True, encrypted_claim_deleted=True, duplicate_call_prevented=True)
                 print(json.dumps({"url": web_url + "/",
                                   "synthetic_key": DUMMY_KEY, "aws_backends": aws,
                                   "smoke": result},
@@ -372,6 +551,9 @@ async def main(*, smoke_only: bool, aws: bool) -> None:
                         loop.add_signal_handler(sig, stop.set)
                     await stop.wait()
     finally:
+        if worker_task is not None:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
         if vite and vite.poll() is None:
             vite.terminate()
             await asyncio.to_thread(vite.wait, 10)
@@ -396,10 +578,13 @@ def cli() -> None:
     parser.add_argument("--smoke-only", action="store_true")
     parser.add_argument("--aws", action="store_true",
                         help="Use existing dev DynamoDB/KMS resources with synthetic auth/provider")
+    parser.add_argument("--queued", action="store_true", help="Exercise queued processing and SSE with synthetic backends")
     args = parser.parse_args()
     if args.aws and not args.smoke_only:
         parser.error("--aws requires --smoke-only so all test records can be tracked and removed")
-    asyncio.run(main(smoke_only=args.smoke_only, aws=args.aws))
+    if args.queued and args.aws:
+        parser.error("--queued is supported only with synthetic backends")
+    asyncio.run(main(smoke_only=args.smoke_only, aws=args.aws, queued=args.queued))
 
 
 if __name__ == "__main__":
