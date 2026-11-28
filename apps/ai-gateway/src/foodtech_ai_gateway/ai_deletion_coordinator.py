@@ -1,4 +1,4 @@
-"""Bounded AI deletion preparation; not caller authentication or completion.
+"""Prepare a fenced AI inventory and remove an explicitly selected partition page.
 
 The caller must stop legacy writers and reconcile external calls before any
 mutation. CLEAR_OBSERVED is a point-in-time observation, not quiescence proof.
@@ -8,6 +8,7 @@ import json
 
 from .execution_quiescence import ExecutionQuiescence
 from .tenant_inventory_capture import TenantInventoryCapture
+from .tenant_partition_worker import TenantPartitionWorker
 
 
 class AiDeletionCoordinator:
@@ -19,11 +20,12 @@ class AiDeletionCoordinator:
             raise ValueError('AI deletion dependencies do not match')
         self.capture,self.worker,self.observer,self.credentials=capture,worker,observer,credentials
         self.progress,self.cipher=capture.progress_store,capture.cipher
-        self.fenced_inventory = self.fenced_observer = None
+        self.fenced_inventory = self.fenced_observer = self.fenced_worker = None
         if writer_fence is not None:
             stores = {'source_table': capture.source_table, 'progress_store': self.progress, 'cipher': self.cipher}
             self.fenced_inventory = TenantInventoryCapture(**stores, writer_fence=writer_fence)
             self.fenced_observer = ExecutionQuiescence(**stores, capture=self.fenced_inventory)
+            self.fenced_worker = TenantPartitionWorker(**stores, capture=self.fenced_inventory)
 
     def step(self, *, subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:raise ValueError('invalid AI deletion limit')
@@ -75,3 +77,14 @@ class AiDeletionCoordinator:
             status['execution_blocked'] = observation == 'BLOCKED'
         inventory._require_same_domain(**scope, domain=domain)
         return status
+
+
+    def remove_fenced_partition_page(self, *, subject, request_id, index, limit=20):
+        """Require a fresh inventory and an exact fence in every deletion transaction."""
+        if self.fenced_inventory is None:
+            raise ValueError('verified AI inventory required')
+        scope = {'subject': subject, 'request_id': request_id}
+        fence = self.fenced_inventory.scoped_fence(**scope)
+        if self.fenced_observer.observe(**scope)['observation'] != 'CLEAR_OBSERVED':
+            raise ValueError('AI executions are not clear for deletion')
+        return self.fenced_worker.run_page(**scope, index=index, limit=limit, fence=fence)

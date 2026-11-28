@@ -54,6 +54,30 @@ class AiCoordinatorTests(unittest.TestCase):
         self.worker.run_page.assert_not_called()
         self.credentials.observe_readiness.assert_not_called()
 
+    def test_fenced_removal_is_guarded_by_locked_recovery_and_clear_execution_state(self):
+        from foodtech_ai_gateway.legacy_tenant_inventory import RegistryDeletionFence
+
+        fence = RegistryDeletionFence('progress', 3, 'withdrawal-7d-v1', 'a' * 64)
+        self.coordinator.fenced_inventory = SimpleNamespace(scoped_fence=Mock(return_value=fence))
+        self.coordinator.fenced_observer = SimpleNamespace(
+            observe=Mock(side_effect=[{'observation': 'BLOCKED'}, {'observation': 'CLEAR_OBSERVED'}]))
+        self.coordinator.fenced_worker = SimpleNamespace(run_page=Mock(return_value={'state': 'VERIFYING'}))
+
+        def locked(**scope):
+            self.assertEqual(scope['authenticated_subject'], self.scope['subject'])
+            self.assertEqual(scope['request_id'], self.scope['request_id'])
+            scope['action']('internal', 'locator')
+            return {'status': 'DELETING'}
+
+        recovery = SimpleNamespace(store=self.progress, use_locked=Mock(side_effect=locked))
+        boundary = AiDeletionRecovery(recovery=recovery, coordinator=self.coordinator)
+        request = {'authenticated_subject': self.scope['subject'], 'request_id': self.scope['request_id'], 'index': 0}
+        with self.assertRaisesRegex(ValueError, 'executions are not clear'):
+            boundary.remove_fenced_partition_page(**request)
+        self.coordinator.fenced_worker.run_page.assert_not_called()
+        self.assertEqual(boundary.remove_fenced_partition_page(**request), {'state': 'VERIFYING'})
+        self.coordinator.fenced_worker.run_page.assert_called_once_with(**self.scope, index=0, limit=20, fence=fence)
+
     def test_previous_verifying_checkpoint_is_not_treated_as_quiescence(self):
         key=(self.scope['subject'],self.scope['request_id'],'AI_COORDINATOR')
         state={'schema':1,'phase':'VERIFYING','index':2,'total':2}
