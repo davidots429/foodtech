@@ -33,8 +33,17 @@ def verify(template):
     assert table['TimeToLiveSpecification'] == {'AttributeName': 'expires_at', 'Enabled': True}
     assert table['PointInTimeRecoverySpecification'] == {'PointInTimeRecoveryEnabled': False}
     assert table['SSESpecification'] == {'SSEEnabled': True}
-    key, = [resource['Properties'] for resource in resources.values() if resource['Type'] == 'AWS::KMS::Key']
-    assert key['EnableKeyRotation'] is True
+    keys = {name: resource for name, resource in resources.items() if resource['Type'] == 'AWS::KMS::Key'}
+    outputs = template['Outputs']
+    envelope_id, envelope_attr = outputs['ClaimEnvelopeKeyArn']['Value']['Fn::GetAtt']
+    hmac_id, hmac_attr = outputs['ClaimPseudonymKeyArn']['Value']['Fn::GetAtt']
+    assert len(keys) == 2 and envelope_id != hmac_id and envelope_attr == hmac_attr == 'Arn'
+    envelope, hmac = keys[envelope_id]['Properties'], keys[hmac_id]['Properties']
+    assert envelope.get('KeySpec', 'SYMMETRIC_DEFAULT') == 'SYMMETRIC_DEFAULT'
+    assert envelope['EnableKeyRotation'] is True
+    assert hmac['KeySpec'] == 'HMAC_256' and hmac['KeyUsage'] == 'GENERATE_VERIFY_MAC'
+    assert not hmac.get('EnableKeyRotation', False)
+    assert keys[envelope_id]['DeletionPolicy'] == keys[hmac_id]['DeletionPolicy'] == 'Retain'
     assert not any(resource['Type'].startswith(('AWS::IAM::', 'AWS::ECS::')) for resource in resources.values())
 
 

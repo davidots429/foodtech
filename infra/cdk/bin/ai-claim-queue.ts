@@ -22,6 +22,12 @@ export class AiClaimQueueStack extends Stack {
       enableKeyRotation: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
+    const pseudonymKey = new kms.Key(this, "PseudonymKey", {
+      description: "Dedicated HMAC key for monthly AI Claim Check tenant pseudonyms",
+      keySpec: kms.KeySpec.HMAC_256,
+      keyUsage: kms.KeyUsage.GENERATE_VERIFY_MAC,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
     const claims = new dynamodb.Table(this, "Claims", {
       tableName: "foodtech-ai-claims-dev",
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
@@ -57,5 +63,6 @@ export class AiClaimQueueStack extends Stack {
     new CfnOutput(this, "ClaimQueueUrl", { value: queue.queueUrl });
     new CfnOutput(this, "ClaimDeadLetterQueueUrl", { value: dlq.queueUrl });
     new CfnOutput(this, "ClaimEnvelopeKeyArn", { value: key.keyArn });
+    new CfnOutput(this, "ClaimPseudonymKeyArn", { value: pseudonymKey.keyArn });
   }
 }

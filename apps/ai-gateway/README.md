@@ -206,3 +206,9 @@ Native TLS가 CA/클라이언트 인증서를 검증한 뒤 H11 연결 프로토
 `execute_observed_combi_recipe`는 현재/직전 두 배치의 관찰값으로만 `Evidence`, `CombiBaseline`, 정제된 모델 맥락을 만든다. 기존 feature/Tier·명시적 downgrade 동의·모델 활성 상태·한도 정책을 그대로 적용한다. 각 호출의 예약과 최대 두 번 재시도에 다섯 보호 조건을 같은 트랜잭션으로 묶고, 예약 직후와 모델 응답 후에도 원본을 확인한다. 성공 정산에 조건이 실패하면 후보를 게시하지 않고 실패 정산을 시도한다. 불명확한 SDK 응답은 `INDETERMINATE`이며 자동 모델 재호출·소비 호출 환불을 하지 않는다. 모델 결과는 `NEEDS_REVIEW` 초안이고 안전 승인·장비 제어·자동 적용이 아니다.
 
 검증은 합성 저장 행/SDK/모델 응답과 실제 로컬 TLS를 사용한다. 실제 AWS 원본 서비스·모델 실행이나 전체 작성자 배포의 증거로 사용하지 않는다. 보호된 작성자/전체 이력 검증 기록을 이 코드가 자동 발급하지 않으며 고객 UI·broker 인증 위임·실제 배포는 별도 완료 증거가 필요하다.
+
+### 외부 AI 비동기 실행
+
+개발용 mTLS Gateway는 `FOODTECH_AI_CLAIM_ENABLED=true`와 `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`로 비동기 견적 확인을 활성화한다. `FOODTECH_AI_CLAIM_TABLE`, `FOODTECH_AI_CLAIM_QUEUE_URL`, `FOODTECH_AI_CLAIM_ENVELOPE_KEY_ARN`은 개발 Claim Check 스택의 자원에 맞춘다. `FOODTECH_AI_CLAIM_PSEUDONYM_KEY_ARN`은 봉투 키와 분리된 KMS HMAC 키이며 키 버전·정책 버전·성능 목표 초는 명시적으로 설정한다. 월별 가명은 KMS에서 만들고 큐 본문에는 작업 참조만 전송한다.
+
+Worker는 별도 실행 역할의 Task에서 `FOODTECH_SERVICE=ai-claim-worker`, `FOODTECH_AI_CLAIM_WORKER_ENABLED=true`, `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`로 시작한다. 공통 Claim Check 설정과 인증·실행·자격증명 Vault 설정을 사용한다. 한 번 실행하여 최대 한 메시지를 처리하며, 빈 큐에서는 정상 종료한다. 재시도가 필요한 메시지는 큐에서 확인 처리하지 않고 오류 코드로 종료한다. 수동 시험과 상시 실행을 위한 AWS Task 및 실행 권한은 별도 정의에서 관리한다.

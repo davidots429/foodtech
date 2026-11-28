@@ -107,7 +107,7 @@ class ExternalFlowTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {'FOODTECH_EXTERNAL_EXECUTION_ENABLED': 'true'}), \
              patch.object(app.state, 'mtls_listener', True, create=True), \
              patch.object(app.state, 'gateway_service', self.service, create=True), \
-             patch.object(app.state, 'external_claim_intake', intake, create=True):
+             patch.object(app.state, 'external_claim_intake_factory', lambda _: intake, create=True):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://gateway') as client:
                 response = await client.post(url, json=body)
                 self.assertEqual(response.status_code, 503)
