@@ -65,11 +65,8 @@ class DynamoSourceGrantDeletion:
             raise SourceGrantConflict('locked source grant deletion unavailable') from None
         return account_key, registry_key, account, registry, before
 
-    def step(self, *, subject, request_id, expected_epoch):
-        snapshot = self._locked(subject=subject, request_id=request_id, expected_epoch=expected_epoch)
-        account_key, registry_key, account, registry, before = snapshot
+    def _catalog_rows(self, entries):
         encode = self.registrar._encode
-        entries = sorted(before.items())
         existing = []
         # Every referenced row is read, including sparse/TTL-removed entries.
         # Transaction batches are bounded by DynamoDB's 100-item limit.
@@ -96,6 +93,23 @@ class DynamoSourceGrantDeletion:
                         _integer(item.get('schema')) != 1 or _integer(item.get('version'), 1) is None:
                     raise SourceGrantConflict('source catalog binding changed')
                 existing.append((source, grant, _integer(item['version'], 1)))
+        return existing
+
+    def verify_empty_scope(self, *, subject, request_id, expected_epoch):
+        """Verify the exact locked account's catalog references without mutation."""
+        arguments = {"subject": subject, "request_id": request_id, "expected_epoch": expected_epoch}
+        snapshot = self._locked(**arguments)
+        if self._catalog_rows(sorted(snapshot[-1].items())):
+            raise SourceGrantConflict("source catalog residual remains")
+        if self._locked(**arguments) != snapshot:
+            raise SourceGrantConflict("source grant account changed")
+        return snapshot
+
+    def step(self, *, subject, request_id, expected_epoch):
+        snapshot = self._locked(subject=subject, request_id=request_id, expected_epoch=expected_epoch)
+        account_key, registry_key, account, registry, before = snapshot
+        encode = self.registrar._encode
+        existing = self._catalog_rows(sorted(before.items()))
         if not existing:
             if self._locked(subject=subject, request_id=request_id, expected_epoch=expected_epoch) != snapshot:
                 raise SourceGrantConflict('source grant account changed')

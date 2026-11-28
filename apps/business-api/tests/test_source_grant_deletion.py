@@ -2,13 +2,15 @@
 import copy
 import unittest
 from uuid import uuid4
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.stub import Stubber
 
 from foodtech_business_api.account_withdrawal import GRACE_SECONDS
+from foodtech_business_api.source_access_deletion_proof import SourceAccessDeletionProof
 from foodtech_business_api.source_grant_deletion import DynamoSourceGrantDeletion
 from foodtech_business_api.source_read_registrar import SourceGrantConflict
 
@@ -157,3 +159,51 @@ class SourceGrantDeletionTests(unittest.TestCase):
             DynamoSourceGrantDeletion(auth_table='foodtech-auth-sessions-dev',
                 catalog_table='foodtech-source-access-dev', registry_table='foodtech-deletion-registry-demo',
                 client=self.client, clock=lambda: 1000 + GRACE_SECONDS)
+
+    def proof_recorder(self):
+        progress = SimpleNamespace(progress_table='foodtech-deletion-progress-dev', client=self.client)
+        inventory = Mock(deletion=self.worker, store=progress, cipher=SimpleNamespace(
+            source_table_arn='arn:aws:dynamodb:ap-southeast-2:123456789012:table/foodtech-source-access-dev'))
+        inventory.retirement_conditions.return_value = [{'ConditionCheck': {
+            'TableName': progress.progress_table,
+            'Key': {'pk': 'REQ#' + self.request, 'sk': 'DOMAIN#SOURCE_GRANT_INVENTORY'},
+            'ConditionExpression': 'encrypted_checkpoint = :ciphertext',
+            'ExpressionAttributeValues': {':ciphertext': b'synthetic-ciphertext'},
+            'ReturnValuesOnConditionCheckFailure': 'NONE',
+        }}]
+        return SourceAccessDeletionProof(account='123456789012', inventory=inventory)
+
+    def test_proof_requires_absence_and_guards_locked_inventory(self):
+        recorder = self.proof_recorder()
+        self.snapshot()
+        self.catalog(missing=self.refs)
+        self.snapshot()
+        self.stub.add_response('transact_write_items', {})
+        writes = []
+        self.client.meta.events.register('before-parameter-build.dynamodb.TransactWriteItems',
+            lambda params, **_: writes.append(params['TransactItems']))
+        recorder.record_verified(subject='opaque_subject', request_id=self.request, expected_epoch=3,
+                                 registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
+        actions, = writes
+        auth, registry, fence, head, put = actions
+        self.assertIn('#grants = :grants', auth['ConditionCheck']['ConditionExpression'])
+        self.assertEqual(registry['ConditionCheck']['ExpressionAttributeValues'][':version'], {'N': '2'})
+        self.assertEqual(fence['ConditionCheck']['Key']['pk'], {'S': 'DELETION_ATTESTATION#WRITER_FENCE#' + self.request})
+        self.assertEqual(head['ConditionCheck']['ExpressionAttributeValues'][':ciphertext'], {'B': b'synthetic-ciphertext'})
+        row = put['Put']['Item']
+        self.assertEqual(row['pk'], {'S': 'DELETION_ATTESTATION#SOURCE_ACCESS#' + self.request})
+        self.assertEqual(row['residual_count'], {'N': '0'})
+        self.assertNotIn('opaque_subject', repr(row))
+        for reference in self.refs.values():
+            self.assertNotIn(reference, repr(row))
+        self.stub.assert_no_pending_responses()
+
+    def test_proof_stops_on_actual_residual_before_accessing_checkpoint(self):
+        recorder = self.proof_recorder()
+        self.snapshot()
+        self.catalog()
+        with self.assertRaisesRegex(SourceGrantConflict, 'residual remains'):
+            recorder.record_verified(subject='opaque_subject', request_id=self.request, expected_epoch=3,
+                                     registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
+        recorder.inventory.retirement_conditions.assert_not_called()
+        self.stub.assert_no_pending_responses()
