@@ -1,5 +1,6 @@
 import unittest
 from io import BytesIO
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -8,7 +9,7 @@ from botocore.stub import Stubber
 
 from foodtech_business_api.s3_restore_verification import (
     RestoredS3Version, S3RecoveryVersionMapping, S3RestoreInventory, S3RestoreVerificationError,
-    verify_s3_recovery_point, verify_s3_restored_versions,
+    S3RecoveryStep, plan_s3_recovery, verify_s3_recovery_point, verify_s3_restored_versions,
 )
 
 
@@ -89,9 +90,13 @@ class S3RestoreVerificationTests(unittest.TestCase):
         return (S3RecoveryVersionMapping(self.key, "old", "restored-old"),
                 S3RecoveryVersionMapping(self.key, "tomb", "restored-tomb"))
 
-    def verify_point(self, versions):
+    def verify_point(self, versions, *, plan=None):
         return verify_s3_recovery_point(self.client, prefix=self.scope["Prefix"], restore_at=self.restore_at,
-                                        versions=versions, **self.buckets)
+                                        versions=versions, plan=plan, **self.buckets)
+
+    def plan(self):
+        return plan_s3_recovery(self.client, prefix=self.scope["Prefix"], restore_at=self.restore_at,
+                               **self.buckets)
 
     def source_history(self, stub, marker=None):
         stub.add_response("get_bucket_versioning", {"Status": "Enabled"}, self.source)
@@ -171,4 +176,46 @@ class S3RestoreVerificationTests(unittest.TestCase):
         with Stubber(self.client) as stub:
             with self.assertRaisesRegex(ValueError, "ambiguous S3 recovery version mapping"):
                 self.verify_point((plan[0], second))
+            stub.assert_no_pending_responses()
+
+
+    def test_build_and_verify_plan_including_marker_as_last_step(self):
+        mapping = self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            plan = self.plan()
+            self.assertEqual(plan.steps, (S3RecoveryStep(self.key, "old", False),
+                                          S3RecoveryStep(self.key, "tomb", True)))
+            self.assertNotIn(self.key, repr(plan))
+            self.assertNotIn(self.key, repr(plan.steps))
+            self.source_history(stub)
+            self.restored_history(stub)
+            self.object_version(stub, self.source, "old", b"payload")
+            self.object_version(stub, self.bucket, "restored-old", b"payload")
+            self.assertEqual(self.verify_point(mapping, plan=plan), S3RestoreInventory(1, 1))
+            stub.assert_no_pending_responses()
+
+    def test_recovery_plan_checks_scope_and_fresh_source_order(self):
+        mapping = self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            plan = self.plan()
+            with self.assertRaisesRegex(ValueError, "outside the expected scope"):
+                self.verify_point(mapping, plan=replace(plan, prefix="unrelated/"))
+            self.source_history(stub)
+            with self.assertRaisesRegex(S3RestoreVerificationError, "no longer matches"):
+                self.verify_point(mapping, plan=replace(plan, steps=plan.steps[::-1]))
+            stub.assert_no_pending_responses()
+
+    def test_plan_rejects_unordered_history_even_if_current_at_cutoff_can_be_determined(self):
+        self.recovery_inputs()
+        old_tomb = {**self.marker, "VersionId": "older-tomb", "IsLatest": False,
+                    "LastModified": self.old["LastModified"]}
+        with Stubber(self.client) as stub:
+            stub.add_response("get_bucket_versioning", {"Status": "Enabled"}, self.source)
+            stub.add_response("list_object_versions", {"IsTruncated": False,
+                "Versions": [self.future, self.old], "DeleteMarkers": [self.source_marker, old_tomb]},
+                {**self.source, "Prefix": self.scope["Prefix"]})
+            with self.assertRaisesRegex(S3RestoreVerificationError, "replay order is ambiguous"):
+                self.plan()
             stub.assert_no_pending_responses()
