@@ -67,7 +67,7 @@ def verify_s3_restored_versions(client, *, source_bucket: str, restored_bucket: 
     if keys != latest_keys:
         raise ValueError("restore manifest must identify the current version of every key")
 
-    for row, delete_marker in _list_versions(client, restored_bucket, expected_owner, prefix):
+    for row, delete_marker in list_s3_versions(client, restored_bucket, expected_owner, prefix):
         entry = targets.pop((row["Key"], row["VersionId"]), None)
         if entry is None or delete_marker is not entry.delete_marker or row.get("IsLatest") is not entry.latest:
             raise S3RestoreVerificationError("restored S3 version differs from the manifest")
@@ -78,7 +78,8 @@ def verify_s3_restored_versions(client, *, source_bucket: str, restored_bucket: 
     return S3RestoreInventory(len(expected) - delete_markers, delete_markers)
 
 
-def _list_versions(client, bucket_name, expected_owner, prefix):
+def list_s3_versions(client, bucket_name, expected_owner, prefix):
+    """Read the entire version and marker inventory for the supplied S3 scope."""
     bucket = {"Bucket": bucket_name, "ExpectedBucketOwner": expected_owner}
     if client.get_bucket_versioning(**bucket).get("Status") != "Enabled":
         raise S3RestoreVerificationError("S3 bucket versioning is unavailable")
@@ -116,7 +117,7 @@ class S3RecoveryVersionMapping:
 def _source_history_at(client, bucket, owner, prefix, restore_at):
     history = {}
     seen = set()
-    for row, marker in _list_versions(client, bucket, owner, prefix):
+    for row, marker in list_s3_versions(client, bucket, owner, prefix):
         stamp = row.get("LastModified")
         key, version = row["Key"], row["VersionId"]
         identity = (key, version)
