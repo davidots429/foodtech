@@ -8,6 +8,7 @@ import json
 
 from .credential_deletion_plan import CredentialDeletionPlan
 from .execution_quiescence import ExecutionQuiescence
+from .tenant_deletion_residual import TenantDeletionResidual
 from .tenant_inventory_capture import TenantInventoryCapture
 from .tenant_partition_worker import TenantPartitionWorker
 
@@ -92,6 +93,12 @@ class AiDeletionCoordinator:
         planner = CredentialDeletionPlan(capture=self.fenced_inventory, progress_store=self.progress, cipher=self.cipher,
                                          source_table=self.capture.source_table, vault_table=self.credentials.vault_table)
         return planner.remove_pair(**scope, index=index, fence=fence)
+
+    def observe_fenced_residual(self, *, subject, request_id, start=0, limit=20):
+        if self.fenced_inventory is None:
+            raise ValueError('verified AI inventory required')
+        observer = TenantDeletionResidual(capture=self.fenced_inventory, vault_table=self.credentials.vault_table)
+        return observer.observe_slice(subject=subject, request_id=request_id, start=start, limit=limit)
 
     def _require_clear_fence(self, *, subject, request_id):
         if self.fenced_inventory is None:
