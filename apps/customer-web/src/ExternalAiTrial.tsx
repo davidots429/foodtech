@@ -74,11 +74,11 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
     } finally { active.current = false; setBusy(false); }
   }
 
-  async function checkStatus() {
-    if (!quote || active.current) return;
+  async function checkStatus(executionId: string) {
+    if (active.current) return;
     active.current = true; setBusy(true); setError("");
     try {
-      const response = await fetch(`/api/customer/ai/executions/${quote.execution_id}/status`, {
+      const response = await fetch(`/api/customer/ai/executions/${encodeURIComponent(executionId)}/status`, {
         credentials: "same-origin", cache: "no-store",
       });
       if (!response.ok) throw new Error("실행 상태를 읽지 못했습니다.");
@@ -87,6 +87,8 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
       setError(failure instanceof Error ? failure.message : "실행 상태를 읽지 못했습니다.");
     } finally { active.current = false; setBusy(false); }
   }
+
+  const pendingOutcome = outcome?.state === "INDETERMINATE" || outcome?.state === "RESERVED";
 
   return <section aria-labelledby="external-ai-title">
     <h2 id="external-ai-title">외부 AI 합성 시험</h2>
@@ -103,12 +105,15 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
       <p className="small">표시 금액은 승인된 가격 상한에 따른 추정치입니다. 공급자 청구 반영과 실제 정산액에는 차이가 있을 수 있습니다. 이 실행은 합성 질문을 외부 공급자에 보내며, 등록한 공급자 계정에 API 비용이 발생할 수 있습니다.</p>
       <label><input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} /> 이 실행의 외부 전송과 비용 가능성에 동의합니다.</label>
       <div className="actions"><button type="button" onClick={confirm} disabled={!agreed || busy || Date.parse(quote.expires_at) <= Date.now()}>동의하고 실행</button>
-        <button type="button" className="secondary" onClick={checkStatus} disabled={busy}>실행 상태 조회</button></div>
+        <button type="button" className="secondary" onClick={() => checkStatus(quote.execution_id)} disabled={busy}>실행 상태 조회</button></div>
     </div>}
     {outcome && <div role="status" className="card"><p>실행 {outcome.execution_id}: {outcome.state}</p>
       {outcome.response_text && <p>{outcome.response_text}</p>}
       {outcome.error_code && <p>오류 코드: {outcome.error_code}</p>}
       {outcome.actual_cost_usd && <p>정산된 추정 비용: ${outcome.actual_cost_usd} USD</p>}
+      {pendingOutcome && <p>공급자 호출 또는 비용이 확정될 때까지 기존 실행의 상태를 조회해 주세요.</p>}
+      {pendingOutcome && !quote && <button type="button" className="secondary"
+        onClick={() => checkStatus(outcome.execution_id)} disabled={busy}>실행 상태 조회</button>}
       {outcome.settlement_status === "REVIEW_REQUIRED" && <p role="alert">공급자 보고 비용이 예약액을 초과해 후속 호출이 중단되었습니다. 비용 대사가 필요합니다.</p>}
     </div>}
     {error && <p role="alert" className="error">{error}</p>}
