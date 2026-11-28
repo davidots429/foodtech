@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from .capsule_metadata import valid_entry_purpose
 from .prompt_object_purge import (
     PromptObjectPurgePlan,
     prepare_prompt_object_purge,
@@ -21,7 +22,8 @@ class PromptOwnerScope:
 
     def partition(self, approved_purpose: str) -> str:
         digest = self.pseudonym_digest
-        if (self.purpose != approved_purpose or not isinstance(self.epoch, str)
+        if (not valid_entry_purpose(self.purpose) or self.purpose != approved_purpose
+                or not isinstance(self.epoch, str)
                 or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", self.epoch)
                 or self.epoch.startswith("0000") or not isinstance(digest, str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", digest)
@@ -49,7 +51,7 @@ class PromptObjectOwnership:
 
     def __init__(self, client, *, account: str, purpose: str):
         if (not isinstance(account, str) or not re.fullmatch(r"[0-9]{12}", account)
-                or not isinstance(purpose, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", purpose)):
+                or not valid_entry_purpose(purpose)):
             raise ValueError("explicit development account and approved prompt purpose required")
         prefix = f"arn:aws:dynamodb:ap-southeast-2:{account}:table/foodtech-"
         self.table = prefix + "prompt-object-index-dev"

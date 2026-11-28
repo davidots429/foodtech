@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from foodtech_business_api.capsule_inventory import CapsuleInventory
+from foodtech_business_api.capsule_writer import CapsuleWriter
 from foodtech_business_api.prompt_object_ownership import (
     OwnedPromptPurgePlan, PromptObjectOwnership, PromptOwnerScope, PromptWritesInFlight,
 )
@@ -11,9 +13,9 @@ from foodtech_business_api.prompt_object_purge import PromptObjectPurgePlan
 class PromptOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
-        self.store = PromptObjectOwnership(self.client, account="123456789012", purpose="prompt")
-        self.scope = PromptOwnerScope("prompt", "2026-11", "A" * 43)
-        self.partition = "PROMPT_OWNER#prompt#2026-11#" + "A" * 43
+        self.store = PromptObjectOwnership(self.client, account="123456789012", purpose="PROMPT")
+        self.scope = PromptOwnerScope("PROMPT", "2026-11", "A" * 43)
+        self.partition = "PROMPT_OWNER#PROMPT#2026-11#" + "A" * 43
         self.object_id = str(uuid4())
         self.sort_key = "OBJECT#" + self.object_id
         self.row = {"pk": {"S": self.partition}, "sk": {"S": self.sort_key}}
@@ -67,8 +69,8 @@ class PromptOwnershipTests(unittest.TestCase):
         self.assertEqual(self.s3.mock_calls, [])
 
     def test_wider_or_noncanonical_scope_fails_before_dynamodb(self):
-        for scopes in ((PromptOwnerScope("audit", "2026-11", "A" * 43),),
-                       (PromptOwnerScope("prompt", "2026-11", "A" * 42 + "B"),),
+        for scopes in ((PromptOwnerScope("AUDIT", "2026-11", "A" * 43),),
+                       (PromptOwnerScope("PROMPT", "2026-11", "A" * 42 + "B"),),
                        (self.scope, self.scope)):
             with self.assertRaises(ValueError):
                 self.prepare(scopes=scopes)
@@ -164,3 +166,15 @@ class PromptOwnershipTests(unittest.TestCase):
                              key_arn="arn:aws:kms:ap-southeast-2:123456789012:key/example")
         self.client.transact_write_items.assert_not_called()
         self.s3.put_object.assert_not_called()
+
+    def test_uses_the_same_entry_purpose_as_the_capsule_writer_and_inventory(self):
+        purposes = frozenset({self.scope.purpose})
+        writer = CapsuleWriter("synthetic-capsule", purposes, client=self.client)
+        reader = CapsuleInventory(writer.table_name, purposes, client=self.client)
+        self.assertIn(self.store.purpose, reader.allowed_purposes)
+        self.assertEqual(self.scope.partition(self.store.purpose), self.partition)
+        for purpose in ("prompt", "PROMPT#OTHER", "P" * 65):
+            with self.assertRaises(ValueError):
+                CapsuleWriter(writer.table_name, frozenset({purpose}), client=self.client)
+            with self.assertRaises(ValueError):
+                PromptObjectOwnership(self.client, account="123456789012", purpose=purpose)

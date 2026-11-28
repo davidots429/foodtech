@@ -14,7 +14,7 @@ from foodtech_business_api.prompt_retention_audit import PromptVersion
 
 class PromptPurgeRecoveryTests(unittest.TestCase):
     def setUp(self):
-        account, purpose = "123456789012", "prompt"
+        account, purpose = "123456789012", "PROMPT"
         object_id = str(uuid4())
         owner = PromptOwnerScope(purpose, "2026-11", "A" * 43)
         self.owner = owner
@@ -29,7 +29,7 @@ class PromptPurgeRecoveryTests(unittest.TestCase):
         self.progress.load_checkpoint.side_effect = lambda **_: self.saved
         self.progress.save_checkpoint.side_effect = self.save
         self.s3, self.cipher = Mock(), Mock(source_table_arn=self.ownership.table)
-        self.capsule_plan = Mock(progress_store=self.progress, approved_purposes=frozenset({"prompt", "other"}))
+        self.capsule_plan = Mock(progress_store=self.progress, approved_purposes=frozenset({"PROMPT", "OTHER"}))
         self.capsule_plan.use_prepared.side_effect = self.visit_capsule
         self.saved, self.fence_held = None, False
         self.scope = {"subject": "synthetic-subject", "request_id": str(uuid4())}
@@ -57,7 +57,7 @@ class PromptPurgeRecoveryTests(unittest.TestCase):
     def visit_capsule(self, *, authenticated_subject, request_id, action):
         self.assertTrue(self.fence_held)
         self.assertEqual((authenticated_subject, request_id), (self.scope["subject"], self.scope["request_id"]))
-        action(PromptOwnerScope("other", self.owner.epoch, self.owner.pseudonym_digest))
+        action(PromptOwnerScope("OTHER", self.owner.epoch, self.owner.pseudonym_digest))
         action(self.owner)
 
     def purge(self, s3, plan):
