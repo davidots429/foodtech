@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from foodtech_ai_gateway.policy import Caller, Consent, Credential, Execution, Feature, Model, Tier
 from foodtech_ai_gateway.provider import ProviderFailure, ProviderResult
-from foodtech_ai_gateway.registry import DynamoRegistry
+from foodtech_ai_gateway.registry import DynamoRegistry, RegistryConflict
 from foodtech_ai_gateway.service import GatewayService
 from foodtech_ai_gateway.vault import DynamoCredentialVault, VaultFailure
 from test_registry import AtomicClient, MemoryResource
@@ -124,6 +124,67 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((outcome.state, outcome.error_code), ("FAILED", "ACCOUNT_UNAVAILABLE"))
         self.assertIsNone(self.registry.execution_result("run-1"))
         self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
+
+    async def test_withdrawal_lock_during_decryption_prevents_outbound_call(self):
+        original = self.vault.decrypt
+
+        def decrypt(record):
+            secret = original(record)
+            self.registry.client.before_commit = lambda: self.registry.client.auth_states["USER#tenant-a"].update(
+                suspended=True, deletion_lock_request="synthetic-withdrawal")
+            return secret
+
+        self.vault.decrypt = decrypt
+        outcome = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((outcome.state, outcome.error_code), ("FAILED", "ACCOUNT_UNAVAILABLE"))
+        self.assertEqual(self.provider.calls, 0)
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertNotIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("1"))
+        self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
+
+    async def test_credential_revocation_during_decryption_prevents_outbound_call(self):
+        original = self.vault.decrypt
+
+        def decrypt(record):
+            secret = original(record)
+            self.registry.client.before_commit = lambda: self.registry.resource.table.items[
+                ("CREDENTIAL#key-1", "META")].update(version=2, state="REVOKED")
+            return secret
+
+        self.vault.decrypt = decrypt
+        outcome = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((outcome.state, outcome.error_code), ("FAILED", "EXTERNAL_DISPATCH_REJECTED"))
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(self.registry.execution_result("run-1")["actual_cost_usd"], Decimal("0"))
+
+    def test_outbound_authorization_can_be_claimed_only_once(self):
+        execution = self.registry.execution("run-1")
+        self.assertTrue(self.service.prepare(self.caller, "run-1").allowed)
+        self.registry.authorize_external_dispatch(execution, "openai")
+        self.assertTrue(self.registry.resource.table.items[
+            ("ACTIVE#tenant-a", "EXEC#run-1")]["external_dispatch_authorized"])
+        with self.assertRaises(RegistryConflict):
+            self.registry.authorize_external_dispatch(execution, "openai")
+        with self.assertRaises(RegistryConflict):
+            self.registry.finish("run-1", succeeded=False, actual_cost_usd=Decimal("0"),
+                error_code="EXTERNAL_DISPATCH_REJECTED", expected_execution=execution, require_unclaimed_dispatch=True)
+        self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+
+    async def test_dispatch_confirmation_loss_retains_reservation_without_sending(self):
+        original = self.registry.authorize_external_dispatch
+
+        def commit_then_lose_confirmation(execution, provider):
+            original(execution, provider)
+            raise TimeoutError("synthetic dispatch confirmation loss")
+
+        self.registry.authorize_external_dispatch = commit_then_lose_confirmation
+        outcome = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((outcome.state, outcome.error_code), ("INDETERMINATE", "DISPATCH_RECONCILIATION_REQUIRED"))
+        self.assertTrue(self.registry.resource.table.items[
+            ("ACTIVE#tenant-a", "EXEC#run-1")]["external_dispatch_authorized"])
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
 
     async def test_wrong_tenant_denied_before_vault_access(self):
         result = await self.service.execute_external(Caller("business-api", "tenant-b"),

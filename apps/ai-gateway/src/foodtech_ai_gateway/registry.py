@@ -53,6 +53,10 @@ class RegistryConflict(Exception):
     """A record changed or a hard limit was exhausted during reservation."""
 
 
+class ExternalDispatchRejected(RegistryConflict):
+    """A current authorization check explicitly rejected a new outbound claim."""
+
+
 class DynamoRegistry:
     def __init__(self, table_name: str, period: str, *, resource: Any = None,
                  client: Any = None, local_models: set[str] | None = None, auth_table: str | None = None):
@@ -673,6 +677,46 @@ class DynamoRegistry:
         except self.client.exceptions.TransactionCanceledException as error:
             raise RegistryConflict("execution or authorization record changed, or limit exhausted") from error
 
+    def authorize_external_dispatch(self, execution: Execution, provider: str) -> None:
+        """Claim one outbound call against the still-current reservation and grants."""
+        if (execution.feature == Feature.RECIPE_CORRECTION or not execution.credential_id
+                or not execution.external_transfer_consent_id or not provider or provider == "ollama"):
+            raise ValueError("external execution authorization required")
+        item = self._get("EXEC", execution.execution_id)
+        key = _key("EXEC", execution.execution_id)
+        if (not item or item.get("state") != "RESERVED" or item.get("reserved_provider") != provider
+                or self._execution_from_item(item) != execution):
+            raise RegistryConflict("reservation changed before external dispatch")
+        actions = [self._active_tenant_guard(execution.tenant_id), {
+            "ConditionCheck": {"TableName": self.table_name, "Key": self._av(key),
+                "ConditionExpression": "#s = :reserved AND #v = :v AND tenant_id = :tenant AND reserved_provider = :provider",
+                "ExpressionAttributeNames": {"#s": "state", "#v": "version"},
+                "ExpressionAttributeValues": self._av({":reserved": "RESERVED", ":v": self._read_versions[key["pk"]],
+                    ":tenant": execution.tenant_id, ":provider": provider}),
+                "ReturnValuesOnConditionCheckFailure": "NONE"},
+            },
+            self._condition("MODEL", execution.model_id), self._condition("CREDENTIAL", execution.credential_id),
+            self._condition("CONSENT", execution.external_transfer_consent_id)]
+        if execution.downgrade_consent_id is not None and execution.downgrade_consent_id != execution.external_transfer_consent_id:
+            actions.append(self._condition("CONSENT", execution.downgrade_consent_id))
+        actions.append({"Update": {"TableName": self.table_name,
+            "Key": self._av({"pk": f"ACTIVE#{execution.tenant_id}", "sk": f"EXEC#{execution.execution_id}"}),
+            "UpdateExpression": "SET external_dispatch_authorized = :yes",
+            "ConditionExpression": "attribute_exists(pk) AND attribute_not_exists(external_dispatch_authorized)",
+            "ExpressionAttributeValues": self._av({":yes": True}),
+            "ReturnValuesOnConditionCheckFailure": "NONE"}})
+        try:
+            # The SDK may retry one invocation, but a later caller must fail the
+            # marker condition even when its requested call is otherwise identical.
+            self.client.transact_write_items(TransactItems=actions, ClientRequestToken=str(uuid4()))
+        except self.client.exceptions.TransactionCanceledException as error:
+            reasons = getattr(error, "response", {}).get("CancellationReasons") or []
+            if (len(reasons) == len(actions) and reasons[-1].get("Code") == "None"
+                    and sum(reason.get("Code") == "ConditionalCheckFailed" for reason in reasons[:-1]) == 1
+                    and all(reason.get("Code") in {"None", "ConditionalCheckFailed"} for reason in reasons[:-1])):
+                raise ExternalDispatchRejected("external dispatch was rejected before claiming a call") from error
+            raise RegistryConflict("external dispatch authorization changed") from error
+
     def reserve_local_retry(self, execution: Execution, attempt: int, *,
                             combi_source_guard: ReceivedCombiReads | None = None,
                             tonkatsu_source_guard: ReceivedTonkatsuReads | None = None) -> None:
@@ -747,7 +791,8 @@ class DynamoRegistry:
                expected_execution: Execution | None = None,
                recipe_source_guard: BoundRecipeSourceGuard | None = None,
                combi_source_guard: ReceivedCombiReads | None = None,
-               tonkatsu_source_guard: ReceivedTonkatsuReads | None = None) -> bool:
+               tonkatsu_source_guard: ReceivedTonkatsuReads | None = None,
+               require_unclaimed_dispatch: bool = False) -> bool:
         """Settle atomically. Return False when a blocked account's result was suppressed."""
         if succeeded != (response_text is not None) or (not succeeded and not error_code):
             raise ValueError("success requires a response; failure requires an error code")
@@ -787,6 +832,10 @@ class DynamoRegistry:
             if not matches:
                 raise RegistryConflict("execution changed before settlement")
         stored_execution = self._execution_from_item(item, verified_fryer=fryer)
+        if require_unclaimed_dispatch and (succeeded or actual_cost_usd != 0 or expected_execution is None
+                or stored_execution.feature == Feature.RECIPE_CORRECTION or not stored_execution.credential_id
+                or not stored_execution.external_transfer_consent_id):
+            raise ValueError("unclaimed dispatch settlement requires a known unstructured external reservation")
         combi_checks = []
         if stored_execution.combi_binding is not None and succeeded:
             retry_count = item.get('retry_count', 0)
@@ -849,8 +898,12 @@ class DynamoRegistry:
                             "ConditionExpression": condition,
                             "ExpressionAttributeNames": {"#v": "version"},
                             "ExpressionAttributeValues": self._av(values)}})
-        accounting.append({"Delete": {"TableName": self.table_name,
-                                    "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"})}})
+        marker = {"TableName": self.table_name,
+                  "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"})}
+        if require_unclaimed_dispatch:
+            marker.update(ConditionExpression="attribute_exists(pk) AND attribute_not_exists(external_dispatch_authorized)",
+                          ReturnValuesOnConditionCheckFailure="NONE")
+        accounting.append({"Delete": marker})
         changes.extend(accounting)
         changes.extend(combi_checks)
         if fryer:

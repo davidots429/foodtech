@@ -11,9 +11,9 @@ from foodtech_contracts.combi_recommendation import CombiBaseline
 from foodtech_contracts.recommendation_guard import Evidence
 from foodtech_contracts.recommendation_output import JeyukBaseline, TonkatsuBaseline
 
-from .policy import Caller, Decision, ExecutionSnapshot, Feature, GatewayPolicy
+from .policy import Caller, Decision, Execution, ExecutionSnapshot, Feature, GatewayPolicy
 from .ollama import OllamaClient, OllamaFailure
-from .registry import DynamoRegistry, RegistryConflict
+from .registry import DynamoRegistry, ExternalDispatchRejected, RegistryConflict
 from .combi_read_handoff import ReceivedCombiReads
 from .tonkatsu_read_handoff import ReceivedTonkatsuReads
 from .tonkatsu_recommendation_inputs import build_tonkatsu_inputs
@@ -385,6 +385,16 @@ class GatewayService:
         return ExecutionOutcome(execution_id, "SUCCEEDED" if succeeded else "FAILED",
                                 response_text=response_text, error_code=error_code)
 
+    def _close_rejected_dispatch(self, execution: Execution) -> ExecutionOutcome:
+        try:
+            published = self.registry.finish(execution.execution_id, succeeded=False, actual_cost_usd=Decimal("0"),
+                error_code="EXTERNAL_DISPATCH_REJECTED", expected_execution=execution, require_unclaimed_dispatch=True)
+        except Exception:
+            return ExecutionOutcome(execution.execution_id, "INDETERMINATE",
+                                    error_code="DISPATCH_RECONCILIATION_REQUIRED")
+        return ExecutionOutcome(execution.execution_id, "FAILED",
+                                error_code="EXTERNAL_DISPATCH_REJECTED" if published else "ACCOUNT_UNAVAILABLE")
+
     async def execute_local(self, caller: Caller, execution_id: str, prompt: str | None,
                             ollama: OllamaClient, *, messages: list[dict] | None = None) -> ExecutionOutcome:
         execution = self.registry.execution(execution_id)
@@ -426,14 +436,15 @@ class GatewayService:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
         secret: bytearray | None = None
         try:
-            # Re-read after the reservation; a revoked or replaced credential
-            # must not be used just because it passed the earlier transaction.
-            authorized_version = self.registry.snapshot_versions().get(
+            # Keep the versions that authorized the reservation. Reading a
+            # changed credential or model cannot authorize this call.
+            authorized_versions = self.registry.snapshot_versions()
+            authorized_version = authorized_versions.get(
                 f"CREDENTIAL#{execution.credential_id}")
             credential = self.registry.credential(execution.credential_id)
-            current_version = self.registry.snapshot_versions().get(
-                f"CREDENTIAL#{execution.credential_id}")
-            if authorized_version is None or current_version != authorized_version or \
+            current_model = self.registry.model(model.model_id)
+            if authorized_version is None or self.registry.snapshot_versions() != authorized_versions or \
+                    current_model != model or \
                     not credential or credential.state != "ACTIVE" or \
                     credential.tenant_id != caller.tenant_id or \
                     credential.provider != model.provider or \
@@ -441,6 +452,16 @@ class GatewayService:
                 raise VaultFailure("CREDENTIAL_NOT_USABLE")
             record = self.vault.read(credential)
             secret = self.vault.decrypt(record)
+            if credential.expires_at and credential.expires_at <= datetime.now(timezone.utc):
+                return self._close_rejected_dispatch(execution)
+            try:
+                self.registry.authorize_external_dispatch(execution, model.provider)
+            except ExternalDispatchRejected:
+                return self._close_rejected_dispatch(execution)
+            except Exception:
+                # The transaction's result can be uncertain. Retain the
+                # reservation for reconciliation rather than start a call.
+                return ExecutionOutcome(execution_id, "INDETERMINATE", error_code="DISPATCH_RECONCILIATION_REQUIRED")
             result = await self.provider.generate(model.provider, model.model_id, prompt, secret)
         except (VaultFailure, ProviderFailure) as error:
             # A provider can have charged for a failed response. Keep the

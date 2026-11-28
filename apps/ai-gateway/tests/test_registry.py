@@ -91,7 +91,13 @@ class AtomicClient:
         deletes = []
         for index, action in enumerate(TransactItems):
             if "Delete" in action:
-                deletes.append(self._decode(action["Delete"]["Key"]))
+                spec = action["Delete"]
+                key = self._decode(spec["Key"])
+                if "external_dispatch_authorized" in spec.get("ConditionExpression", ""):
+                    item = self.table.items.get((key["pk"], key["sk"]))
+                    if not item or "external_dispatch_authorized" in item:
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                deletes.append(key)
                 continue
             if "Put" in action:
                 value = self._decode(action["Put"]["Item"])
@@ -127,8 +133,17 @@ class AtomicClient:
                 continue
             values = self._decode(spec["ExpressionAttributeValues"])
             item = self.table.items.get((key["pk"], key["sk"]))
+            if key["pk"].startswith("ACTIVE#") and "external_dispatch_authorized" in spec.get("UpdateExpression", ""):
+                if not item or "external_dispatch_authorized" in item:
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                updates.append((key, values, spec["UpdateExpression"]))
+                continue
             if not item or item["version"] != values[":v"]:
-                raise TransactionCanceledException()
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if "ConditionCheck" in action and ":reserved" in values:
+                if (item.get("state"), item.get("tenant_id"), item.get("reserved_provider")) != (
+                        values[":reserved"], values[":tenant"], values[":provider"]):
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
             if "Update" in action:
                 if key["pk"].startswith("EXEC#"):
                     if item["state"] != values.get(":pending", values.get(":reserved")) or (
@@ -156,6 +171,9 @@ class AtomicClient:
         # Validate every condition before mutating any item.
         for key, values, expression in updates:
             item = self.table.items[(key["pk"], key["sk"])]
+            if key["pk"].startswith("ACTIVE#"):
+                item["external_dispatch_authorized"] = values[":yes"]
+                continue
             item["version"] += 1
             if key["pk"].startswith("EXEC#"):
                 item["state"] = values.get(":final", "RESERVED")
