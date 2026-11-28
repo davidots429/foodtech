@@ -52,6 +52,7 @@ import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
+import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
 import { CollectionPublishingStack } from "./collection-publishing.js";
 import { TonkatsuBrokerPublishingStack, TonkatsuGatewayPublishingStack, TonkatsuOllamaPublishingStack, WithdrawalGatewayPublishingStack } from "./tonkatsu-broker-publishing.js";
@@ -70,6 +71,11 @@ if (app.node.tryGetContext("provisionAiClaimQueue") === "true") {
   const stack = new AiClaimQueueStack(app, `FoodtechAiClaimQueue-${stage}`, { env }, stage);
   Tags.of(stack).add("Project", "foodtech");
   Tags.of(stack).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionAiClaimSweepTask") === "true") {
+  const task = new AiClaimSweepTaskStack(app, `FoodtechAiClaimSweepTask-${stage}`, { env }, stage);
+  Tags.of(task).add("Project", "foodtech");
+  Tags.of(task).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionAiClaimWorkerTask") === "true") {
   const task = new AiClaimWorkerTaskStack(app, `FoodtechAiClaimWorkerTask-${stage}`, { env }, stage);

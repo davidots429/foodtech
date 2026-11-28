@@ -38,6 +38,13 @@ export class AiClaimQueueStack extends Stack {
       timeToLiveAttribute: "expires_at",
       removalPolicy: RemovalPolicy.RETAIN,
     });
+    claims.addGlobalSecondaryIndex({
+      indexName: "claim-expiry",
+      partitionKey: { name: "expiry_bucket", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "expires_at", type: dynamodb.AttributeType.NUMBER },
+      projectionType: dynamodb.ProjectionType.INCLUDE,
+      nonKeyAttributes: ["attempt_id", "tenant_pseudonym"],
+    });
     const queueName = "foodtech-ai-claims-dev";
     const dlq = new sqs.Queue(this, "DeadLetterQueue", {
       queueName: "foodtech-ai-claims-dlq-dev",

@@ -14,6 +14,13 @@ class ExternalClaimIntake:
         self.queue, self.pseudonym = queue, pseudonym
         self.performance_target_seconds, self.policy_version = performance_target_seconds, policy_version
 
+    def reconcile_expiry(self, *, tenant_id, execution_id):
+        now = int(self.queue.clock())
+        reference = self.queue.store.expired_pending_reference(execution_id, tenant_id=tenant_id, now=now)
+        if reference is not None:
+            self.queue.store.purge(reference)
+            self.queue.store.record_expired(reference, now=now)
+
     def confirm(self, *, registry, tenant_id, auth_epoch, quote_id, notice_version):
         if registry is not self.queue.store.registry or type(auth_epoch) is not int or not 0 <= auth_epoch < 2**63:
             raise ClaimConflict('valid queued AI caller required')
