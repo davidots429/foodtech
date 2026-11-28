@@ -8,6 +8,8 @@ import re
 import maintenance_publish as common
 
 def workload(service):
+    if service == "business-api":
+        return "claim-business-api"
     if service == "withdrawal":
         return "withdrawal-gateway"
     if service not in ("broker", "gateway", "ollama"):
@@ -31,7 +33,8 @@ def target(env, *, service="broker"):
     if not role or role[1] != env.get('PUBLISH_ACCOUNT_ID'):
         raise ValueError('reviewed publishing identity required')
     registry = role[1] + '.dkr.ecr.ap-southeast-2.amazonaws.com'
-    name = "foodtech/ai-gateway" if service == "withdrawal" else f"foodtech/{image_workload}-dev"
+    private_names = {"withdrawal": "foodtech/ai-gateway", "business-api": "foodtech/business-api"}
+    name = private_names.get(service, f"foodtech/{image_workload}-dev")
     return {'account': role[1], 'registry': registry, 'repository_name': name,
         'repository': registry + "/" + name, 'workload': image_workload,
         'tag': f'sha-{sha}-run-{env["GITHUB_RUN_ID"]}-{env["GITHUB_RUN_ATTEMPT"]}'}
@@ -67,7 +70,7 @@ def verify_repository(env, document, *, service="broker"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['inspect', 'target', 'verify-repository', 'manifest'])
-    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal'], default='broker')
+    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal', 'business-api'], default='broker')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--input', type=Path)
     options = parser.parse_args()

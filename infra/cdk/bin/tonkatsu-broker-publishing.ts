@@ -4,15 +4,22 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 
 class PrivatePublishingStack extends Stack {
-  constructor(scope: Construct, id: string, props: StackProps, stage: string, service: "broker" | "gateway" | "ollama" | "withdrawal") {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string, service: "broker" | "gateway" | "ollama" | "withdrawal" | "business-api") {
     super(scope, id, props);
     if (stage !== "dev" || Token.isUnresolved(this.account) ||
         !/^\d{12}$/.test(this.account) || this.region !== "ap-southeast-2") {
       throw new Error(`Private ${service} publishing requires dev and an explicit regional account`);
     }
-    const prefix = { broker: "Broker", gateway: "Gateway", ollama: "Ollama", withdrawal: "WithdrawalGateway" }[service];
-    const repositoryName = service === "withdrawal" ? "foodtech/ai-gateway" : `foodtech/tonkatsu-${service}-dev`;
-    const roleName = service === "withdrawal" ? "foodtech-withdrawal-gateway-publish-dev" : `foodtech-tonkatsu-${service}-publish-dev`;
+    const target = {
+      broker: ["Broker", "tonkatsu-broker-dev", "tonkatsu-broker"],
+      gateway: ["Gateway", "tonkatsu-gateway-dev", "tonkatsu-gateway"],
+      ollama: ["Ollama", "tonkatsu-ollama-dev", "tonkatsu-ollama"],
+      withdrawal: ["WithdrawalGateway", "ai-gateway", "withdrawal-gateway"],
+      "business-api": ["ClaimBusinessApi", "business-api", "claim-business-api"],
+    }[service];
+    const [prefix, image, workload] = target;
+    const repositoryName = `foodtech/${image}`;
+    const roleName = `foodtech-${workload}-publish-dev`;
     const provider = new CfnParameter(this, "GitHubOidcProviderArn", {
       type: "String",
       allowedPattern: `^arn:aws:iam::${this.account}:oidc-provider/token[.]actions[.]githubusercontent[.]com$`,
@@ -50,9 +57,12 @@ class PrivatePublishingStack extends Stack {
         "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"],
       resources: [repository.repositoryArn], conditions,
     }));
-    this.templateOptions.description = service === "withdrawal"
-      ? "Manual main-branch publication for the withdrawal Gateway image"
-      : `Manual main-branch publication for the private Tonkatsu ${service} image`;
+    const descriptions: Partial<Record<typeof service, string>> = {
+      withdrawal: "Manual main-branch publication for the withdrawal Gateway image",
+      "business-api": "Manual main-branch publication for the private AI claim Business API image",
+    };
+    this.templateOptions.description = descriptions[service]
+      ?? `Manual main-branch publication for the private Tonkatsu ${service} image`;
     this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
     new CfnOutput(this, `${prefix}PublishRoleArn`, { value: role.roleArn });
     new CfnOutput(this, `${prefix}RepositoryUri`, { value: repository.repositoryUri });
@@ -80,5 +90,11 @@ export class TonkatsuOllamaPublishingStack extends PrivatePublishingStack {
 export class WithdrawalGatewayPublishingStack extends PrivatePublishingStack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
     super(scope, id, props, stage, "withdrawal");
+  }
+}
+
+export class AiClaimBusinessPublishingStack extends PrivatePublishingStack {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+    super(scope, id, props, stage, "business-api");
   }
 }
