@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def check(path, existing_repository=False, private_rest_trial=False):
+def check(path, existing_repository=False, private_rest_trial=False, s3_recovery=False):
     template = json.loads(Path(path).read_text())
     resources = template['Resources']
     counts = Counter(value['Type'] for value in resources.values())
@@ -74,6 +74,37 @@ def check(path, existing_repository=False, private_rest_trial=False):
         statements = props['PolicyDocument']['Statement']
         assert all(statement['Effect'] == 'Allow' for statement in statements)
         policies.extend(statements)
+    recovery = {statement['Sid']: statement for statement in policies if statement.get('Sid', '').startswith('Recovery')}
+    policies = [statement for statement in policies if not statement.get('Sid', '').startswith('Recovery')]
+    if s3_recovery:
+        source = 'arn:aws:s3:::foodtech-synthetic-source'
+        restored = 'arn:aws:s3:::foodtech-synthetic-restore'
+        prefix = 'sample/history/'
+        expected_statements = {
+            'RecoveryVersioning': ({'s3:GetBucketVersioning'}, {source, restored}),
+            'RecoveryListVersions': ({'s3:ListBucketVersions'}, {source, restored}),
+            'RecoveryReadVersions': ({'s3:GetObjectVersion'}, {f'{source}/{prefix}*', f'{restored}/{prefix}*'}),
+            'RecoveryRestoreObjects': ({'s3:PutObject', 's3:PutObjectTagging', 's3:DeleteObject'}, {f'{restored}/{prefix}*'}),
+        }
+        assert set(recovery) == set(expected_statements)
+        for sid, statement in recovery.items():
+            actions = statement['Action']
+            scoped_resources = statement['Resource']
+            actual_actions = {actions} if isinstance(actions, str) else set(actions)
+            actual_resources = {scoped_resources} if isinstance(scoped_resources, str) else set(scoped_resources)
+            assert (actual_actions, actual_resources) == expected_statements[sid]
+            values = statement['Condition']['StringEquals']
+            account_id = values['aws:ResourceAccount']
+            assert account_id.isdigit() and len(account_id) == 12
+            expected_values = {
+                'aws:PrincipalArn': f'arn:aws:iam::{account_id}:role/foodtech-s3-recovery-task-dev',
+                'aws:ResourceAccount': account_id,
+            }
+            if sid == 'RecoveryListVersions':
+                expected_values['s3:prefix'] = prefix
+            assert values == expected_values
+    else:
+        assert not recovery
     s3, = [statement for statement in policies if statement['Action'] == 's3:GetObject']
     assert 'prod-ap-southeast-2-starport-layer-bucket/*' in json.dumps(s3['Resource'])
     dynamo, = [statement for statement in policies if isinstance(statement['Action'], list)]
@@ -133,5 +164,6 @@ if __name__ == '__main__':
     parser.add_argument('template')
     parser.add_argument('--existing-repository', action='store_true')
     parser.add_argument('--private-rest-trial', action='store_true')
+    parser.add_argument('--s3-recovery', action='store_true')
     args = parser.parse_args()
-    check(args.template, args.existing_repository, args.private_rest_trial)
+    check(args.template, args.existing_repository, args.private_rest_trial, args.s3_recovery)

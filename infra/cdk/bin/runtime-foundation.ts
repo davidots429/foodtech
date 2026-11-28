@@ -4,6 +4,7 @@ import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
+import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
 
 /** Development network and image destination only; never starts a workload. */
 export class RuntimeFoundationStack extends Stack {
@@ -32,6 +33,13 @@ export class RuntimeFoundationStack extends Stack {
     }
     if (collectionMode === "private-rest-trial" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
       throw new Error("private REST collection networking requires the development project region");
+    }
+    const recoveryMode = this.node.tryGetContext("runtimeS3RecoveryMode") ?? "disabled";
+    if (recoveryMode !== "disabled" && recoveryMode !== "isolated-replay") {
+      throw new Error("runtimeS3RecoveryMode must be disabled or isolated-replay");
+    }
+    if (recoveryMode === "isolated-replay" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
+      throw new Error("S3 recovery networking requires the development project region");
     }
     const zone = new CfnParameter(this, "AvailabilityZone", {
       type: "AWS::EC2::AvailabilityZone::Name",
@@ -84,6 +92,26 @@ export class RuntimeFoundationStack extends Stack {
     // ECR image layer downloads use the regional ECR-owned S3 bucket.
     s3.addToPolicy(new iam.PolicyStatement({ principals: [new iam.AnyPrincipal()],
       actions: ["s3:GetObject"], resources: [`arn:${this.partition}:s3:::prod-${this.region}-starport-layer-bucket/*`] }));
+
+    if (recoveryMode === "isolated-replay") {
+      const { source, restored, prefix } = reviewedS3RecoveryScope(this);
+      const sourceBucket = `arn:aws:s3:::${source}`;
+      const restoreBucket = `arn:aws:s3:::${restored}`;
+      const ownership = {
+        "aws:PrincipalArn": `arn:aws:iam::${this.account}:role/foodtech-s3-recovery-task-${stage}`,
+        "aws:ResourceAccount": this.account,
+      };
+      const add = (sid: string, actions: string[], resources: string[], equals: Record<string, string> = ownership) =>
+        s3.addToPolicy(new iam.PolicyStatement({
+          sid, actions, resources, principals: [new iam.AnyPrincipal()], conditions: { StringEquals: equals },
+        }));
+      add("RecoveryVersioning", ["s3:GetBucketVersioning"], [sourceBucket, restoreBucket]);
+      add("RecoveryListVersions", ["s3:ListBucketVersions"], [sourceBucket, restoreBucket],
+          { ...ownership, "s3:prefix": prefix });
+      add("RecoveryReadVersions", ["s3:GetObjectVersion"], [`${sourceBucket}/${prefix}*`, `${restoreBucket}/${prefix}*`]);
+      add("RecoveryRestoreObjects", ["s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObject"],
+          [`${restoreBucket}/${prefix}*`]);
+    }
 
     if (collectionMode === "private-rest-trial") {
       const collector = new ec2.SecurityGroup(this, "CollectionTaskSecurityGroup", {
