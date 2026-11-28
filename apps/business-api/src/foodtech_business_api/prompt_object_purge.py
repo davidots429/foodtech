@@ -12,7 +12,7 @@ from .s3_restore_verification import list_s3_versions
 _OBJECT_PREFIX = "objects/v1/"
 
 
-def _object_key(value):
+def prompt_object_key(value):
     try:
         parsed = UUID(value)
         if parsed.version != 4 or str(parsed) != value:
@@ -28,7 +28,7 @@ def _scope(owner, object_ids, max_objects, max_versions):
             or min(max_objects, max_versions) <= 0 or not isinstance(object_ids, tuple)
             or len(object_ids) > max_objects):
         raise ValueError("explicit prompt object scope and work limits required")
-    keys = tuple(sorted(_object_key(value) for value in object_ids))
+    keys = tuple(sorted(prompt_object_key(value) for value in object_ids))
     if len(set(keys)) != len(keys):
         raise ValueError("reviewed prompt object IDs repeat")
     return keys
