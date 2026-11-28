@@ -9,6 +9,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import groupby
 
 
 from .dynamodb_restore_verification import aware_timestamp
@@ -112,7 +113,7 @@ class S3RecoveryVersionMapping:
     restored_version_id: str = field(repr=False)
 
 
-def _source_versions_at(client, bucket, owner, prefix, restore_at):
+def _source_history_at(client, bucket, owner, prefix, restore_at):
     history = {}
     seen = set()
     for row, marker in _list_versions(client, bucket, owner, prefix):
@@ -125,6 +126,10 @@ def _source_versions_at(client, bucket, owner, prefix, restore_at):
         if stamp <= restore_at:
             history.setdefault(key, []).append((stamp, version, marker, row["IsLatest"]))
 
+    return history
+
+
+def _source_versions_at(history):
     selected = {}
     for key, versions in history.items():
         newest_time = max(version[0] for version in versions)
@@ -137,6 +142,47 @@ def _source_versions_at(client, bucket, owner, prefix, restore_at):
         for _, version, marker, _ in versions:
             selected[key, version] = (marker, version == latest)
     return selected
+
+
+@dataclass(frozen=True)
+class S3RecoveryStep:
+    key: str = field(repr=False)
+    source_version_id: str = field(repr=False)
+    delete_marker: bool
+
+
+@dataclass(frozen=True)
+class S3RecoveryPlan:
+    source_bucket: str = field(repr=False)
+    restored_bucket: str = field(repr=False)
+    expected_owner: str = field(repr=False)
+    prefix: str = field(repr=False)
+    restore_at: datetime
+    steps: tuple[S3RecoveryStep, ...] = field(repr=False)
+
+
+def plan_s3_recovery(client, *, source_bucket: str, restored_bucket: str, expected_owner: str,
+                     prefix: str, restore_at: datetime) -> S3RecoveryPlan:
+    """Plan oldest-first version and marker replay for each key, with no writes."""
+    _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
+    if not aware_timestamp(restore_at):
+        raise ValueError("explicit S3 recovery point required")
+    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at)
+    return S3RecoveryPlan(source_bucket, restored_bucket, expected_owner, prefix, restore_at, _recovery_steps(history))
+
+
+def _recovery_steps(history):
+    steps = []
+    for key in sorted(history):
+        versions = sorted(history[key], key=lambda row: row[0])
+        for _, group in groupby(versions, key=lambda row: row[0]):
+            tied = list(group)
+            if len(tied) == 2 and tied[0][3] != tied[1][3]:
+                tied.sort(key=lambda row: row[3])  # The current version was written last.
+            elif len(tied) > 1:
+                raise S3RestoreVerificationError("historical S3 version replay order is ambiguous")
+            steps.extend(S3RecoveryStep(key, version, marker) for _, version, marker, _ in tied)
+    return tuple(steps)
 
 
 def _version_digest(client, bucket, owner, key, version):
@@ -157,7 +203,8 @@ def _version_digest(client, bucket, owner, key, version):
 
 def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str, expected_owner: str,
                              prefix: str, restore_at: datetime,
-                             versions: tuple[S3RecoveryVersionMapping, ...]) -> S3RestoreInventory:
+                             versions: tuple[S3RecoveryVersionMapping, ...],
+                             plan: S3RecoveryPlan | None = None) -> S3RestoreInventory:
     """Match retained versions and object bytes at the cutoff to the destination."""
     _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
     if not aware_timestamp(restore_at) or not isinstance(versions, tuple):
@@ -178,7 +225,17 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
         mapping[source] = item.restored_version_id
         restored_ids.add(restored)
 
-    selected = _source_versions_at(client, source_bucket, expected_owner, prefix, restore_at)
+    if plan is not None:
+        scope = (source_bucket, restored_bucket, expected_owner, prefix, restore_at)
+        if not isinstance(plan, S3RecoveryPlan) or (
+                plan.source_bucket, plan.restored_bucket, plan.expected_owner, plan.prefix, plan.restore_at) != scope:
+            raise ValueError("S3 recovery plan is outside the expected scope")
+    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at)
+    selected = _source_versions_at(history)
+    if plan is not None:
+        # Rebuild order against the same source listing used to validate the mapping.
+        if plan.steps != _recovery_steps(history):
+            raise S3RestoreVerificationError("S3 recovery plan no longer matches source history")
     if mapping.keys() != selected.keys():
         raise S3RestoreVerificationError("S3 recovery mapping differs from source versions at recovery point")
 
