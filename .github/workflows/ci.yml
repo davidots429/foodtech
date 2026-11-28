@@ -150,6 +150,15 @@ jobs:
             exit 1
           fi
           grep -F "prompt storage requires dev" /tmp/foodtech-prompt-storage-prod.log
+      - name: Check closed development prompt object index
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts')
+          "${cdk[@]}" synth FoodtechPromptObjectIndex-dev --strict --no-lookups \
+            -c provisionPromptObjectIndex=true --output /tmp/foodtech-prompt-index-cdk >/dev/null
+          python3 ../../tests/config/check_prompt_object_index.py /tmp/foodtech-prompt-index-cdk/FoodtechPromptObjectIndex-dev.template.json
       - name: Check closed development Event Audit storage
         working-directory: infra/cdk
         run: |

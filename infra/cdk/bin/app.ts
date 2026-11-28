@@ -20,6 +20,7 @@ import { WithdrawalIdentityProbeStack, identityWorkerLogs } from "./withdrawal-i
 
 import { StandardizationRuntimeStack, StandardizationExecutionAccessStack } from "./standardization-runtime.js";
 import { S3RecoveryIsolationStack } from "./s3-recovery-isolation.js";
+import { PromptObjectIndexStack } from "./prompt-object-index.js";
 import { PromptStorageStack } from "./prompt-storage.js";
 import { EventAuditStorageStack } from "./event-audit-storage.js";
 import { DeletionAuditPublisherAccessStack } from "./deletion-audit-publisher-access.js";
@@ -138,6 +139,14 @@ if (app.node.tryGetContext("provisionPromptStorage") === "true") {
   );
   Tags.of(promptStorage).add("Project", "foodtech");
   Tags.of(promptStorage).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionPromptObjectIndex") === "true") {
+  const promptIndex = new PromptObjectIndexStack(
+    app, `FoodtechPromptObjectIndex-${stage}`, { env, terminationProtection: true }, stage,
+  );
+  Tags.of(promptIndex).add("Project", "foodtech");
+  Tags.of(promptIndex).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionEventAuditStorage") === "true") {
