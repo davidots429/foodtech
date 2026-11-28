@@ -551,3 +551,12 @@ Capsule의 가명 digest만으로는 모든 UUID 소유권이 증명되지 않�
 신규 완료 증적을 전달할 때는 발행 역할과 Task 합성에 모두 `-c deletionAuditOutboxDelivery=true`를 지정하고, 역할의 `AuditOutboxTableKeyArn`에 삭제 진행 표의 저장 키 ARN을 입력한다. 사설 Task의 컨테이너 인수 `["--receipt", "<비가역 receipt>"]`로 완료 트랜잭션이 저장한 요청 한 건을 전달한다. 발행 역할은 지정 DynamoDB 엔드포인트를 통한 `OUTBOX#DELETION_AUDIT` 파티션의 단건 읽기·갱신만 추가로 허용한다. Task는 다른 진행 기록을 탐색하지 않으며, 같은 증적의 재호출은 기존 발행 결과를 확인한다. 인수 없이 실행하면 조정 표에 이미 예약된 명령을 재개한다.
 
 실행 검토에서 명시한 이미지가 새 작업자 모듈을 포함하는지 확인한다. 사설 서브넷에서는 지정 S3·DynamoDB Gateway Endpoint와 지역 STS, ECR 및 CloudWatch Logs 경로가 필요하다. Task 정의에는 네트워크·서비스·스케줄러가 포함되지 않는다. 기존 개발 네트워크의 `-c runtimeDeletionAuditMode=private-resume`를 지정하면 지정된 발행 역할의 DynamoDB 단일 파티션과 S3 감사 객체 접근을 기존 Gateway Endpoint 정책에 추가한다. ECR 이미지 계층 경계와 다른 작업자의 규칙은 그대로 적용된다.
+
+
+### 외부 AI 비동기 접수의 프라이빗 연결
+
+`provisionAiClaimIntakeNetwork=true`는 개발용 `FoodtechAiClaimIntakeNetwork-dev`를 선택한다. 이미 준비한 VPC·프라이빗 서브넷·ECS 클러스터, 업무 API 전용 보안 그룹, AWS 인터페이스 엔드포인트 보안 그룹과 S3·DynamoDB Prefix List를 매개변수로 받는다. 서브넷과 VPC 일치, 서로 다른 그룹과 Prefix List를 검사한다. 기존 엔드포인트는 ECR API/DKR·Logs·Secrets Manager·KMS·SQS를 지원하고, 지정 서브넷의 라우팅에는 S3·DynamoDB Gateway Endpoint가 필요하다. 적용 전에 DNS 설정, 엔드포인트 정책의 정확한 자원, 그룹의 VPC 소속과 실제 라우팅을 대조한다.
+
+Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS 연결은 지정 인터페이스 엔드포인트와 두 Prefix List의 TCP 443으로 제한한다. Cloud Map이 `https://intake.ai-claim.foodtech.internal:8443`에 사설 주소를 등록한다. 서버 인증서 SAN은 `intake.ai-claim.foodtech.internal`이며, 업무 API는 전용 클라이언트 인증서와 서버 leaf를 사용한다. 연결 주소는 `IntakeOrigin` 출력에서 설정한다.
+
+서비스는 `foodtech-ai-claim-intake-dev:<revision>`의 검토된 Task를 사용한다. `DesiredCount=0`이 기본이며 별도 시작 검토 뒤에만 1을 선택한다. 입력을 접수하는 서비스의 네트워크만 정의한다. Worker의 외부 공급자 송신과 고객 SSE를 전달하는 배포 프록시는 각 배포 경계에서 검증한다.

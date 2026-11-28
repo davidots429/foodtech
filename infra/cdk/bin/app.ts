@@ -51,6 +51,7 @@ import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
+import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
@@ -67,6 +68,11 @@ const app = new App();
 const stage = app.node.tryGetContext("stage") ?? "dev";
 if (!/^[a-z0-9-]+$/.test(stage)) throw new Error("stage must be lowercase letters, numbers or hyphens");
 const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: "ap-southeast-2" };
+if (app.node.tryGetContext("provisionAiClaimIntakeNetwork") === "true") {
+  const network = new AiClaimIntakeNetworkStack(app, `FoodtechAiClaimIntakeNetwork-${stage}`, { env }, stage);
+  Tags.of(network).add("Project", "foodtech");
+  Tags.of(network).add("Environment", stage);
+}
 if (app.node.tryGetContext("provisionAiClaimQueue") === "true") {
   const stack = new AiClaimQueueStack(app, `FoodtechAiClaimQueue-${stage}`, { env }, stage);
   Tags.of(stack).add("Project", "foodtech");
@@ -1174,9 +1180,10 @@ class AiServiceTasksStack extends Stack {
     };
     const registrationTls = tlsSecret("registrationTlsSecretArn");
     const gatewayTls = tlsSecret("gatewayTlsSecretArn");
-    const definition = (name: string, role: iam.IRole, memory: number, secret: secretsmanager.ISecret) => {
+    const definition = (name: string, role: iam.IRole, memory: number, secret: secretsmanager.ISecret,
+                        family?: string) => {
       const task = new ecs.FargateTaskDefinition(this, `${name}Task`, {
-        cpu: 512, memoryLimitMiB: memory, taskRole: role,
+        cpu: 512, memoryLimitMiB: memory, taskRole: role, family,
         runtimePlatform: { operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
           cpuArchitecture: ecs.CpuArchitecture.X86_64 },
       });
@@ -1248,7 +1255,7 @@ class AiServiceTasksStack extends Stack {
       }
       const claimTls = tlsSecret("claimIntakeTlsSecretArn");
       const claim = aiClaimIntake(this, stage);
-      const intake = definition("AiClaimIntake", claim.role, 1024, claimTls);
+      const intake = definition("AiClaimIntake", claim.role, 1024, claimTls, "foodtech-ai-claim-intake-dev");
       intake.task.addContainer("App", {
         image: gatewayImage,
         essential: true,
@@ -1257,6 +1264,11 @@ class AiServiceTasksStack extends Stack {
         secrets: intake.tlsSecrets,
         logging: ecs.LogDrivers.awsLogs({ streamPrefix: "app", logGroup: intake.logGroup }),
         portMappings: [{ containerPort: 8443, protocol: ecs.Protocol.TCP }],
+        healthCheck: {
+          command: ["CMD", "python", "-c",
+            'import socket; socket.create_connection(("127.0.0.1", 8443), timeout=3).close()'],
+          interval: Duration.seconds(15), timeout: Duration.seconds(5), retries: 3, startPeriod: Duration.seconds(45),
+        },
       });
       claimTls.grantRead(intake.task.executionRole!);
       new CfnOutput(this, "AiClaimIntakeTaskArn", { value: intake.task.taskDefinitionArn });

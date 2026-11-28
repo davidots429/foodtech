@@ -45,6 +45,9 @@ def check_claim_intake(output):
     intake, = [task for task in tasks if environment(task).get('FOODTECH_AI_CLAIM_INTAKE_ONLY') == 'true']
     gateway, = [task for task in tasks if environment(task)['FOODTECH_SERVICE'] == 'ai-gateway' and task != intake]
     assert environment(gateway)['FOODTECH_EXTERNAL_EXECUTION_ENABLED'] == 'false'
+    assert intake['Family'] == 'foodtech-ai-claim-intake-dev'
+    health = intake['ContainerDefinitions'][0]['HealthCheck']
+    assert "127.0.0.1" in health['Command'][-1] and "8443" in health['Command'][-1]
     values = environment(intake)
     assert values['FOODTECH_EXTERNAL_EXECUTION_ENABLED'] == values['FOODTECH_AI_CLAIM_ENABLED'] == 'true'
     assert values['FOODTECH_AI_CLAIM_QUEUE_URL'].endswith('/foodtech-ai-claims-dev')
