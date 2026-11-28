@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 from foodtech_ai_gateway.ai_deletion_coordinator import AiDeletionCoordinator
 from foodtech_ai_gateway.ai_deletion_recovery import AiDeletionRecovery
@@ -29,6 +29,30 @@ class AiCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.coordinator.step(**self.scope),{'phase':'QUIESCENCE','writer_quiescence_required':True,'execution_blocked':True})
         self.assertEqual(self.coordinator.step(**self.scope),{'phase':'QUIESCENCE','writer_quiescence_required':True,'execution_blocked':False})
         self.worker.run_page.assert_not_called();self.credentials.observe_readiness.assert_not_called()
+
+    def test_verified_fence_prepares_fresh_targets_without_authorizing_cleanup(self):
+        from foodtech_ai_gateway.legacy_tenant_inventory import InventoryPage
+
+        self.source = SimpleNamespace(name='ai-registry', table_arn='arn:aws:dynamodb:ap-southeast-2:123456789012:table/ai-registry')
+        self.cipher = SimpleNamespace(source_table_arn=self.source.table_arn)
+        self.capture.cipher = self.worker.cipher = self.credentials.cipher = self.cipher
+        self.capture.source_table = self.worker.source_table = self.observer.source_table = self.credentials.source_table = self.source
+        verified = SimpleNamespace(registry_version=3, policy_version='withdrawal-7d-v1', verification_digest='a' * 64)
+        fence = SimpleNamespace(store=self.progress, held=Mock(return_value=True), snapshot=Mock(return_value=verified))
+        coordinator = AiDeletionCoordinator(capture=self.capture, worker=self.worker, observer=self.observer,
+                                            credentials=self.credentials, writer_fence=fence)
+        self.assertEqual(coordinator.step(**self.scope), {'phase': 'QUIESCENCE'})
+        with patch('foodtech_ai_gateway.tenant_inventory_capture.scan_registry_partitions',
+                   return_value=InventoryPage(('CONSENT#fresh',), None, 1)), \
+             patch.object(coordinator.fenced_observer, 'observe', return_value={'observation': 'BLOCKED'}) as observe:
+            self.assertEqual(coordinator.step(**self.scope), {
+                'phase': 'FENCED_INVENTORY', 'inventory_complete': True, 'execution_blocked': True,
+            })
+        observe.assert_called_once_with(**self.scope)
+        self.assertEqual([p.partition for p in coordinator.fenced_inventory.partitions(**self.scope)],
+                         ['CONSENT#fresh'])
+        self.worker.run_page.assert_not_called()
+        self.credentials.observe_readiness.assert_not_called()
 
     def test_previous_verifying_checkpoint_is_not_treated_as_quiescence(self):
         key=(self.scope['subject'],self.scope['request_id'],'AI_COORDINATOR')
