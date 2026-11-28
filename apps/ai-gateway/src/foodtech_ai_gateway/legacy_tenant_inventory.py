@@ -4,6 +4,8 @@ Scan checkpoints can contain other tenants' keys. Caller authorization,
 checkpoint encryption, write quiescence, vault discovery, and deletion are not
 provided. A completed scan is not a snapshot or proof of complete removal.
 """
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -38,6 +40,16 @@ class RegistryDeletionFence:
                 or not isinstance(self.policy_version, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', self.policy_version)
                 or not isinstance(self.verification_digest, str) or not re.fullmatch(r'[a-f0-9]{64}', self.verification_digest)):
             raise ValueError('invalid AI registry deletion fence')
+
+    @property
+    def binding(self):
+        fields = [self.registry_version, self.policy_version, self.verification_digest]
+        raw = json.dumps(fields, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+        return hashlib.sha256(raw).hexdigest()[:40].upper()
+
+    @property
+    def inventory_domain(self):
+        return f'AI_FENCED_{self.binding}'
 
     def checks(self, *, registry_table, other_tables, request_id, encode):
         if self.progress_table in (registry_table, *other_tables):

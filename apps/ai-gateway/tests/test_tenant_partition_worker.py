@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from foodtech_ai_gateway.legacy_tenant_inventory import RegistryDeletionFence
 from foodtech_ai_gateway.tenant_partition_worker import TenantPartitionWorker
 
 
@@ -35,6 +36,20 @@ class WorkerTests(unittest.TestCase):
             output = self.worker.run_page(**self.scope)
         self.assertEqual(output['state'], 'VERIFYING')
         self.assertEqual(delete.call_args.kwargs['sk'], 'META')
+
+    def test_fenced_page_uses_new_scope_and_does_not_advance_after_fence_change(self):
+        fence = RegistryDeletionFence('progress', 3, 'withdrawal-7d-v1', 'a' * 64)
+        changed = RegistryDeletionFence('progress', 4, 'withdrawal-7d-v1', 'b' * 64)
+        self.capture.writer_fence = object()
+        self.capture.scoped_fence = Mock(side_effect=[fence, changed])
+        with patch('foodtech_ai_gateway.tenant_partition_worker.delete_registry_partition_page',
+                   return_value={'deleted_children': 1, 'next_cursor': None, 'partition_removed': True}) as delete:
+            with self.assertRaisesRegex(ValueError, 'writer fence changed'):
+                self.worker.run_page(**self.scope, fence=fence)
+        self.assertIs(delete.call_args.kwargs['fence'], fence)
+        domain = self.progress.load_checkpoint.call_args.kwargs['domain']
+        self.assertEqual(domain, f'AI_DELETE_{fence.binding}_000000000000')
+        self.progress.save_checkpoint.assert_not_called()
 
     def test_credentials_and_failed_deletion_cannot_advance(self):
         self.capture.partitions = lambda **kw: iter([SimpleNamespace(partition='CREDENTIAL#secret')])

@@ -5,10 +5,9 @@ boundary. A finished scan is not a snapshot, quiescence proof or deletion receip
 """
 import hashlib
 import json
-import re
 from dataclasses import dataclass, field
 
-from .legacy_tenant_inventory import reconcile_reserved_page, scan_registry_partitions
+from .legacy_tenant_inventory import RegistryDeletionFence, reconcile_reserved_page, scan_registry_partitions
 
 
 @dataclass(frozen=True)
@@ -23,20 +22,19 @@ class TenantInventoryCapture:
         self.source_table, self.progress_store, self.cipher = source_table, progress_store, cipher
         self.writer_fence = writer_fence
 
-    def _inventory_domain(self, subject, request_id):
+    def scoped_fence(self, *, subject, request_id):
         if self.writer_fence is None:
-            return 'AI_INVENTORY'
+            raise ValueError('held writer fence required for AI inventory')
         fence = self.writer_fence.snapshot(subject=subject, request_id=request_id)
         if fence is None:
             raise ValueError('held writer fence required for AI inventory')
-        version, policy, digest = fence.registry_version, fence.policy_version, fence.verification_digest
-        if (type(version) is not int or not 1 <= version < 2**63 or not isinstance(policy, str)
-                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', policy)
-                or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)):
-            raise ValueError('invalid AI inventory writer fence')
-        # Distinct fence versions cannot resume each other's encrypted pages.
-        binding = hashlib.sha256(self._pack([version, policy, digest])).hexdigest()[:40].upper()
-        return f'AI_FENCED_{binding}'
+        return RegistryDeletionFence(self.progress_store.progress_table, fence.registry_version,
+                                     fence.policy_version, fence.verification_digest)
+
+    def _inventory_domain(self, subject, request_id):
+        if self.writer_fence is None:
+            return 'AI_INVENTORY'
+        return self.scoped_fence(subject=subject, request_id=request_id).inventory_domain
 
     def _require_same_domain(self, subject, request_id, domain):
         if self._inventory_domain(subject, request_id) != domain:
