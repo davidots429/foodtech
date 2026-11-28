@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def check(path, existing_repository=False, private_rest_trial=False, s3_recovery=False):
+def check(path, existing_repository=False, private_rest_trial=False, s3_recovery=False, deletion_audit=False):
     template = json.loads(Path(path).read_text())
     resources = template['Resources']
     counts = Counter(value['Type'] for value in resources.values())
@@ -74,6 +74,41 @@ def check(path, existing_repository=False, private_rest_trial=False, s3_recovery
         statements = props['PolicyDocument']['Statement']
         assert all(statement['Effect'] == 'Allow' for statement in statements)
         policies.extend(statements)
+    audit = {statement['Sid']: statement for statement in policies if statement.get('Sid', '').startswith('DeletionAudit')}
+    policies = [statement for statement in policies if not statement.get('Sid', '').startswith('DeletionAudit')]
+    if deletion_audit:
+        assert set(audit) == {'DeletionAuditDispatch', 'DeletionAuditRead', 'DeletionAuditAppend'}
+        publisher = audit['DeletionAuditRead']['Condition']['StringEquals']['aws:PrincipalArn']
+        account = publisher.split(':')[4]
+        assert account.isdigit() and len(account) == 12
+        assert publisher == f'arn:aws:iam::{account}:role/foodtech-deletion-audit-publisher-dev'
+        identity = {'aws:PrincipalArn': publisher}
+        object_arn = f'arn:aws:s3:::foodtech-event-audit-{account}-dev/deletion/v1/????????????????.json'
+        assert audit['DeletionAuditRead']['Action'] == 's3:GetObject'
+        assert audit['DeletionAuditRead']['Resource'] == audit['DeletionAuditAppend']['Resource'] == object_arn
+        assert audit['DeletionAuditRead']['Condition'] == {
+            'StringEquals': {**identity, 'aws:ResourceAccount': account},
+        }
+        assert audit['DeletionAuditAppend']['Action'] == 's3:PutObject'
+        assert audit['DeletionAuditAppend']['Condition'] == {
+            'StringEquals': {**identity, 'aws:ResourceAccount': account,
+                             's3:if-none-match': '*', 's3:x-amz-server-side-encryption': 'aws:kms'},
+        }
+        dispatch = audit['DeletionAuditDispatch']
+        assert set(dispatch['Action']) == {'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'}
+        assert dispatch['Resource'] == f'arn:aws:dynamodb:ap-southeast-2:{account}:table/foodtech-audit-dispatch-dev'
+        assert dispatch['Condition'] == {
+            'StringEquals': identity,
+            'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['EVENT_AUDIT#DELETION#V1']},
+            'Null': {'dynamodb:LeadingKeys': 'false'},
+        }
+        for endpoint in endpoints.values():
+            props = endpoint['Properties']
+            policy = props['PolicyDocument']['Statement']
+            assert (dispatch in policy) == ('dynamodb' in json.dumps(props['ServiceName']))
+            assert (audit['DeletionAuditRead'] in policy) == ('s3' in json.dumps(props['ServiceName']))
+    else:
+        assert not audit
     recovery = {statement['Sid']: statement for statement in policies if statement.get('Sid', '').startswith('Recovery')}
     policies = [statement for statement in policies if not statement.get('Sid', '').startswith('Recovery')]
     if s3_recovery:
@@ -165,5 +200,6 @@ if __name__ == '__main__':
     parser.add_argument('--existing-repository', action='store_true')
     parser.add_argument('--private-rest-trial', action='store_true')
     parser.add_argument('--s3-recovery', action='store_true')
+    parser.add_argument('--deletion-audit', action='store_true')
     args = parser.parse_args()
-    check(args.template, args.existing_repository, args.private_rest_trial, args.s3_recovery)
+    check(args.template, args.existing_repository, args.private_rest_trial, args.s3_recovery, args.deletion_audit)

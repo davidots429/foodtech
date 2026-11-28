@@ -191,6 +191,22 @@ jobs:
             exit 1
           fi
           grep -F 'event audit publishing requires an explicit S3 gateway endpoint' /tmp/foodtech-audit-publisher-no-endpoint.log
+      - name: Check manual deletion audit resume task
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts')
+          image=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/maintenance-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          "${cdk[@]}" synth FoodtechDeletionAuditResumeTask-dev --strict --no-lookups \
+            -c provisionDeletionAuditResumeTask=true -c deletionAuditMaintenanceImage="$image" \
+            --output /tmp/foodtech-audit-resume-cdk >/dev/null
+          python3 ../../tests/config/check_deletion_audit_resume_task.py /tmp/foodtech-audit-resume-cdk/FoodtechDeletionAuditResumeTask-dev.template.json
+          "${cdk[@]}" synth FoodtechRuntimeFoundation-dev --strict --no-lookups -c provisionRuntimeFoundation=true \
+            -c runtimeImageRepositoryMode=existing -c runtimeEgressMode=nat -c runtimeDeletionAuditMode=private-resume \
+            --output /tmp/foodtech-audit-resume-network-cdk >/dev/null
+          python3 ../../tests/config/check_runtime_foundation.py \
+            /tmp/foodtech-audit-resume-network-cdk/FoodtechRuntimeFoundation-dev.template.json --existing-repository --deletion-audit
       - name: Check separate private REST trial tasks and network
         working-directory: infra/cdk
         run: |
@@ -605,6 +621,12 @@ jobs:
           status=0
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_worker || status=$?
           test "$status" -eq 2
+      - name: Verify audit resume entry point is disabled by default
+        if: matrix.workload == 'maintenance'
+        run: |
+          status=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.deletion_audit_resume_worker || status=$?
+          test "$status" -eq 1
       - name: Verify installed source grant target isolation without network
         if: matrix.workload == 'maintenance'
         run: docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test - < tests/config/source_grant_target_image_probe.py
