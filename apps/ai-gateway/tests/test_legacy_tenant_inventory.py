@@ -2,13 +2,23 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from foodtech_ai_gateway.legacy_tenant_inventory import (RegistryDeletionConflict, VaultLocation, delete_credential_pair,
+from foodtech_ai_gateway.legacy_tenant_inventory import (ActiveReconciliationConflict, RegistryDeletionConflict, VaultLocation,
+                                                         delete_credential_pair,
                                                          delete_registry_key, delete_registry_partition_page, ensure_reserved_marker,
                                                          InventoryPage, list_partition_keys, observe_active_markers, reconcile_reserved_page, resolve_credential_vault,
                                                          scan_registry_partitions)
 
 
 class TenantInventoryTests(unittest.TestCase):
+    def assert_deletion_request_guard(self, actions, request):
+        check = actions[1]['ConditionCheck']
+        self.assertEqual(check['TableName'], 'deletion')
+        self.assertEqual(check['Key'], {'pk': {'S': 'REGISTRY'}, 'sk': {'S': f'REQ#{request}'}})
+        self.assertEqual(check['ExpressionAttributeValues'], {':active': {'S': 'DELETING'}, ':request': {'S': request}})
+        self.assertIn('request_id = :request', check['ConditionExpression'])
+        self.assertIn('attribute_not_exists(reconciliation_hold_until)', check['ConditionExpression'])
+        self.assertEqual(check['ReturnValuesOnConditionCheckFailure'], 'NONE')
+
     def test_scan_filters_shared_limit_substrings_and_hides_checkpoint(self):
         table = Mock()
         table.scan.return_value = {'Items': [
@@ -41,7 +51,7 @@ class TenantInventoryTests(unittest.TestCase):
         for call in client.transact_write_items.call_args_list:
             guards=call.kwargs['TransactItems']
             self.assertIn('suspended = :yes',guards[0]['ConditionCheck']['ConditionExpression'])
-            self.assertEqual(guards[1]['ConditionCheck']['ExpressionAttributeValues'][':active'],{'S':'DELETING'})
+            self.assert_deletion_request_guard(guards, request)
         self.assertTrue(table.query.call_args.kwargs['ConsistentRead'])
         table.query.return_value = {'Items': []}
         self.assertEqual(observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice',
@@ -52,6 +62,23 @@ class TenantInventoryTests(unittest.TestCase):
         table.query.return_value = {}
         with self.assertRaises(ValueError):
             observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice', request_id=request)
+
+    def test_marker_observation_fails_if_reconciliation_hold_appears_after_read(self):
+        table, client = Mock(), Mock()
+        table.name = 'registry'
+        table.query.return_value = {'Items': []}
+        canceled = type('Canceled', (Exception,), {})
+        error = canceled()
+        error.response = {'CancellationReasons': [{'Code': 'None'}, {'Code': 'ConditionalCheckFailed'}]}
+        client.exceptions.TransactionCanceledException = canceled
+        client.transact_write_items.side_effect = [None, error]
+        request = str(uuid4())
+        with self.assertRaises(ActiveReconciliationConflict):
+            observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion',
+                                   tenant='alice', request_id=request)
+        table.query.assert_called_once()
+        self.assertEqual(client.transact_write_items.call_count, 2)
+        self.assert_deletion_request_guard(client.transact_write_items.call_args.kwargs['TransactItems'], request)
 
     def test_child_keys_require_owner_meta_and_are_paginated(self):
         table = Mock()
@@ -122,7 +149,7 @@ class TenantInventoryTests(unittest.TestCase):
         ops = client.transact_write_items.call_args.kwargs['TransactItems']
         self.assertEqual(ops[0]['ConditionCheck']['Key']['pk'], {'S': 'USER#alice'})
         self.assertEqual(ops[0]['ConditionCheck']['ExpressionAttributeValues'][':request'], {'S': request})
-        self.assertEqual(ops[1]['ConditionCheck']['ExpressionAttributeValues'][':active'], {'S': 'DELETING'})
+        self.assert_deletion_request_guard(ops, request)
         self.assertIn('suspended = :yes', ops[0]['ConditionCheck']['ConditionExpression'])
         self.assertEqual(ops[2]['Delete']['TableName'], 'registry')
         self.assertEqual(ops[3]['Delete']['TableName'], 'vault')
@@ -140,7 +167,7 @@ class TenantInventoryTests(unittest.TestCase):
                                request_id=request, execution_id='run')
         ops = client.transact_write_items.call_args.kwargs['TransactItems']
         self.assertEqual(ops[0]['ConditionCheck']['ExpressionAttributeValues'][':request'], {'S': request})
-        self.assertEqual(ops[1]['ConditionCheck']['ExpressionAttributeValues'][':active'], {'S': 'DELETING'})
+        self.assert_deletion_request_guard(ops, request)
         self.assertIn('suspended = :yes', ops[0]['ConditionCheck']['ConditionExpression'])
         self.assertEqual(ops[2]['ConditionCheck']['ExpressionAttributeValues'][':reserved'], {'S': 'RESERVED'})
         self.assertEqual(ops[2]['ConditionCheck']['ExpressionAttributeValues'][':tenant'], {'S': 'alice'})
@@ -167,6 +194,8 @@ class TenantInventoryTests(unittest.TestCase):
                                              tenant='alice', request_id=request, limit=3)
             self.assertEqual(result.checkpoint, page.checkpoint)
             self.assertEqual(ensure.call_count, 2)
+        for call in client.transact_write_items.call_args_list:
+            self.assert_deletion_request_guard(call.kwargs['TransactItems'], request)
 
     def test_registry_delete_requires_empty_parent_and_blocks_active_execution(self):
         table, client, request = Mock(), Mock(), str(uuid4())
@@ -180,7 +209,8 @@ class TenantInventoryTests(unittest.TestCase):
         delete_registry_key(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice', request_id=request,
                             partition='EXEC#one', sk='RESULT')
         ops = client.transact_write_items.call_args.kwargs['TransactItems']
-        self.assertEqual(ops[1]['ConditionCheck']['ExpressionAttributeValues'][':active'], {'S': 'DELETING'})
+        self.assert_deletion_request_guard(ops, request)
+        self.assert_deletion_request_guard(ops, request)
         self.assertIn('suspended = :yes', ops[0]['ConditionCheck']['ConditionExpression'])
         self.assertEqual(ops[2]['ConditionCheck']['Key']['pk'], {'S': 'ACTIVE#alice'})
         self.assertIn('#state IN', ops[3]['ConditionCheck']['ConditionExpression'])

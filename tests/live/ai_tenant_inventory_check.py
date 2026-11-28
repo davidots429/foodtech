@@ -48,7 +48,7 @@ def main():
         vault_created = True
         auth.put_item(Item={**auth_key, 'deletion_lock_request': request, 'suspended': True}, ConditionExpression='attribute_not_exists(pk)')
         auth_created = True
-        deletion_registry.put_item(Item={**deletion_key,'status':'DELETING'},ConditionExpression='attribute_not_exists(pk)')
+        deletion_registry.put_item(Item={**deletion_key,'request_id':request,'status':'DELETING'},ConditionExpression='attribute_not_exists(pk)')
         deletion_created = True
         def ensure(request_id):
             ensure_reserved_marker(session.client('dynamodb'), auth_table=auth.name, registry_table=table.name, deletion_registry_table=deletion_registry.name,
