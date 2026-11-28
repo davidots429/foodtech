@@ -113,6 +113,17 @@ jobs:
             -c s3RecoveryRestoredBucket=foodtech-synthetic-restore -c s3RecoveryObjectPrefix=sample/history/ \
             --output /tmp/foodtech-s3-recovery-network-cdk > /dev/null
           python3 ../../tests/config/check_runtime_foundation.py /tmp/foodtech-s3-recovery-network-cdk/FoodtechRuntimeFoundation-dev.template.json --existing-repository --s3-recovery
+      - name: Check closed development prompt storage
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechPromptStorage-dev --strict --no-lookups -c provisionPromptStorage=true --output /tmp/foodtech-prompt-storage-cdk >/dev/null
+          python3 ../../tests/config/check_prompt_storage.py /tmp/foodtech-prompt-storage-cdk/FoodtechPromptStorage-dev.template.json
+          if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' list -c stage=prod -c provisionPromptStorage=true --output /tmp/foodtech-prompt-storage-prod >/tmp/foodtech-prompt-storage-prod.log 2>&1; then
+            echo "Production prompt storage was accepted"
+            exit 1
+          fi
+          grep -F "prompt storage requires dev" /tmp/foodtech-prompt-storage-prod.log
       - name: Check separate private REST trial tasks and network
         working-directory: infra/cdk
         run: |
