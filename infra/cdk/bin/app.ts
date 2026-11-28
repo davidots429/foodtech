@@ -22,6 +22,7 @@ import { StandardizationRuntimeStack, StandardizationExecutionAccessStack } from
 import { S3RecoveryIsolationStack } from "./s3-recovery-isolation.js";
 import { PromptStorageStack } from "./prompt-storage.js";
 import { EventAuditStorageStack } from "./event-audit-storage.js";
+import { DeletionAuditPublisherAccessStack } from "./deletion-audit-publisher-access.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
 import { BillingLedgerStorageStack } from "./billing-ledger-storage.js";
@@ -144,6 +145,14 @@ if (app.node.tryGetContext("provisionEventAuditStorage") === "true") {
   );
   Tags.of(auditStorage).add("Project", "foodtech");
   Tags.of(auditStorage).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionDeletionAuditPublisherAccess") === "true") {
+  const publisher = new DeletionAuditPublisherAccessStack(
+    app, `FoodtechDeletionAuditPublisherAccess-${stage}`, { env }, stage,
+  );
+  Tags.of(publisher).add("Project", "foodtech");
+  Tags.of(publisher).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionS3RecoveryRuntime") === "true") {
