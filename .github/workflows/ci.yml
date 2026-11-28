@@ -171,6 +171,26 @@ jobs:
             exit 1
           fi
           grep -F 'eventAuditRetentionDays requires an explicit value' /tmp/foodtech-event-audit-duration.log
+      - name: Check private deletion audit publisher access
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts')
+          audit=(-c provisionEventAuditStorage=true -c eventAuditRetentionDays=30)
+          "${cdk[@]}" synth FoodtechEventAuditStorage-dev FoodtechDeletionAuditPublisherAccess-dev --strict --no-lookups \
+            "${audit[@]}" -c provisionDeletionAuditPublisherAccess=true --output /tmp/foodtech-audit-publisher-closed >/dev/null
+          "${cdk[@]}" synth FoodtechEventAuditStorage-dev --strict --no-lookups "${audit[@]}" \
+            -c eventAuditPublisherAccess=true -c eventAuditPublisherS3Endpoint=vpce-0123456789abcdef0 \
+            --output /tmp/foodtech-audit-publisher-open >/dev/null
+          python3 ../../tests/config/check_deletion_audit_publisher_access.py \
+            /tmp/foodtech-audit-publisher-closed /tmp/foodtech-audit-publisher-open
+          if "${cdk[@]}" list "${audit[@]}" -c eventAuditPublisherAccess=true \
+            --output /tmp/foodtech-audit-publisher-no-endpoint >/tmp/foodtech-audit-publisher-no-endpoint.log 2>&1; then
+            echo 'Audit publishing was accepted without a reviewed S3 endpoint'
+            exit 1
+          fi
+          grep -F 'event audit publishing requires an explicit S3 gateway endpoint' /tmp/foodtech-audit-publisher-no-endpoint.log
       - name: Check separate private REST trial tasks and network
         working-directory: infra/cdk
         run: |

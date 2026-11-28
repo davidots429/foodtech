@@ -525,3 +525,9 @@ uv run --package foodtech-business-api python -m foodtech_business_api.prompt_re
 보존 기간은 프로젝트 운영 범위 안에서 1–1,095일 중 명시한다. CI의 30일은 합성용 값이다. 잠금이 적용된 기간에는 보호된 버전의 영구 삭제가 차단된다. 만료 시 Lifecycle이 삭제 마커를 생성하고 비현재 버전은 최소 1일 후 삭제 대상이 된다. 실제 삭제는 S3에서 비동기로 진행되므로 종료 검토에서 잔존 버전을 확인한다. [AWS Object Lock과 Lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
 
 초기 정책은 목록·본문 읽기·쓰기와 보호 설정 변경을 차단한다. 향후 전용 기록자와 검증자 권한을 연결할 때는 객체마다 새 키를 쓰도록 하고, 승인된 최소 메타데이터와 감사 체인만 저장한다. 같은 키에 새 버전을 쓰는 동작까지 Object Lock이 차단하지 않으므로 기록자 연결 시 조건부 쓰기와 체인 연속성을 검증해야 한다. [AWS Object Lock의 버전별 동작](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
+
+### 개발 감사 발행 역할
+
+`-c provisionDeletionAuditPublisherAccess=true`는 ECS용 감사 발행 역할과 동일 정책을 사용하는 권한 경계를 합성한다. 검토된 감사 버킷 키, 조정 표 키, S3·DynamoDB Gateway Endpoint ID를 파라미터로 입력한다. 역할은 감사 객체 위치의 현재 버전을 읽고 `If-None-Match: *`와 지정 키를 사용하는 조건부 쓰기를 할 수 있다. 조정 표에서는 `EVENT_AUDIT#DELETION#V1`의 강한 일관성 읽기 및 트랜잭션 내 쓰기만 사용한다. 설정할 때 두 엔드포인트의 정책·라우팅과 S3 버킷 정책에 들어갈 엔드포인트 ID를 실제 값과 대조한다. [S3 조건부 쓰기 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html) [DynamoDB 트랜잭션 권한](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
+
+버킷을 발행에 연결하려면 별도로 `-c eventAuditPublisherAccess=true -c eventAuditPublisherS3Endpoint=<vpce-id>`를 지정한다. 이때 변경되는 자원은 기존 버킷 정책이며 목록과 삭제, Governance 우회, 보존 설정 변경은 계속 거부된다. 발행 Task 정의, ECS 실행 역할, 네트워크 및 실제 역할 허용·거부 검증은 배포 검토에서 확인한다.
