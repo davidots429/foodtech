@@ -25,6 +25,7 @@ class CompletionPlan:
     registry_version: int
     requested_at: str
     proof_digest: str = field(repr=False)
+    operational_proof_digest: str = field(repr=False)
     reconcile_until: int
     expires_at: int
     ttl_delete_after: int
@@ -34,7 +35,8 @@ class CompletionPlan:
         try:
             if (str(UUID(self.request_id)) != self.request_id or type(self.registry_version) is not int
                     or not 1 <= self.registry_version < 2**63 - 1 or not isinstance(self.audit, DeletionAuditEvidence)
-                    or not re.fullmatch(r"[a-f0-9]{64}", self.proof_digest)):
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", value)
+                           for value in (self.proof_digest, self.operational_proof_digest))):
                 raise ValueError
             requested = datetime.fromisoformat(self.requested_at)
             completed = datetime.fromisoformat(self.audit.completed_at)
@@ -79,6 +81,7 @@ class DeletionCompletionStore:
             "request_id": plan.request_id, "requested_at": plan.requested_at, "status": "COMPLETED",
             "version": plan.registry_version + 1, "completed_at": plan.audit.completed_at,
             "policy_version": plan.audit.policy_version, "completion_proof_digest": plan.proof_digest,
+            "completion_operational_proof_digest": plan.operational_proof_digest,
             "reconcile_until": plan.reconcile_until, "expires_at": plan.expires_at,
             "ttl_delete_after": plan.ttl_delete_after,
         }
@@ -91,7 +94,8 @@ class DeletionCompletionStore:
         response = self.client.transact_get_items(TransactItems=[
             {"Get": {"TableName": self.registry, "Key": self._registry_key(plan),
                      "ProjectionExpression": "pk, sk, request_id, requested_at, #state, #version, completed_at, "
-                                             "policy_version, completion_proof_digest, reconcile_until, expires_at, ttl_delete_after",
+                                             "policy_version, completion_proof_digest, completion_operational_proof_digest, "
+                                             "reconcile_until, expires_at, ttl_delete_after",
                      "ExpressionAttributeNames": {"#state": "status", "#version": "version"}}},
             {"Get": {"TableName": self.progress, "Key": self._outbox_key(plan)}},
         ])
@@ -110,7 +114,8 @@ class DeletionCompletionStore:
         if not datetime.fromisoformat(plan.audit.completed_at).timestamp() <= self.clock() < plan.reconcile_until:
             raise ValueError("completion must fall within the reviewed retention window")
         updated = self._completed(plan)
-        fields = ("completed_at", "completion_proof_digest", "reconcile_until", "expires_at", "ttl_delete_after")
+        fields = ("completed_at", "completion_proof_digest", "completion_operational_proof_digest",
+                  "reconcile_until", "expires_at", "ttl_delete_after")
         update_values = {f":{field}": updated[field] for field in fields}
         try:
             self.client.transact_write_items(TransactItems=[
@@ -120,13 +125,27 @@ class DeletionCompletionStore:
                     "ConditionExpression": "#state = :verified AND #scope = :scope AND registry_version = :version "
                                            "AND policy_version = :policy AND proof_digest = :digest "
                                            "AND completed_at = :completed_at AND audit_event_id = :event "
-                                           "AND audit_receipt = :receipt AND actor_role = :actor",
+                                           "AND audit_receipt = :receipt AND actor_role = :actor "
+                                           "AND operational_proof_digest = :operational",
                     "ExpressionAttributeNames": {"#state": "state", "#scope": "scope"},
                     "ExpressionAttributeValues": self._encode({
                         ":verified": "VERIFIED", ":scope": "COMPLETE_ACCOUNT", ":version": plan.registry_version,
                         ":policy": plan.audit.policy_version, ":digest": plan.proof_digest,
                         ":completed_at": plan.audit.completed_at, ":event": plan.audit.event_id,
                         ":receipt": plan.audit.deletion_receipt, ":actor": plan.audit.actor_role,
+                        ":operational": plan.operational_proof_digest,
+                    }),
+                    "ReturnValuesOnConditionCheckFailure": "NONE",
+                }},
+                {"ConditionCheck": {
+                    "TableName": self.progress,
+                    "Key": self._encode({"pk": f"IDENTITY_PURGE#{plan.request_id}", "sk": "VERIFIED"}),
+                    "ConditionExpression": "#state = :purged AND registry_version = :version "
+                                           "AND operational_proof_digest = :operational",
+                    "ExpressionAttributeNames": {"#state": "state"},
+                    "ExpressionAttributeValues": self._encode({
+                        ":purged": "PURGED", ":version": plan.registry_version,
+                        ":operational": plan.operational_proof_digest,
                     }),
                     "ReturnValuesOnConditionCheckFailure": "NONE",
                 }},

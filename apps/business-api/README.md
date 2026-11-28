@@ -755,6 +755,12 @@ BFF clientAuth 인증서의 SAN URI는 `urn:foodtech:service:business-api`, Gate
 한다. 로컬 시험은 이 권한 경계의 실효성을 증명하지 않으며 Combi 모델 실행 차단과
 실제 coverage 미발급 상태를 유지한다.
 
+### 잠긴 Vault·Capsule 최종 파기
+
+`LockedIdentityPurge`는 요청과 버전이 일치하는 `OPERATIONAL_PROOF#<request>` 기록, 인증 삭제 잠금, Registry Tombstone 및 두 메타데이터의 잠금과 개정을 확인한다. 키만 조회해 Capsule 항목을 최대 25개씩 제거한다. 완전한 목록에 META만 남으면 Vault와 Capsule META의 암호화된 사용자 DEK를 파기하고 인증의 Vault 참조를 제거한다. 같은 트랜잭션에서 `IDENTITY_PURGE#<request>`에 최소 확인 기록을 남긴다. 온전한 잠금을 유지하고, 재시도 시 확인 기록과 실제 Vault·Capsule 부재를 다시 확인한다.
+
+이 작업 단계의 결과는 라이브 신원 저장소의 파기에 한정한다. 실제 적용에는 다른 저장소의 독립 잔존 확인과 작성 중지를 증명하는 작업자, 분리 권한 및 백업 복원 재삭제 검증이 필요하다.
+
 ### 삭제 완료 감사 체인
 
 `DeletionAuditChain`은 개발 Event Audit 버킷의 `deletion/v1/`에 순번별 JSON 객체를 저장하고, 직전 객체의 SHA-256과 독립적으로 보관한 기준 순번·digest를 대조한다. 증적은 임의 이벤트 ID, 전용 키로 계산한 비가역 삭제 영수증, 대상 유형, UTC 요청·완료 시각, 실행 역할 코드, 결과, 정책 버전으로 제한한다. 영수증에 쓰는 키는 버킷 암호화 키 및 신원 연결 키와 분리한다.
@@ -769,6 +775,6 @@ BFF clientAuth 인증서의 SAN URI는 `urn:foodtech:service:business-api`, Gate
 
 ### 삭제 완료와 감사 명령의 연결
 
-`DeletionCompletionStore`는 기존 Registry의 요청 버전과 삭제 상태, 별도 `COMPLETION_PROOF#<request>` 파티션의 전체 계정 검증 결과를 조건으로 확인한다. 그 결과와 고정한 감사 ID·비가역 영수증·완료 시각이 일치하면 하나의 DynamoDB 트랜잭션으로 Tombstone의 완료 상태와 `OUTBOX#DELETION_AUDIT`의 발행 대기 건을 기록한다. 대기 건에는 감사 증적에 필요한 메타데이터만 저장한다.
+`DeletionCompletionStore`는 기존 Registry의 요청 버전과 삭제 상태, 별도 `COMPLETION_PROOF#<request>` 파티션의 전체 계정 검증 결과를 조건으로 확인한다. 같은 요청·Registry 버전·운영 저장소 증거를 가리키는 `IDENTITY_PURGE` 파기 결과와 고정한 감사 ID·비가역 영수증·완료 시각이 일치하면 하나의 DynamoDB 트랜잭션으로 Tombstone의 완료 상태와 `OUTBOX#DELETION_AUDIT`의 발행 대기 건을 기록한다. 대기 건에는 감사 증적에 필요한 메타데이터만 저장한다.
 
 전체 검증 결과의 생성 주체는 저장소 목록의 완전성, 작성 중지, 독립 잔존 조회, Vault·Capsule과 키 삭제를 증명해야 한다. 기존 저장소별 `VERIFYING` 상태는 완료 조건에 포함되지 않는다. 검증 결과를 만들 별도 작업자와 권한은 실제 적용 전에 연결한다. `DeletionAuditOutbox.deliver`는 저장된 대기 건만 동일 영수증으로 발행하고, 승인된 발행 결과를 확인하면 대기 건의 본문을 제거한다. 단일 건 전달 호출의 실행 권한과 예약·재시도 운영은 실제 사용 전에 구분한다.
