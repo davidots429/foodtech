@@ -331,6 +331,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimQueue-dev --strict --no-lookups -c provisionAiClaimQueue=true --output /tmp/foodtech-ai-claim-queue-cdk > /dev/null
           python3 ../../tests/config/check_ai_claim_queue.py /tmp/foodtech-ai-claim-queue-cdk/FoodtechAiClaimQueue-dev.template.json
+      - name: Check isolated AWS endpoints for AI claim intake
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true --output /tmp/foodtech-ai-claim-private-foundation > /dev/null
+          python3 ../../tests/config/check_ai_claim_private_foundation.py /tmp/foodtech-ai-claim-private-foundation/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
       - name: Check private AI claim intake network and DNS
         working-directory: infra/cdk
         run: |

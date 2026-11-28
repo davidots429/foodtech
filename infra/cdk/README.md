@@ -560,3 +560,8 @@ Capsule의 가명 digest만으로는 모든 UUID 소유권이 증명되지 않�
 Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS 연결은 지정 인터페이스 엔드포인트와 두 Prefix List의 TCP 443으로 제한한다. Cloud Map이 `https://intake.ai-claim.foodtech.internal:8443`에 사설 주소를 등록한다. 서버 인증서 SAN은 `intake.ai-claim.foodtech.internal`이며, 업무 API는 전용 클라이언트 인증서와 서버 leaf를 사용한다. 연결 주소는 `IntakeOrigin` 출력에서 설정한다.
 
 서비스는 `foodtech-ai-claim-intake-dev:<revision>`의 검토된 Task를 사용한다. `DesiredCount=0`이 기본이며 별도 시작 검토 뒤에만 1을 선택한다. 입력을 접수하는 서비스의 네트워크만 정의한다. Worker의 외부 공급자 송신과 고객 SSE를 전달하는 배포 프록시는 각 배포 경계에서 검증한다.
+
+
+`provisionAiClaimPrivateFoundation=true`는 위 매개변수에 연결할 단일 AZ 격리 VPC, ECS 클러스터와 AWS 전용 엔드포인트를 정의한다. ECR API/DKR, Logs, Secrets Manager, KMS 및 SQS는 사설 DNS가 켜진 인터페이스 엔드포인트를, ECR 이미지 계층과 DynamoDB는 Gateway Endpoint를 사용한다. TLS 입력은 별도 Secret `foodtech/ai-claim-intake-dev/tls`의 전체 ARN을 받는다. CloudFormation 출력의 VPC·서브넷·클러스터·그룹·Prefix List를 접수 서비스 정의에 연결한다.
+
+기반 스택에는 NAT, 인터넷 게이트웨이, 실행할 Task가 없다. 이 VPC는 AWS 내부 접수와 만료 정리 시험에 사용한다. Cognito 관리 로그인과 외부 AI 공급자 호출처럼 공용 HTTPS가 필요한 단계는 별도 검토된 경로가 있어야 한다. 인터페이스 엔드포인트 사용료는 서비스 실행 수와 별도로 발생할 수 있으므로 실제 적용·정리 기간을 별도로 검토한다.

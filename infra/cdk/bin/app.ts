@@ -52,6 +52,7 @@ import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
+import { AiClaimPrivateFoundationStack } from "./ai-claim-private-foundation.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
@@ -68,6 +69,11 @@ const app = new App();
 const stage = app.node.tryGetContext("stage") ?? "dev";
 if (!/^[a-z0-9-]+$/.test(stage)) throw new Error("stage must be lowercase letters, numbers or hyphens");
 const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: "ap-southeast-2" };
+if (app.node.tryGetContext("provisionAiClaimPrivateFoundation") === "true") {
+  const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage);
+  Tags.of(foundation).add("Project", "foodtech");
+  Tags.of(foundation).add("Environment", stage);
+}
 if (app.node.tryGetContext("provisionAiClaimIntakeNetwork") === "true") {
   const network = new AiClaimIntakeNetworkStack(app, `FoodtechAiClaimIntakeNetwork-${stage}`, { env }, stage);
   Tags.of(network).add("Project", "foodtech");
