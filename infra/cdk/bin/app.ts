@@ -21,6 +21,7 @@ import { WithdrawalIdentityProbeStack, identityWorkerLogs } from "./withdrawal-i
 import { StandardizationRuntimeStack, StandardizationExecutionAccessStack } from "./standardization-runtime.js";
 import { S3RecoveryIsolationStack } from "./s3-recovery-isolation.js";
 import { PromptStorageStack } from "./prompt-storage.js";
+import { EventAuditStorageStack } from "./event-audit-storage.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
 import { BillingLedgerStorageStack } from "./billing-ledger-storage.js";
@@ -134,6 +135,14 @@ if (app.node.tryGetContext("provisionPromptStorage") === "true") {
   );
   Tags.of(promptStorage).add("Project", "foodtech");
   Tags.of(promptStorage).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionEventAuditStorage") === "true") {
+  const auditStorage = new EventAuditStorageStack(
+    app, `FoodtechEventAuditStorage-${stage}`, { env, terminationProtection: true }, stage,
+  );
+  Tags.of(auditStorage).add("Project", "foodtech");
+  Tags.of(auditStorage).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionS3RecoveryRuntime") === "true") {
