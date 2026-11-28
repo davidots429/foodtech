@@ -91,6 +91,40 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("synthetic-test-key", str(self.registry.resource.table.items))
         self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
 
+    async def test_lock_during_provider_call_closes_reservation_without_result(self):
+        original_generate = self.provider.generate
+
+        async def generate(*args):
+            result = await original_generate(*args)
+            self.registry.client.before_commit = lambda: self.registry.client.auth_states["USER#tenant-a"].update(
+                suspended=True, deletion_lock_request="synthetic-withdrawal")
+            return result
+
+        self.provider.generate = generate
+        result = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((result.state, result.error_code, result.response_text), ("FAILED", "ACCOUNT_UNAVAILABLE", None))
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertEqual(self.registry.execution_state("run-1"), "FAILED")
+        snapshot, payload = self.registry.execution_status_snapshot("run-1", "tenant-a")
+        self.assertTrue(snapshot.result_suppressed)
+        self.assertIsNone(payload)
+        row = self.registry.resource.table.items[("EXEC#run-1", "META")]
+        self.assertEqual(row["actual_cost_usd"], Decimal("0.01"))
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.99"))
+        self.assertNotIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
+        self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
+
+    async def test_provider_error_after_suspension_keeps_cost_without_error_record(self):
+        async def generate(*_):
+            self.registry.client.auth_states["USER#tenant-a"]["suspended"] = True
+            raise ProviderFailure("PROVIDER_RATE_LIMITED")
+
+        self.provider.generate = generate
+        outcome = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual((outcome.state, outcome.error_code), ("FAILED", "ACCOUNT_UNAVAILABLE"))
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
+
     async def test_wrong_tenant_denied_before_vault_access(self):
         result = await self.service.execute_external(Caller("business-api", "tenant-b"),
                                                      "run-1", "synthetic prompt")

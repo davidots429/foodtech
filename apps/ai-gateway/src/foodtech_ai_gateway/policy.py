@@ -77,6 +77,7 @@ class ExecutionSnapshot:
     execution: Execution
     state: str
     version: int
+    result_suppressed: bool = False
 
 
 @dataclass(frozen=True)
