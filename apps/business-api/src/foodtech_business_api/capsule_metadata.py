@@ -18,6 +18,10 @@ def validate_user_key_id(key_id: str) -> None:
         raise ValueError("invalid capsule user key ID") from None
 
 
+def valid_entry_purpose(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value) is not None
+
+
 def validate_tenant_scope(purpose: str, epoch: str, key_version: str) -> None:
     if not isinstance(purpose, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,31}', purpose) or \
             not isinstance(epoch, str) or not re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', epoch) or \

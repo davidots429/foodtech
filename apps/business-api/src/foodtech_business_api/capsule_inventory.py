@@ -12,7 +12,7 @@ from uuid import UUID
 import boto3
 from boto3.dynamodb.types import Binary, TypeDeserializer, TypeSerializer
 
-from .capsule_metadata import validate_key_metadata, validate_tenant_scope, validate_user_key_id
+from .capsule_metadata import valid_entry_purpose, validate_key_metadata, validate_tenant_scope, validate_user_key_id
 from .dynamodb_restore_verification import aware_timestamp, verify_restored_table
 
 class CapsuleInventoryError(Exception):
@@ -40,9 +40,7 @@ class InventoryResult:
 
 class CapsuleInventory:
     def __init__(self, table_name: str, allowed_purposes: frozenset[str], *, client=None):
-        if not table_name or not allowed_purposes or any(
-                not isinstance(value, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value)
-                for value in allowed_purposes):
+        if not table_name or not allowed_purposes or any(not valid_entry_purpose(value) for value in allowed_purposes):
             raise ValueError("table and approved purpose inventory are required")
         self.table_name, self.allowed_purposes = table_name, allowed_purposes
         self.client = client or boto3.client("dynamodb", region_name="ap-southeast-2")

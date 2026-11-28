@@ -3,7 +3,9 @@
 import base64
 import re
 from dataclasses import dataclass, field
+from uuid import uuid4
 
+from .capsule_metadata import valid_entry_purpose
 from .prompt_object_purge import (
     PromptObjectPurgePlan,
     prepare_prompt_object_purge,
@@ -20,7 +22,8 @@ class PromptOwnerScope:
 
     def partition(self, approved_purpose: str) -> str:
         digest = self.pseudonym_digest
-        if (self.purpose != approved_purpose or not isinstance(self.epoch, str)
+        if (not valid_entry_purpose(self.purpose) or self.purpose != approved_purpose
+                or not isinstance(self.epoch, str)
                 or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", self.epoch)
                 or self.epoch.startswith("0000") or not isinstance(digest, str)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", digest)
@@ -39,12 +42,16 @@ def _key(pk: str, sk: str) -> dict:
     return {"pk": {"S": pk}, "sk": {"S": sk}}
 
 
+class PromptWritesInFlight(ValueError):
+    """At least one owned object still has an unsettled upload."""
+
+
 class PromptObjectOwnership:
     """Bind an object ID once. Only trusted, server-resolved scopes enter this boundary."""
 
     def __init__(self, client, *, account: str, purpose: str):
         if (not isinstance(account, str) or not re.fullmatch(r"[0-9]{12}", account)
-                or not isinstance(purpose, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", purpose)):
+                or not valid_entry_purpose(purpose)):
             raise ValueError("explicit development account and approved prompt purpose required")
         prefix = f"arn:aws:dynamodb:ap-southeast-2:{account}:table/foodtech-"
         self.table = prefix + "prompt-object-index-dev"
@@ -52,11 +59,11 @@ class PromptObjectOwnership:
         self.client, self.account, self.purpose = client, account, purpose
 
     def reserve(self, *, scope: PromptOwnerScope, object_id: str, subject: str, auth_epoch: int) -> None:
-        """Reserve before any S3 write, with an active authentication epoch.
+        """Record a pending upload before issuing any S3 request.
 
-        The writer must resolve scope from the same authenticated subject and
-        hold its writer fence through the S3 operation. This transaction alone
-        cannot serialize an S3 operation against account deletion.
+        The caller resolves scope from a durable Capsule entry belonging to
+        the same authenticated subject. A failed or ambiguous upload remains
+        pending until a trusted process proves it can no longer commit.
         """
         prompt_object_key(object_id)
         if (not isinstance(scope, PromptOwnerScope) or not isinstance(subject, str) or not subject or len(subject.encode()) > 256
@@ -77,13 +84,49 @@ class PromptObjectOwnership:
             {"Update": {
                 "TableName": self.table,
                 "Key": _key(sort_key, "OWNER"),
-                "UpdateExpression": "SET owner_scope = :owner",
-                "ConditionExpression": "attribute_not_exists(pk) OR owner_scope = :owner",
-                "ExpressionAttributeValues": {":owner": {"S": partition}},
+                "UpdateExpression": "SET owner_scope = :owner, write_pending = :pending",
+                "ConditionExpression": "attribute_not_exists(pk)",
+                "ExpressionAttributeValues": {":owner": {"S": partition}, ":pending": {"BOOL": True}},
                 "ReturnValuesOnConditionCheckFailure": "NONE",
             }},
             {"Put": {"TableName": self.table, "Item": _key(partition, sort_key)}},
         ])
+
+    def write(self, s3, *, scope: PromptOwnerScope, subject: str, auth_epoch: int,
+              payload: bytes, max_bytes: int, key_arn: str) -> str:
+        """Write once under a recorded reservation after upstream policy approval."""
+        if (not isinstance(key_arn, str) or not re.fullmatch(
+                rf"arn:aws:kms:ap-southeast-2:{self.account}:key/[A-Za-z0-9-]+", key_arn)
+                or type(max_bytes) is not int or not isinstance(payload, bytes)
+                or not 1 <= len(payload) <= max_bytes):
+            raise ValueError("bounded prompt payload and dedicated key required")
+        retries = s3.meta.config.retries
+        if (not isinstance(retries, dict) or retries.get("total_max_attempts") != 1
+                or s3.meta.region_name != "ap-southeast-2"):
+            raise ValueError("prompt uploads require a single-attempt S3 client")
+        object_id = str(uuid4())
+        self.reserve(scope=scope, object_id=object_id, subject=subject, auth_epoch=auth_epoch)
+        response = s3.put_object(
+            Bucket=f"foodtech-prompts-{self.account}-dev",
+            Key=prompt_object_key(object_id),
+            Body=payload,
+            IfNoneMatch="*",
+            ExpectedBucketOwner=self.account,
+            ServerSideEncryption="aws:kms",
+            SSEKMSKeyId=key_arn,
+        )
+        version = response.get("VersionId")
+        if (not isinstance(version, str) or not version or version == "null"
+                or response.get("ResponseMetadata", {}).get("RetryAttempts") != 0):
+            raise ValueError("prompt upload version could not be verified")
+        self.client.update_item(
+            TableName=self.table, Key=_key(f"OBJECT#{object_id}", "OWNER"),
+            UpdateExpression="REMOVE write_pending",
+            ConditionExpression="owner_scope = :owner AND write_pending = :pending",
+            ExpressionAttributeValues={":owner": {"S": scope.partition(self.purpose)}, ":pending": {"BOOL": True}},
+            ReturnValuesOnConditionCheckFailure="NONE",
+        )
+        return object_id
 
     def prepare_purge(self, s3, *, scopes: tuple[PromptOwnerScope, ...], max_pages: int,
                       max_objects: int, max_versions: int) -> OwnedPromptPurgePlan:
@@ -118,9 +161,9 @@ class PromptObjectOwnership:
                     prompt_object_key(object_id)
                     reverse_key = _key(sort_key, "OWNER")
                     binding = self.client.get_item(TableName=self.table, Key=reverse_key, ConsistentRead=True)
-                    if (object_id in owners
-                            or binding.get("Item") != (reverse_key | {"owner_scope": {"S": partition}})):
+                    if object_id in owners:
                         raise ValueError("inconsistent prompt ownership inventory")
+                    self._check_binding(binding.get("Item"), reverse_key, partition)
                     owners[object_id] = scope
             if remaining_pages == 0 and partition != partitions[-1]:
                 raise ValueError("prompt ownership page limit exceeded")
@@ -186,6 +229,15 @@ class PromptObjectOwnership:
         first, second = (row.get("Item") for row in rows)
         if first is None and second is None:
             return True
-        if first != forward or second != (reverse | {"owner_scope": {"S": partition}}):
+        if first != forward:
             raise ValueError("inconsistent prompt ownership inventory")
+        self._check_binding(second, reverse, partition)
         return False
+
+    @staticmethod
+    def _check_binding(actual, key, partition):
+        settled = key | {"owner_scope": {"S": partition}}
+        if actual == (settled | {"write_pending": {"BOOL": True}}):
+            raise PromptWritesInFlight("prompt upload still pending")
+        if actual != settled:
+            raise ValueError("inconsistent prompt ownership inventory")
