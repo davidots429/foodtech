@@ -76,6 +76,7 @@ class AtomicClient:
         self.calls = []
         self.auth_states = {f'USER#{name}': {} for name in
                             ('tenant-a', 'customer-1', 'customer-a', 'new-customer')}
+        self.deletion_requests = {}
 
     def _decode(self, values):
         return {name: self.decoder.deserialize(value) for name, value in values.items()}
@@ -91,7 +92,13 @@ class AtomicClient:
         deletes = []
         for index, action in enumerate(TransactItems):
             if "Delete" in action:
-                deletes.append(self._decode(action["Delete"]["Key"]))
+                spec = action["Delete"]
+                key = self._decode(spec["Key"])
+                if "external_dispatch_authorized" in spec.get("ConditionExpression", ""):
+                    item = self.table.items.get((key["pk"], key["sk"]))
+                    if not item or "external_dispatch_authorized" in item:
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                deletes.append(key)
                 continue
             if "Put" in action:
                 value = self._decode(action["Put"]["Item"])
@@ -105,6 +112,10 @@ class AtomicClient:
                 state = self.auth_states.get(key["pk"], {})
                 blocked = state.get("suspended") is True or "deletion_lock_request" in state
                 if "suspended = :yes" in spec["ConditionExpression"]:
+                    request = self._decode(spec["ExpressionAttributeValues"]).get(":request")
+                    if request is not None and (state.get("suspended") is not True or
+                                                state.get("deletion_lock_request") != request):
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                     missing_is_blocked = ("attribute_not_exists(pk)" in spec["ConditionExpression"]
                                           and key["pk"] not in self.auth_states)
                     if not blocked and not missing_is_blocked:
@@ -121,20 +132,45 @@ class AtomicClient:
                 if expected is not None and state.get('epoch') != expected:
                     raise TransactionCanceledException()
                 continue
+            if spec["TableName"] == "deletion-registry-test":
+                request = self._decode(spec["ExpressionAttributeValues"])[":request"]
+                entry = self.deletion_requests.get(key["sk"], {})
+                if entry.get("status") != "DELETING" or entry.get("request_id") != request or "reconciliation_hold_until" in entry:
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                continue
             if spec.get("ConditionExpression") == "attribute_not_exists(pk)":
                 if (key["pk"], key["sk"]) in self.table.items:
                     raise TransactionCanceledException()
                 continue
             values = self._decode(spec["ExpressionAttributeValues"])
             item = self.table.items.get((key["pk"], key["sk"]))
+            if key["pk"].startswith("ACTIVE#") and "external_dispatch_authorized" in spec.get("UpdateExpression", ""):
+                if not item or "external_dispatch_authorized" in item:
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                updates.append((key, values, spec["UpdateExpression"]))
+                continue
             if not item or item["version"] != values[":v"]:
-                raise TransactionCanceledException()
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if "external_dispatch_protocol = :protocol" in spec["ConditionExpression"] and (
+                item.get("external_dispatch_protocol"), item.get("external_dispatch_period")
+            ) != (values[":protocol"], values[":period"]):
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if ("attribute_not_exists(external_dispatch_authorized)" in spec["ConditionExpression"]
+                    and "external_dispatch_authorized" in item):
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if "ConditionCheck" in action and ":reserved" in values:
+                if (item.get("state"), item.get("tenant_id"), item.get("reserved_provider")) != (
+                        values[":reserved"], values[":tenant"], values[":provider"]):
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
             if "Update" in action:
                 if key["pk"].startswith("EXEC#"):
                     if item["state"] != values.get(":pending", values.get(":reserved")) or (
                         ":tenant" in values and item["tenant_id"] != values[":tenant"]
                     ):
                         raise TransactionCanceledException()
+                    if (":reserved" in values and ":provider" in values and ":yes" in values
+                            and item.get("reserved_provider") != values[":provider"]):
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                     if ":retry" in values and (item.get("retry_count", 0) != values[":retry"] - 1 or
                             item.get("reserved_provider") != values[":provider"] or
                             item.get("feature") != values[":feature"]):
@@ -156,6 +192,9 @@ class AtomicClient:
         # Validate every condition before mutating any item.
         for key, values, expression in updates:
             item = self.table.items[(key["pk"], key["sk"])]
+            if key["pk"].startswith("ACTIVE#"):
+                item["external_dispatch_authorized"] = values[":yes"]
+                continue
             item["version"] += 1
             if key["pk"].startswith("EXEC#"):
                 item["state"] = values.get(":final", "RESERVED")
@@ -163,6 +202,11 @@ class AtomicClient:
                     item["retry_count"] = values[":retry"]
                 elif ":provider" in values:
                     item["reserved_provider"] = values[":provider"]
+                    if ":yes" in values:
+                        item["external_dispatch_authorized"] = values[":yes"]
+                    elif ":protocol" in values and item["state"] == "RESERVED":
+                        item["external_dispatch_protocol"] = values[":protocol"]
+                        item["external_dispatch_period"] = values[":period"]
                 else:
                     item["actual_cost_usd"] = values[":actual"]
                     item["settlement_status"] = values[":settlement"]
