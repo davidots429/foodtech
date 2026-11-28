@@ -568,3 +568,6 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 
 
 `provisionAiClaimIntakeTls=true`는 접수 서버와 업무 API 클라이언트에 전용 KMS 키와 빈 Secret을 각각 정의한다. `infra/scripts/ai_claim_intake_tls_material.py`의 `generate()`는 일치하는 두 번들을 메모리에서 생성한다. 만료는 발급 시점부터 3시간이며 CA 비밀키는 반환하지 않는다. 서버 Task는 `claimIntakeTlsSecretArn`, `claimIntakeTlsKeyArn`, `claimIntakeTlsVersion`에 지정된 Secret·키·정확한 버전에서만 TLS 필드를 주입한다. 업무 API에는 클라이언트 인증서·개인 키와 서버 leaf 번들을 전달한다. Secret 값 등록, 실제 Task 실행과 초기 TLS 버전의 대조는 개발 시험에서 별도로 수행한다.
+
+
+`infra/scripts/ai_claim_intake_tls_initialize.py --reviewed-plan <파일>`은 지정 개발 계정, 보호된 스택 템플릿 해시, 두 Secret과 각각의 KMS 키를 메타데이터로 대조한다. 계획에는 `request_id`, `template_sha256`, `stores`가 필요하다. `stores`의 `intake`와 `business-api` 항목에는 각 Secret `arn`과 KMS `key`를 지정한다. `--apply`는 검토된 요청에서만 사용한다. 이미 같은 요청으로 등록된 두 버전은 다시 대조하고, 통신 실패 시 실행이 살아 있는 동안 같은 UUID와 동일한 메모리 내 번들로만 재시도한다. 두 저장소에 쓰는 작업은 원자적이지 않으므로 단일 운영자가 순차 실행한다. 프로세스가 종료된 뒤 한쪽만 등록된 상태를 만나면 남은 번들을 재발급하지 않고 별도 복구 검토로 남긴다.
