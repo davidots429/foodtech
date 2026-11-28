@@ -185,13 +185,17 @@ class SourceGrantDeletionTests(unittest.TestCase):
         recorder.record_verified(subject='opaque_subject', request_id=self.request, expected_epoch=3,
                                  registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
         actions, = writes
-        auth, registry, fence, head, put = actions
+        auth, registry, fence, head, write = actions
         self.assertIn('#grants = :grants', auth['ConditionCheck']['ConditionExpression'])
         self.assertEqual(registry['ConditionCheck']['ExpressionAttributeValues'][':version'], {'N': '2'})
         self.assertEqual(fence['ConditionCheck']['Key']['pk'], {'S': 'DELETION_ATTESTATION#WRITER_FENCE#' + self.request})
         self.assertEqual(head['ConditionCheck']['ExpressionAttributeValues'][':ciphertext'], {'B': b'synthetic-ciphertext'})
-        row = put['Put']['Item']
-        self.assertEqual(row['pk'], {'S': 'DELETION_ATTESTATION#SOURCE_ACCESS#' + self.request})
+        update = write['Update']
+        self.assertEqual(update['ConditionExpression'], 'attribute_not_exists(pk)')
+        self.assertEqual(update['ReturnValuesOnConditionCheckFailure'], 'NONE')
+        self.assertEqual(update['Key']['pk'], {'S': 'DELETION_ATTESTATION#SOURCE_ACCESS#' + self.request})
+        row = {name: update['ExpressionAttributeValues'][':' + alias[1:]]
+               for alias, name in update['ExpressionAttributeNames'].items()}
         self.assertEqual(row['residual_count'], {'N': '0'})
         self.assertNotIn('opaque_subject', repr(row))
         for reference in self.refs.values():
@@ -206,4 +210,42 @@ class SourceGrantDeletionTests(unittest.TestCase):
             recorder.record_verified(subject='opaque_subject', request_id=self.request, expected_epoch=3,
                                      registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
         recorder.inventory.retirement_conditions.assert_not_called()
+        self.stub.assert_no_pending_responses()
+
+    def test_existing_proof_does_not_override_a_failed_writer_fence(self):
+        recorder = self.proof_recorder()
+        self.snapshot()
+        self.catalog(missing=self.refs)
+        self.snapshot()
+        self.stub.add_client_error('transact_write_items', 'TransactionCanceledException',
+            modeled_fields={'CancellationReasons': [{'Code': code} for code in
+                ('None', 'None', 'ConditionalCheckFailed', 'None', 'ConditionalCheckFailed')]})
+        with self.assertRaisesRegex(SourceGrantConflict, 'guards changed'):
+            recorder.record_verified(subject='opaque_subject', request_id=self.request, expected_epoch=3,
+                registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
+        self.stub.assert_no_pending_responses()
+
+    def test_existing_identical_proof_recovers_a_retried_write(self):
+        recorder = self.proof_recorder()
+        scope = dict(subject='opaque_subject', request_id=self.request, expected_epoch=3,
+            registry_version=2, policy_version='withdrawal-7d-v1', writer_fence_digest='e' * 64)
+        self.snapshot()
+        self.catalog(missing=self.refs)
+        self.snapshot()
+        self.stub.add_response('transact_write_items', {})
+        writes = []
+        self.client.meta.events.register('before-parameter-build.dynamodb.TransactWriteItems',
+            lambda params, **_: writes.append(params['TransactItems']))
+        recorder.record_verified(**scope)
+        update = writes[0][-1]['Update']
+        existing = {**update['Key'], **{name: update['ExpressionAttributeValues'][':' + alias[1:]]
+            for alias, name in update['ExpressionAttributeNames'].items()}}
+        self.snapshot()
+        self.catalog(missing=self.refs)
+        self.snapshot()
+        self.stub.add_client_error('transact_write_items', 'TransactionCanceledException',
+            modeled_fields={'CancellationReasons': [{'Code': 'None'}] * 4 + [{'Code': 'ConditionalCheckFailed'}]})
+        self.stub.add_response('get_item', {'Item': existing},
+            {'TableName': update['TableName'], 'Key': update['Key'], 'ConsistentRead': True})
+        recorder.record_verified(**scope)
         self.stub.assert_no_pending_responses()

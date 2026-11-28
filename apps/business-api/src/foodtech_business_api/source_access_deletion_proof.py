@@ -54,10 +54,13 @@ class SourceAccessDeletionProof:
                                "auth_epoch": expected_epoch, **common, "fence": writer_fence_digest,
                                "references": grants}, sort_keys=True, separators=(",", ":")).encode("ascii")
         proof_key = self.encode({"pk": f"DELETION_ATTESTATION#SOURCE_ACCESS#{request_id}", "sk": "VERIFIED"})
-        proof = {**proof_key, **self.encode({
+        proof_fields = self.encode({
             **common, "state": "VERIFIED", "residual_count": 0, "writer_fence_digest": writer_fence_digest,
             "verification_digest": hashlib.sha256(material).hexdigest(),
-        })}
+        })
+        proof_names = {f"#field{index}": field for index, field in enumerate(proof_fields)}
+        proof_values = {f":{alias[1:]}": proof_fields[field] for alias, field in proof_names.items()}
+        proof_assignments = ", ".join(f"{alias} = :{alias[1:]}" for alias in proof_names)
 
         grant_guard = " AND attribute_not_exists(#grants)"
         grant_values = {}
@@ -99,12 +102,19 @@ class SourceAccessDeletionProof:
                     "ReturnValuesOnConditionCheckFailure": "NONE",
                 }},
                 *inventory_guards,
-                {"Put": {"TableName": self.progress, "Item": proof, "ConditionExpression": "attribute_not_exists(pk)",
-                         "ReturnValuesOnConditionCheckFailure": "NONE"}},
+                {"Update": {"TableName": self.progress, "Key": proof_key,
+                            "ConditionExpression": "attribute_not_exists(pk)",
+                            "UpdateExpression": "SET " + proof_assignments,
+                            "ExpressionAttributeNames": proof_names, "ExpressionAttributeValues": proof_values,
+                            "ReturnValuesOnConditionCheckFailure": "NONE"}},
             ])
         except ClientError as error:
             if not _condition_failed(error):
                 raise
+            reasons = error.response.get("CancellationReasons", [])
+            if (len(reasons) != len(inventory_guards) + 4 or reasons[-1].get("Code") != "ConditionalCheckFailed"
+                    or any(reason.get("Code") != "None" for reason in reasons[:-1])):
+                raise SourceGrantConflict("source attestation guards changed") from None
             existing = self.client.get_item(TableName=self.progress, Key=proof_key, ConsistentRead=True).get("Item")
-            if existing != proof:
+            if existing != {**proof_key, **proof_fields}:
                 raise SourceGrantConflict("source attestation changed while being recorded") from None

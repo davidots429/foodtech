@@ -40,12 +40,13 @@ def verify(path):
         return {action for statement in statements for action in
                 ([statement["Action"]] if isinstance(statement["Action"], str) else statement["Action"])}
 
-    assert actions(proof) == {"dynamodb:GetItem", "dynamodb:ConditionCheckItem", "dynamodb:PutItem",
+    assert actions(proof) == {"dynamodb:GetItem", "dynamodb:ConditionCheckItem",
                               "dynamodb:UpdateItem", "kms:Decrypt", "kms:GenerateDataKey", "sts:GetCallerIdentity"}
     assert actions(execution) == {"ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
                                  "ecr:BatchCheckLayerAvailability", "logs:CreateLogStream", "logs:PutLogEvents"}
-    for action, prefix in (("dynamodb:UpdateItem", "REQ#"), ("dynamodb:PutItem", "DELETION_ATTESTATION#SOURCE_ACCESS#")):
-        statement, = [statement for statement in proof if statement["Action"] == action]
+    updates = [statement for statement in proof if statement["Action"] == "dynamodb:UpdateItem"]
+    assert len(updates) == 2
+    for statement, prefix in zip(updates, ("REQ#", "DELETION_ATTESTATION#SOURCE_ACCESS#"), strict=True):
         assert statement["Resource"].endswith(":table/foodtech-deletion-progress-dev")
         condition = statement["Condition"]
         assert condition["StringEquals"]["dynamodb:ReturnValues"] == "NONE"

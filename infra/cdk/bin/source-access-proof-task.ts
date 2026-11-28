@@ -68,13 +68,12 @@ export class SourceAccessProofTaskStack extends Stack {
       taskRole.addToPolicy(new iam.PolicyStatement({ actions: ["dynamodb:ConditionCheckItem"], resources: [tableArn],
         conditions: { StringEquals: { ...regional, "dynamodb:ReturnValues": "NONE" }, ...keys([...partitions]) } }));
     }
-    for (const [action, partition, attributes] of [
-      ["dynamodb:UpdateItem", requestKey, checkpointAttrs],
-      ["dynamodb:PutItem", proofKey, proofAttrs],
-    ] as const) taskRole.addToPolicy(new iam.PolicyStatement({ actions: [action], resources: [progress], conditions: {
-      StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems", "dynamodb:ReturnValues": "NONE" },
-      ...keys([partition], attributes),
-    } }));
+    for (const [partition, attributes] of [[requestKey, checkpointAttrs], [proofKey, proofAttrs]] as const) {
+      taskRole.addToPolicy(new iam.PolicyStatement({ actions: ["dynamodb:UpdateItem"], resources: [progress], conditions: {
+        StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems", "dynamodb:ReturnValues": "NONE" },
+        ...keys([partition], attributes),
+      } }));
+    }
     for (const [keyArn, names] of [[registryKey, ["deletion-registry"]], [progressKey, ["deletion-progress"]],
       [managedKey, ["auth-sessions", "source-access"]]] as const) {
       taskRole.addToPolicy(new iam.PolicyStatement({ actions: ["kms:Decrypt"], resources: [keyArn], conditions: {
