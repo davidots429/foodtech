@@ -93,6 +93,8 @@ def workload(env):
 
 def target(env):
     sha = context(env)
+    if env.get('EXPECTED_SOURCE_SHA') != sha:
+        raise ValueError('reviewed source commit does not match this workflow run')
     match = re.fullmatch(r'arn:aws:iam::([0-9]{12}):role/foodtech-maintenance-publish-dev', env.get('PUBLISH_ROLE_ARN', ''))
     if not match:
         raise ValueError('reviewed publishing role is required')

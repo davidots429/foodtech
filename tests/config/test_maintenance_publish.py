@@ -23,7 +23,7 @@ class PublishingTests(unittest.TestCase):
             'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_SHA': 'a' * 40,
             'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '1',
             'PUBLISH_ROLE_ARN': 'arn:aws:iam::123456789012:role/foodtech-maintenance-publish-dev',
-            'PUBLISH_ACCOUNT_ID': '123456789012'}
+            'PUBLISH_ACCOUNT_ID': '123456789012', 'EXPECTED_SOURCE_SHA': 'a' * 40}
         self.claims = {'iss': 'https://token.actions.githubusercontent.com', 'aud': 'sts.amazonaws.com',
             'repository': publish.REPOSITORY, 'repository_id': publish.REPOSITORY_ID,
             'repository_owner_id': publish.OWNER_ID, 'ref': 'refs/heads/main', 'sha': 'a' * 40,
@@ -65,6 +65,18 @@ class PublishingTests(unittest.TestCase):
                     {**self.env, 'GITHUB_RUN_ATTEMPT': '1; command'}):
             with self.assertRaises(ValueError):
                 publish.target(env)
+
+    def test_only_a_reviewed_exact_commit_can_be_published(self):
+        self.assertEqual(publish.target(self.env)['workload'], 'maintenance')
+        for value in (None, '', 'a' * 7, 'b' * 40, 'a' * 40 + '\n'):
+            env = self.env.copy()
+            if value is None:
+                del env['EXPECTED_SOURCE_SHA']
+            else:
+                env['EXPECTED_SOURCE_SHA'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'reviewed source commit'):
+                publish.target(env)
+            self.assertEqual(publish.inspect_claims(self.token(), env, 100)['sha'], 'a' * 40)
 
     def test_manifest_pins_digest_source_and_unique_attempt(self):
         digest = 'sha256:' + 'b' * 64
@@ -109,16 +121,30 @@ class PublishingTests(unittest.TestCase):
         workflow = yaml.load((PATH.parents[2] / '.github/workflows/publish-maintenance-image.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['operation']['default'], 'inspect')
+        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['expected_sha']['required'], 'false')
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         job, = workflow['jobs'].values()
         self.assertEqual(job['permissions'], {'contents': 'read', 'id-token': 'write'})
+        self.assertEqual(job['env']['EXPECTED_SOURCE_SHA'], '${{ inputs.expected_sha }}')
         for step in job['steps']:
             if 'aws ' in step.get('run', '') or step.get('uses', '').startswith('aws-actions/'):
                 self.assertEqual(step.get('if'), "inputs.operation == 'publish'")
         steps = job['steps']
         build = next(i for i, step in enumerate(steps) if step.get('uses', '').startswith('docker/build-push-action@'))
         credentials = next(i for i, step in enumerate(steps) if step.get('uses', '').startswith('aws-actions/configure-aws-credentials@'))
+        target = next(i for i, step in enumerate(steps) if step.get('id') == 'target')
+        self.assertLess(target, build)
+        self.assertEqual(steps[target]['if'], "inputs.operation == 'publish'")
+        self.assertEqual(steps[target]['run'], 'python3 infra/scripts/maintenance_publish.py target')
         self.assertLess(build, credentials)
+        recovery_guard = next(i for i, step in enumerate(steps) if step.get('name') == 'Verify disabled S3 recovery worker before obtaining AWS credentials')
+        self.assertLess(build, recovery_guard)
+        self.assertLess(recovery_guard, credentials)
+        self.assertEqual(steps[recovery_guard]['if'], "inputs.operation == 'publish'")
+        self.assertEqual(steps[recovery_guard]['env']['WORKLOAD'], '${{ steps.target.outputs.workload }}')
+        self.assertIn('if [ "$WORKLOAD" = maintenance ]; then', steps[recovery_guard]['run'])
+        self.assertIn('-m foodtech_business_api.s3_recovery_worker', steps[recovery_guard]['run'])
+        self.assertIn('test "$status" -eq 2', steps[recovery_guard]['run'])
         meal_guard = next(i for i, step in enumerate(steps) if step.get('name') == 'Verify disabled meal refresh before obtaining AWS credentials')
         self.assertLess(build, meal_guard)
         self.assertLess(meal_guard, credentials)
@@ -155,6 +181,7 @@ class PublishingTests(unittest.TestCase):
             self.assertIn(isolation, steps[source_guard]['run'])
             self.assertIn(isolation, steps[target_guard]['run'])
             self.assertIn(isolation, steps[meal_guard]['run'])
+            self.assertIn(isolation, steps[recovery_guard]['run'])
         self.assertEqual(steps[build]['with']['push'], 'false')
         checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
         self.assertEqual(checkout['with']['ref'], '${{ github.sha }}')
