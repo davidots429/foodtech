@@ -33,7 +33,7 @@ def _sequence(value):
     return int(value)
 
 
-def _fingerprint(evidence):
+def audit_evidence_fingerprint(evidence):
     canonical = json.dumps(asdict(evidence), sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(b"foodtech:deletion-audit:dispatch:v1\x00" + canonical).hexdigest()
 
@@ -169,7 +169,7 @@ class DeletionAuditDispatcher:
                                              "#phase": "phase", "#evidence": "evidence", "#fingerprint": "fingerprint"},
                 "ExpressionAttributeValues": _attributes({
                     ":published": "PUBLISHED", ":pending": "PENDING", ":sequence": head.sequence,
-                    ":digest": head.digest, ":evidence": asdict(evidence), ":fingerprint": _fingerprint(evidence),
+                    ":digest": head.digest, ":evidence": asdict(evidence), ":fingerprint": audit_evidence_fingerprint(evidence),
                 }), "ReturnValuesOnConditionCheckFailure": "NONE",
             }},
         ])
@@ -182,7 +182,7 @@ class DeletionAuditDispatcher:
             raise AuditDispatchConflict("audit storage acknowledged an unexpected sequence")
         if not self._advance(previous, evidence, head):
             confirmed = self._event(evidence.deletion_receipt)
-            if confirmed != (_fingerprint(evidence), sequence, head):
+            if confirmed != (audit_evidence_fingerprint(evidence), sequence, head):
                 raise AuditDispatchRetry("audit cursor advanced during publication")
         return head
 
@@ -194,7 +194,7 @@ class DeletionAuditDispatcher:
         current = self._event(receipt)
         if current is not None:
             stored, sequence, head = current
-            if stored != (_fingerprint(evidence) if head is not None else evidence):
+            if stored != (audit_evidence_fingerprint(evidence) if head is not None else evidence):
                 raise AuditDispatchConflict("audit receipt already identifies different evidence")
             if head is not None:
                 return head

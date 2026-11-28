@@ -1,0 +1,114 @@
+import unittest
+from dataclasses import replace
+from datetime import datetime
+from uuid import uuid4
+
+import boto3
+from botocore.exceptions import ClientError
+from botocore.stub import Stubber
+
+from foodtech_business_api.deletion_audit_chain import DeletionAuditEvidence
+from foodtech_business_api.deletion_audit_dispatch import audit_evidence_fingerprint
+from foodtech_business_api.deletion_completion import CompletionPlan, DeletionCompletionConflict, DeletionCompletionStore
+
+
+class DeletionCompletionTests(unittest.TestCase):
+    def setUp(self):
+        self.client = boto3.client("dynamodb", region_name="ap-southeast-2", aws_access_key_id="synthetic",
+                                   aws_secret_access_key="synthetic")
+        self.calls = []
+        self.client.meta.events.register("before-parameter-build.dynamodb.TransactWriteItems",
+                                         lambda params, **_: self.calls.append(params["TransactItems"]))
+        evidence = DeletionAuditEvidence(str(uuid4()), "a" * 64, "2026-11-22T00:00:00Z",
+                                         "2026-11-29T00:00:00Z", "WITHDRAWAL_WORKER", "withdrawal-7d-v1")
+        completed = int(datetime.fromisoformat(evidence.completed_at).timestamp())
+        self.now = completed + 1
+        self.plan = CompletionPlan(str(uuid4()), 4, "2026-11-22T00:00:00+00:00", "b" * 64,
+                                   completed + 604800, completed + 604900, completed + 605000, evidence)
+        self.store = DeletionCompletionStore(self.client, account="123456789012", clock=lambda: self.now)
+
+    def failed_condition(self, stub):
+        stub.add_client_error("transact_write_items", service_error_code="TransactionCanceledException",
+                              http_status_code=400, modeled_fields={"CancellationReasons": [
+                                  {"Code": "ConditionalCheckFailed"}, {"Code": "None"}, {"Code": "None"},
+                              ]})
+
+    def test_atomic_proof_check_registry_completion_and_minimal_outbox(self):
+        with Stubber(self.client) as stub:
+            stub.add_response("transact_write_items", {})
+            self.assertTrue(self.store.finalize(self.plan))
+            stub.assert_no_pending_responses()
+        proof, registry, outbox = self.calls[0]
+        proof = proof["ConditionCheck"]
+        self.assertEqual(proof["Key"], {"pk": {"S": "COMPLETION_PROOF#" + self.plan.request_id},
+                                         "sk": {"S": "VERIFIED"}})
+        self.assertEqual(proof["ExpressionAttributeValues"][":scope"], {"S": "COMPLETE_ACCOUNT"})
+        self.assertEqual(proof["ExpressionAttributeValues"][":completed_at"], {"S": self.plan.audit.completed_at})
+        self.assertIn("registry_version = :version", proof["ConditionExpression"])
+        self.assertIn("proof_digest = :digest", proof["ConditionExpression"])
+        self.assertEqual(proof["ExpressionAttributeValues"][":receipt"], {"S": self.plan.audit.deletion_receipt})
+        self.assertIn("audit_event_id = :event", proof["ConditionExpression"])
+        update = registry["Update"]
+        self.assertIn("#status = :deleting AND #version = :expected", update["ConditionExpression"])
+        self.assertIn("attribute_not_exists(reconciliation_hold_until)", update["ConditionExpression"])
+        self.assertEqual(update["ExpressionAttributeValues"][":next"], {"N": "5"})
+        item = outbox["Put"]["Item"]
+        self.assertEqual(item["pk"], {"S": "OUTBOX#DELETION_AUDIT"})
+        self.assertNotIn(self.plan.request_id, repr(item))
+        self.assertNotIn("capsule_locator", repr(item))
+        self.assertEqual({next(iter(action.values()))["ReturnValuesOnConditionCheckFailure"]
+                          for action in self.calls[0]}, {"NONE"})
+
+    def test_missing_proof_or_stale_version_without_exact_match_is_rejected(self):
+        with Stubber(self.client) as stub:
+            self.failed_condition(stub)
+            stub.add_response("transact_get_items", {"Responses": [{}, {}]})
+            with self.assertRaises(DeletionCompletionConflict):
+                self.store.finalize(self.plan)
+            stub.assert_no_pending_responses()
+
+    def test_lost_response_is_idempotent_only_for_exact_outbox_and_tombstone(self):
+        completed = {**self.store._registry_key(self.plan), **self.store._encode(self.store._completed(self.plan))}
+        receipt = {**self.store._outbox_key(self.plan), **self.store._receipt(self.plan)}
+        with Stubber(self.client) as stub:
+            self.failed_condition(stub)
+            stub.add_response("transact_get_items", {"Responses": [{"Item": completed}, {"Item": receipt}]})
+            self.assertFalse(self.store.finalize(self.plan))
+            self.failed_condition(stub)
+            stub.add_response("transact_get_items", {"Responses": [
+                {"Item": completed}, {"Item": {**receipt, "state": {"S": "OTHER"}}},
+            ]})
+            with self.assertRaises(DeletionCompletionConflict):
+                self.store.finalize(self.plan)
+            stub.assert_no_pending_responses()
+
+    def test_retry_still_matches_after_audit_delivery_removes_the_pending_body(self):
+        completed = {**self.store._registry_key(self.plan), **self.store._encode(self.store._completed(self.plan))}
+        published = {**self.store._outbox_key(self.plan), **self.store._encode({
+            "state": "PUBLISHED", "fingerprint": audit_evidence_fingerprint(self.plan.audit),
+            "sequence": 1, "digest": "c" * 64,
+        })}
+        with Stubber(self.client) as stub:
+            self.failed_condition(stub)
+            stub.add_response("transact_get_items", {"Responses": [{"Item": completed}, {"Item": published}]})
+            self.assertFalse(self.store.finalize(self.plan))
+            stub.assert_no_pending_responses()
+
+    def test_operational_failure_is_not_reclassified_as_a_completed_retry(self):
+        with Stubber(self.client) as stub:
+            stub.add_client_error("transact_write_items", service_error_code="InternalServerError", http_status_code=500)
+            with self.assertRaises(ClientError):
+                self.store.finalize(self.plan)
+            stub.assert_no_pending_responses()
+
+    def test_invalid_request_or_retention_is_rejected_without_writes(self):
+        with Stubber(self.client) as stub:
+            for changed in ({"request_id": "wrong"}, {"requested_at": "2026-11-23T00:00:00Z"},
+                            {"reconcile_until": self.plan.expires_at + 1}, {"expires_at": True}):
+                with self.assertRaises(ValueError):
+                    replace(self.plan, **changed)
+            for time in (self.now - 100, self.plan.reconcile_until):
+                self.now = time
+                with self.assertRaisesRegex(ValueError, "reviewed retention"):
+                    self.store.finalize(self.plan)
+            stub.assert_no_pending_responses()
