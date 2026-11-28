@@ -582,7 +582,7 @@ async def external_preview(request: Request, body: ExternalPreviewRequest) -> di
 
 
 @router.post("/external/quotes/{quote_id}/confirm")
-async def external_confirm(request: Request, quote_id: str, body: ExternalConfirmRequest) -> dict:
+async def external_confirm(request: Request, quote_id: str, body: ExternalConfirmRequest) -> JSONResponse:
     session = await _session(request, "customer")
     _csrf(request, session)
     if len(quote_id) != 36:
@@ -591,10 +591,14 @@ async def external_confirm(request: Request, quote_id: str, body: ExternalConfir
     try:
         async with _client(ca, cert, key) as client:
             result = await client.post(f"{url}/internal/ai/external/quotes/{quote_id}/confirm",
-                                       json={"tenant_id": session.subject,
+                                       json={"tenant_id": session.subject, "auth_epoch": session.epoch,
                                              "notice_version": body.notice_version})
+            if result.status_code == 503 and result.json().get("detail") == "QUEUED_CONFIRMATION_UNAVAILABLE":
+                return JSONResponse({"retry_same_quote": True}, status_code=503,
+                                    headers={"Cache-Control": "no-store"})
             result.raise_for_status()
-            return result.json()
+            return JSONResponse(result.json(), status_code=result.status_code,
+                                headers={"Cache-Control": "no-store"})
     except (httpx.HTTPError, ValueError, OSError):
         raise HTTPException(502, "외부 실행 결과를 확인하지 못했습니다. 실행 상태를 조회해 주세요.") from None
 

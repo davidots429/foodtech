@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from uuid import UUID, uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -15,6 +16,7 @@ from .registry import DynamoRegistry, RegistryConflict
 from .service import GatewayService
 from .provider import LiteLLMProvider
 from .vault import DynamoCredentialVault
+from .claim_check_queue import ClaimConflict
 from .external_flow import ExternalFlow, ExternalFlowError, FIXTURE_PROMPT
 from .downgrade_flow import DowngradeFlow, DowngradeError
 from foodtech_contracts.recipe_execution_scope import recipe_execution_observation_payload, recipe_execution_status_payload
@@ -92,6 +94,7 @@ class ExternalPreview(StrictBody):
 
 class ExternalConfirm(StrictBody):
     tenant_id: str = Field(min_length=1, max_length=128)
+    auth_epoch: int | None = Field(default=None, strict=True, ge=0, lt=2**63)
     notice_version: str = Field(min_length=1, max_length=64)
 
 
@@ -414,6 +417,18 @@ async def external_confirm(request: Request, quote_id: str, body: ExternalConfir
     _internal(request)
     _external_enabled()
     service = _service(request)
+    intake = getattr(request.app.state, "external_claim_intake", None)
+    if intake is not None:
+        try:
+            result = await asyncio.to_thread(intake.confirm, registry=service.registry, tenant_id=body.tenant_id,
+                                            auth_epoch=body.auth_epoch, quote_id=quote_id,
+                                            notice_version=body.notice_version)
+        except ExternalFlowError as error:
+            raise HTTPException(409, error.code) from None
+        except (ClaimConflict, ClientError, BotoCoreError, ValueError, OSError):
+            raise HTTPException(503, "QUEUED_CONFIRMATION_UNAVAILABLE") from None
+        code = 202 if result["state"] in {"PENDING", "RESERVED"} else 200
+        return JSONResponse(result, status_code=code, headers={"Cache-Control": "no-store"})
     try:
         execution_id = ExternalFlow(service.registry).confirm(
             body.tenant_id, quote_id, body.notice_version)

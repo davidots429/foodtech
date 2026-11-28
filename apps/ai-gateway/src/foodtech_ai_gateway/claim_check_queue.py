@@ -34,14 +34,23 @@ class DynamoClaimStore:
     def _key(reference):
         return {'pk': f'CLAIM#{reference.job_id}', 'sk': 'META'}
 
+    def _item(self, claim):
+        reference = claim.reference
+        return {**self._key(reference), **asdict(reference), 'schema': '1', 'policy_version': claim.policy_version,
+                'encrypted_payload': claim.encrypted_payload, 'encrypted_dek': claim.encrypted_dek}
+
+    def initial_write(self, claim):
+        return {'Put': {'TableName': self.table_name, 'Item': self._encode(self._item(claim)),
+                        'ConditionExpression': 'attribute_not_exists(pk)',
+                        'ReturnValuesOnConditionCheckFailure': 'NONE'}}
+
     def stage(self, claim, *, tenant_id, auth_epoch, now):
         reference = claim.reference
         if type(auth_epoch) is not int or not 0 <= auth_epoch < 2**63:
             raise ClaimConflict('authenticated epoch required to stage AI claim')
         if type(now) is not int or not now < reference.expires_at <= now + MAX_RETENTION_SECONDS:
             raise ClaimConflict('AI claim retention window expired or invalid')
-        item = {**self._key(reference), **asdict(reference), 'schema': '1', 'policy_version': claim.policy_version,
-                'encrypted_payload': claim.encrypted_payload, 'encrypted_dek': claim.encrypted_dek}
+        item = self._item(claim)
         attributes = self._encode(item)
         # A retry can publish only the exact sealed record, under the same live account gate.
         names = {f'#a{index}': name for index, name in enumerate(item)}
@@ -72,11 +81,31 @@ class DynamoClaimStore:
                 raise ClaimConflict('AI claim or account state changed') from None
             raise
 
-    def execution_binding(self, reference):
-        item = self.client.get_item(TableName=self.registry.table_name,
-            Key=self._encode({'pk': f'EXEC#{reference.job_id}', 'sk': 'META'}), ConsistentRead=True,
+    def _execution_item(self, job_id):
+        return self.client.get_item(TableName=self.registry.table_name,
+            Key=self._encode({'pk': f'EXEC#{job_id}', 'sk': 'META'}), ConsistentRead=True,
             ProjectionExpression='tenant_id, claim_reference, claim_auth_epoch, #state',
             ExpressionAttributeNames={'#state': 'state'}).get('Item')
+
+    def confirmed_reference(self, job_id, *, tenant_id, auth_epoch):
+        item = self._execution_item(job_id)
+        if (not item or item.get('tenant_id') != {'S': tenant_id}
+                or item.get('claim_auth_epoch') != {'N': str(auth_epoch)}):
+            return None
+        try:
+            data = self.deserializer.deserialize(item['claim_reference'])
+            expiry = data['expires_at']
+            if not isinstance(expiry, Decimal) or not expiry.is_finite() or expiry != int(expiry):
+                raise ValueError
+            reference = ClaimReference(**{**data, 'expires_at': int(expiry)})
+            if reference.job_id != job_id:
+                raise ValueError
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ClaimConflict('invalid AI claim confirmation binding') from None
+        return reference
+
+    def execution_binding(self, reference):
+        item = self._execution_item(reference.job_id)
         if not item or item.get('claim_reference') != self._encode({'ref': asdict(reference)})['ref']:
             return None
         try:
@@ -89,6 +118,22 @@ class DynamoClaimStore:
         except (KeyError, TypeError, ValueError):
             raise ClaimConflict('invalid AI claim execution binding') from None
         return ClaimExecution(tenant, int(epoch), state)
+
+    def verify_publish(self, reference, *, tenant_id, auth_epoch):
+        try:
+            self.client.transact_write_items(TransactItems=[
+                self.registry._active_tenant_guard(tenant_id, expected_epoch=auth_epoch),
+                {'ConditionCheck': {'TableName': self.registry.table_name,
+                    'Key': self._encode({'pk': f'EXEC#{reference.job_id}', 'sk': 'META'}),
+                    'ConditionExpression': '#state = :pending AND tenant_id = :owner '
+                        'AND claim_reference = :reference AND claim_auth_epoch = :epoch',
+                    'ExpressionAttributeNames': {'#state': 'state'},
+                    'ExpressionAttributeValues': self._encode({':pending': 'PENDING', ':owner': tenant_id,
+                        ':reference': asdict(reference), ':epoch': auth_epoch}),
+                    'ReturnValuesOnConditionCheckFailure': 'NONE'}},
+            ])
+        except self.client.exceptions.TransactionCanceledException as error:
+            raise ClaimConflict('AI claim publish authorization changed') from error
 
     def record_expired(self, reference, *, now):
         binding = self.execution_binding(reference)
@@ -163,7 +208,10 @@ class ClaimCheckQueue:
 
     def enqueue(self, claim, *, tenant_id, auth_epoch):
         self.store.stage(claim, tenant_id=tenant_id, auth_epoch=auth_epoch, now=int(self.clock()))
-        self.sqs.send_message(QueueUrl=self.queue_url, MessageBody=claim.reference.queue_body())
+        self.publish_existing(claim.reference)
+
+    def publish_existing(self, reference):
+        self.sqs.send_message(QueueUrl=self.queue_url, MessageBody=reference.queue_body())
 
     def receive(self, *, wait_seconds=20):
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= 20:

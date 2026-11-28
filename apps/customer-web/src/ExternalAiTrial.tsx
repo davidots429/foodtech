@@ -15,8 +15,8 @@ type Quote = {
 type Outcome = {
   execution_id: string;
   state: string;
-  response_text: string | null;
-  error_code: string | null;
+  response_text?: string | null;
+  error_code?: string | null;
   actual_cost_usd?: string | null;
   settlement_status?: string | null;
 };
@@ -66,6 +66,12 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: JSON.stringify({ notice_version: quote.notice_version }),
       });
+      if (response.status === 503) {
+        const problem = await response.json().catch(() => null);
+        if (problem?.retry_same_quote === true) {
+          throw new Error("처리 요청을 전달하지 못했습니다. 같은 견적에서 다시 동의하고 실행하거나 상태를 조회해 주세요.");
+        }
+      }
       if (!response.ok) throw new Error("결과를 확인하지 못했습니다. 같은 견적을 다시 실행하지 말고 실행 상태를 조회해 주세요.");
       setOutcome(await response.json() as Outcome);
       setQuote(null);
@@ -88,7 +94,8 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
     } finally { active.current = false; setBusy(false); }
   }
 
-  const pendingOutcome = outcome?.state === "INDETERMINATE" || outcome?.state === "RESERVED";
+  const unsettledOutcome = outcome?.state === "INDETERMINATE" || outcome?.state === "RESERVED";
+  const queuedOutcome = outcome?.state === "PENDING";
 
   return <section aria-labelledby="external-ai-title">
     <h2 id="external-ai-title">외부 AI 합성 시험</h2>
@@ -111,8 +118,9 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
       {outcome.response_text && <p>{outcome.response_text}</p>}
       {outcome.error_code && <p>오류 코드: {outcome.error_code}</p>}
       {outcome.actual_cost_usd && <p>정산된 추정 비용: ${outcome.actual_cost_usd} USD</p>}
-      {pendingOutcome && <p>공급자 호출 또는 비용이 확정될 때까지 기존 실행의 상태를 조회해 주세요.</p>}
-      {pendingOutcome && !quote && <button type="button" className="secondary"
+      {queuedOutcome && <p>처리 대기 중입니다. 기존 실행의 상태를 조회해 주세요.</p>}
+      {unsettledOutcome && <p>공급자 호출 또는 비용이 확정될 때까지 기존 실행의 상태를 조회해 주세요.</p>}
+      {(queuedOutcome || unsettledOutcome) && !quote && <button type="button" className="secondary"
         onClick={() => checkStatus(outcome.execution_id)} disabled={busy}>실행 상태 조회</button>}
       {outcome.settlement_status === "REVIEW_REQUIRED" && <p role="alert">공급자 보고 비용이 예약액을 초과해 후속 호출이 중단되었습니다. 비용 대사가 필요합니다.</p>}
     </div>}
