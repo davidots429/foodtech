@@ -548,4 +548,6 @@ Capsule의 가명 digest만으로는 모든 UUID 소유권이 증명되지 않�
 
 `-c provisionDeletionAuditResumeTask=true -c deletionAuditMaintenanceImage=<maintenance-image@sha256:digest>`는 개발 재개 Task와 전용 이미지·로그 실행 역할을 합성한다. Audit 버킷 키 ARN을 파라미터로 지정한다. 운영자가 승인한 사설 Fargate Task에서 작업자가 예약된 명령 한 건을 120초 한도로 재개하고 건수만 출력한다. 새 삭제 완료 증적의 생성·발행 예약은 삭제 완료 처리 경로의 책임이다.
 
+신규 완료 증적을 전달할 때는 발행 역할과 Task 합성에 모두 `-c deletionAuditOutboxDelivery=true`를 지정하고, 역할의 `AuditOutboxTableKeyArn`에 삭제 진행 표의 저장 키 ARN을 입력한다. 사설 Task의 컨테이너 인수 `["--receipt", "<비가역 receipt>"]`로 완료 트랜잭션이 저장한 요청 한 건을 전달한다. 발행 역할은 지정 DynamoDB 엔드포인트를 통한 `OUTBOX#DELETION_AUDIT` 파티션의 단건 읽기·갱신만 추가로 허용한다. Task는 다른 진행 기록을 탐색하지 않으며, 같은 증적의 재호출은 기존 발행 결과를 확인한다. 인수 없이 실행하면 조정 표에 이미 예약된 명령을 재개한다.
+
 실행 검토에서 명시한 이미지가 새 작업자 모듈을 포함하는지 확인한다. 사설 서브넷에서는 지정 S3·DynamoDB Gateway Endpoint와 지역 STS, ECR 및 CloudWatch Logs 경로가 필요하다. Task 정의에는 네트워크·서비스·스케줄러가 포함되지 않는다. 기존 개발 네트워크의 `-c runtimeDeletionAuditMode=private-resume`를 지정하면 지정된 발행 역할의 DynamoDB 단일 파티션과 S3 감사 객체 접근을 기존 Gateway Endpoint 정책에 추가한다. ECR 이미지 계층 경계와 다른 작업자의 규칙은 그대로 적용된다.

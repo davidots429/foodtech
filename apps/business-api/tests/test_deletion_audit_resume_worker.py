@@ -83,3 +83,36 @@ class DeletionAuditResumeWorkerTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(worker.main(), 1)
         self.assertNotIn("synthetic-sensitive-detail", errors.getvalue())
+
+    def test_delivery_requires_enabled_receipt_and_never_resumes_another_command(self):
+        receipt = "c" * 64
+        enabled = {**self.env, "FOODTECH_DELETION_AUDIT_OUTBOX_ENABLED": "true"}
+        for env, value in ((self.env, receipt), (enabled, "bad-receipt")):
+            with patch.dict(os.environ, env, clear=True), patch.object(worker.boto3, "Session") as session:
+                with self.assertRaises(ValueError):
+                    worker.configured_resume(value)
+                session.assert_not_called()
+        with patch.dict(os.environ, enabled, clear=True), \
+                patch.object(worker.boto3, "Session", return_value=self.session), \
+                patch.object(worker, "DeletionAuditChain"), \
+                patch.object(worker, "DeletionAuditDispatcher") as dispatcher, \
+                patch.object(worker, "DeletionAuditOutbox") as outbox:
+            head = AuditChainHead(3, "a" * 64)
+            outbox.return_value.deliver.return_value = head
+            self.assertEqual(worker.configured_resume(receipt), head)
+        outbox.assert_called_once_with(self.clients["dynamodb"], account=self.account,
+                                       publisher=dispatcher.return_value)
+        outbox.return_value.deliver.assert_called_once_with(receipt)
+        dispatcher.return_value.resume_pending.assert_not_called()
+
+    def test_cli_delivers_only_the_supplied_receipt_and_never_prints_it(self):
+        receipt = "d" * 64
+        with patch.object(worker, "configured_resume", return_value=AuditChainHead(1, "a" * 64)) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(worker.main(["--receipt", receipt]), 0)
+        run.assert_called_once_with(receipt)
+        self.assertEqual(output.getvalue().strip(), '{"delivered": 1}')
+        with patch.object(worker, "configured_resume") as run, contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(worker.main(["--receipt", receipt, "extra"]), 1)
+        run.assert_not_called()
+        self.assertNotIn(receipt, errors.getvalue())

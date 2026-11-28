@@ -103,5 +103,44 @@ def verify(closed, enabled):
     ].get("Fn::GetAtt", [])[-1] == "Arn"
 
 
+def verify_outbox(baseline, enabled):
+    def load(folder):
+        return json.loads((folder / "FoodtechDeletionAuditPublisherAccess-dev.template.json").read_text())
+
+    original, delivery = load(baseline), load(enabled)
+    original_policy = resource(original["Resources"], "AWS::IAM::ManagedPolicy")["Properties"]
+    delivery_policy = resource(delivery["Resources"], "AWS::IAM::ManagedPolicy")["Properties"]
+    original_statements = original_policy["PolicyDocument"]["Statement"]
+    delivery_statements = delivery_policy["PolicyDocument"]["Statement"]
+    assert delivery_statements[:-2] == original_statements
+    assert len(delivery_statements) == len(original_statements) + 2
+    assert resource(original["Resources"], "AWS::IAM::Role") == resource(delivery["Resources"], "AWS::IAM::Role")
+    assert "AuditOutboxTableKeyArn" not in original["Parameters"]
+    assert delivery["Parameters"]["AuditOutboxTableKeyArn"]["AllowedPattern"] == \
+        original["Parameters"]["AuditDispatchKeyArn"]["AllowedPattern"]
+    access, key = delivery_statements[-2:]
+    assert access == {
+        "Sid": "DeliverExactAuditOutboxCommand", "Effect": "Allow",
+        "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"],
+        "Resource": "arn:aws:dynamodb:ap-southeast-2:123456789012:table/foodtech-deletion-progress-dev",
+        "Condition": {
+            "StringEquals": {"aws:RequestedRegion": "ap-southeast-2", "aws:SourceVpce": {"Ref": "AuditDynamoEndpointId"}},
+            "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["OUTBOX#DELETION_AUDIT"]},
+            "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:EnclosingOperation": "true"},
+            "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"},
+        },
+    }
+    assert key == {
+        "Sid": "UseAuditOutboxTableKeyViaDynamoDb", "Effect": "Allow", "Action": "kms:Decrypt",
+        "Resource": {"Ref": "AuditOutboxTableKeyArn"},
+        "Condition": {"StringEquals": {
+            "aws:RequestedRegion": "ap-southeast-2", "kms:ViaService": "dynamodb.ap-southeast-2.amazonaws.com",
+            "kms:EncryptionContext:aws:dynamodb:subscriberId": "123456789012",
+            "kms:EncryptionContext:aws:dynamodb:tableName": "foodtech-deletion-progress-dev",
+        }},
+    }
+
 if __name__ == "__main__":
     verify(Path(sys.argv[1]), Path(sys.argv[2]))
+    if len(sys.argv) == 4:
+        verify_outbox(Path(sys.argv[1]), Path(sys.argv[3]))
