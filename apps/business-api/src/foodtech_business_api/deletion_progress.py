@@ -43,9 +43,13 @@ class DeletionProgressStore:
             raise ValueError('invalid deletion progress scope') from None
         encode = self._encode
         response = self.client.transact_get_items(TransactItems=[
-            {'Get': {'TableName': self.auth_table, 'Key': encode({'pk': f'USER#{subject}'})}},
-            {'Get': {'TableName': self.registry_table, 'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'})}},
-            {'Get': {'TableName': self.progress_table, 'Key': encode({'pk': f'REQ#{request_id}', 'sk': f'DOMAIN#{domain}'})}},
+            {'Get': {'TableName': self.auth_table, 'Key': encode({'pk': f'USER#{subject}'}),
+                     'ProjectionExpression': 'suspended, deletion_lock_request'}},
+            {'Get': {'TableName': self.registry_table, 'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
+                     'ProjectionExpression': '#status', 'ExpressionAttributeNames': {'#status': 'status'}}},
+            {'Get': {'TableName': self.progress_table, 'Key': encode({'pk': f'REQ#{request_id}', 'sk': f'DOMAIN#{domain}'}),
+                     'ProjectionExpression': '#version, #state, encrypted_checkpoint',
+                     'ExpressionAttributeNames': {'#version': 'version', '#state': 'state'}}},
         ])
         try:
             entries = response['Responses']
@@ -112,16 +116,19 @@ class DeletionProgressStore:
             self.client.transact_write_items(TransactItems=[
                 {'ConditionCheck': {'TableName': self.auth_table, 'Key': encode({'pk': f'USER#{subject}'}),
                     'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
-                    'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
+                    'ExpressionAttributeValues': encode({':request': request_id, ':yes': True}),
+                    'ReturnValuesOnConditionCheckFailure': 'NONE'}},
                 {'ConditionCheck': {'TableName': self.registry_table,
                     'Key': encode({'pk': 'REGISTRY', 'sk': f'REQ#{request_id}'}),
                     'ConditionExpression': '#status = :active', 'ExpressionAttributeNames': {'#status': 'status'},
-                    'ExpressionAttributeValues': encode({':active': 'DELETING'})}},
+                    'ExpressionAttributeValues': encode({':active': 'DELETING'}),
+                    'ReturnValuesOnConditionCheckFailure': 'NONE'}},
                 {'Update': {'TableName': self.progress_table,
                     'Key': encode({'pk': f'REQ#{request_id}', 'sk': f'DOMAIN#{domain}'}),
                     'UpdateExpression': 'SET #version = :next, #state = :state, encrypted_checkpoint = :checkpoint',
                     'ConditionExpression': condition, 'ExpressionAttributeNames': {'#version': 'version', '#state': 'state'},
-                    'ExpressionAttributeValues': encode(values)}}])
+                    'ExpressionAttributeValues': encode(values),
+                    'ReturnValuesOnConditionCheckFailure': 'NONE'}}])
         except ClientError as exc:
             if exc.response.get('Error', {}).get('Code') == 'TransactionCanceledException' and any(
                     reason.get('Code') == 'ConditionalCheckFailed'
