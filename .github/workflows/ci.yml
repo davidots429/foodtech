@@ -200,6 +200,14 @@ jobs:
             exit 1
           fi
           grep -F 'event audit publishing requires an explicit S3 gateway endpoint' /tmp/foodtech-audit-publisher-no-endpoint.log
+      - name: Check the dedicated deletion audit receipt key
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          export CDK_DEFAULT_ACCOUNT=123456789012
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechDeletionAuditReceiptKey-dev --strict --no-lookups \
+            -c provisionDeletionAuditReceiptKey=true --output /tmp/foodtech-audit-receipt-key >/dev/null
+          python3 ../../tests/config/check_deletion_audit_receipt_key.py /tmp/foodtech-audit-receipt-key/FoodtechDeletionAuditReceiptKey-dev.template.json
       - name: Check manual deletion audit resume task
         working-directory: infra/cdk
         run: |
