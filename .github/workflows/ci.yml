@@ -41,6 +41,17 @@ jobs:
       - run: CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechPrivacyStorage-dev --strict -c provisionPrivacyStorage=true --output /tmp/foodtech-privacy-cdk
         working-directory: infra/cdk
       - run: python3 tests/config/check_privacy_storage.py /tmp/foodtech-privacy-cdk/FoodtechPrivacyStorage-dev.template.json
+      - name: Check isolated development billing storage
+        working-directory: infra/cdk
+        run: |
+          set -euo pipefail
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechBillingLedgerStorage-dev --strict --no-lookups -c provisionBillingLedgerStorage=true --output /tmp/foodtech-billing-ledger-cdk >/dev/null
+          python3 ../../tests/config/check_billing_ledger_storage.py /tmp/foodtech-billing-ledger-cdk/FoodtechBillingLedgerStorage-dev.template.json
+          if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' list -c stage=prod -c provisionBillingLedgerStorage=true --output /tmp/foodtech-billing-ledger-prod >/tmp/foodtech-billing-ledger-prod.log 2>&1; then
+            echo "Production ledger storage was accepted"
+            exit 1
+          fi
+          grep -F "billing ledger storage requires dev" /tmp/foodtech-billing-ledger-prod.log
       - name: Check immutable collection task images
         run: python3 tests/config/check_collection_image.py
       - name: Check manual maintenance publishing roles
