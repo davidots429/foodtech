@@ -72,7 +72,6 @@ Vault의 등록기·Gateway 기본 정책은 인증 표의 `USER#*` 조건 검�
 이 구성은 저장소 정의에 한정되며 아직 배포되지 않았다. 각 사용자에 대한 IAM/STS 신뢰 경계, Vault·Capsule 조회 및 Registry 암호화 전용 역할과 JIT 복호화 역할, Capsule 사용자별 DEK와 감사, Gateway Endpoint와 삭제·복원 절차는 제공하지 않는다. KMS 기본 키 정책은 계정 IAM 위임을 허용하므로 실제 권한 분리는 후속 정책 설계·실제 역할 검증이 필요하다. 합성 검사는 `CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechPrivacyStorage-dev --strict -c provisionPrivacyStorage=true --output /tmp/foodtech-privacy-cdk`를 `infra/cdk`에서 실행한 뒤 `python3 tests/config/check_privacy_storage.py /tmp/foodtech-privacy-cdk/FoodtechPrivacyStorage-dev.template.json`으로 확인한다. 배포 시 별도 비용과 삭제 보호·RETAIN 자원 정리가 필요하며, 합성 성공을 배포 승인이나 보안 검증으로 취급하지 않는다.
 
 개인정보 스택에는 삭제 진행 체크포인트용 별도 DynamoDB 테이블과 테이블 저장 암호화 키, 체크포인트 봉투 암호화용 별도 KMS 키도 정의한다. 테이블은 다른 개인정보 테이블과 같은 On-demand·7일 PITR·삭제 보호·RETAIN을 적용한다. 이 정의는 역할 부여나 실제 배포를 포함하지 않으며 진행 기록의 보존·복원 절차와 전용 역할 검증은 남아 있다.
-
 수집 격리 버킷은 `FoodtechMinimalDataFlow-dev`에 S3 관리형 암호화·공개 차단·TLS 강제·RETAIN으로 정의하고 `IngestionDlqBucketName`으로 출력한다. 이 정의는 아직 배포되지 않았다.
 
 수집 어댑터 Task 역할은 데이터 흐름 테이블의 조회·기록, `STREAM#` 파티션의 순서 복구 항목 삭제, Ordered FIFO 전송과 격리 버킷 `ingestion/` 객체 저장 권한을 갖도록 정의한다. CDK 합성과 합성 정책의 허용·거부 시뮬레이션만 확인했으며 아직 배포되지 않았다. 실제 ECS 실행 및 조직 정책 검증도 남았다.
