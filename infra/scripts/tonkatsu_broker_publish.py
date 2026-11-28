@@ -1,4 +1,4 @@
-"""Public metadata for manual main-only Tonkatsu image publishing."""
+"""Public metadata for manual main-only private image publishing."""
 import argparse
 import json
 import os
@@ -7,34 +7,40 @@ import re
 
 import maintenance_publish as common
 
-def workflow(service):
+def workload(service):
+    if service == "withdrawal":
+        return "withdrawal-gateway"
     if service not in ("broker", "gateway", "ollama"):
-        raise ValueError("unknown Tonkatsu publishing service")
-    return common.REPOSITORY + f"/.github/workflows/publish-tonkatsu-{service}-image.yml@refs/heads/main"
+        raise ValueError("unknown private publishing service")
+    return f"tonkatsu-{service}"
+
+
+def workflow(service):
+    return common.REPOSITORY + f"/.github/workflows/publish-{workload(service)}-image.yml@refs/heads/main"
 
 
 WORKFLOW = workflow("broker")
 
 
 def target(env, *, service="broker"):
-    workflow(service)
+    image_workload = workload(service)
     sha = common.context(env)
     if env.get("EXPECTED_SOURCE_SHA") != sha:
         raise ValueError("source commit differs from the reviewed commit")
-    role = re.fullmatch(rf'arn:aws:iam::([0-9]{{12}}):role/foodtech-tonkatsu-{service}-publish-dev', env.get('PUBLISH_ROLE_ARN', ''))
+    role = re.fullmatch(rf'arn:aws:iam::([0-9]{{12}}):role/foodtech-{image_workload}-publish-dev', env.get('PUBLISH_ROLE_ARN', ''))
     if not role or role[1] != env.get('PUBLISH_ACCOUNT_ID'):
-        raise ValueError('reviewed Tonkatsu publishing identity required')
+        raise ValueError('reviewed publishing identity required')
     registry = role[1] + '.dkr.ecr.ap-southeast-2.amazonaws.com'
-    name = f"foodtech/tonkatsu-{service}-dev"
+    name = "foodtech/ai-gateway" if service == "withdrawal" else f"foodtech/{image_workload}-dev"
     return {'account': role[1], 'registry': registry, 'repository_name': name,
-        'repository': registry + "/" + name, 'workload': f"tonkatsu-{service}",
+        'repository': registry + "/" + name, 'workload': image_workload,
         'tag': f'sha-{sha}-run-{env["GITHUB_RUN_ID"]}-{env["GITHUB_RUN_ATTEMPT"]}'}
 
 
 def manifest(env, digest, *, service="broker"):
     values = target(env, service=service)
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
-        raise ValueError('invalid Tonkatsu registry digest')
+        raise ValueError('invalid registry digest')
     return {'schema': 1, 'workload': values['workload'], 'source_sha': common.context(env),
         'image_uri': values['repository'] + '@' + digest, 'image_tag': values['tag'], 'digest': digest,
         'platform': 'linux/amd64', 'workflow_run_id': env['GITHUB_RUN_ID'], 'workflow_attempt': env['GITHUB_RUN_ATTEMPT']}
@@ -45,7 +51,7 @@ def verify_repository(env, document, *, service="broker"):
     values = target(env, service=service)
     repositories = document.get('repositories', [])
     if len(repositories) != 1:
-        raise ValueError('one reviewed Tonkatsu repository required')
+        raise ValueError('one reviewed repository required')
     repository = repositories[0]
     if repository.get('registryId') != values['account'] or \
             repository.get('repositoryName') != values['repository_name'] or \
@@ -54,14 +60,14 @@ def verify_repository(env, document, *, service="broker"):
             repository.get('imageTagMutability') != 'IMMUTABLE' or \
             repository.get('encryptionConfiguration', {}).get('encryptionType') != 'AES256' or \
             repository.get('imageScanningConfiguration', {}).get('scanOnPush') is not True:
-        raise ValueError('Tonkatsu destination settings differ from reviewed contract')
+        raise ValueError('destination settings differ from reviewed contract')
     return {'repository_verified': True}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['inspect', 'target', 'verify-repository', 'manifest'])
-    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama'], default='broker')
+    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal'], default='broker')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--input', type=Path)
     options = parser.parse_args()
