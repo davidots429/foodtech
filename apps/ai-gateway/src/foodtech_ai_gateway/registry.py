@@ -348,9 +348,10 @@ class DynamoRegistry:
                 not Decimal(version).is_finite() or not 1 <= version < 2**63 or version != int(version):
             raise ValueError('invalid execution version')
         state = item.get('state')
-        if not isinstance(state, str):
+        suppressed = item.get('result_suppressed', False)
+        if not isinstance(state, str) or type(suppressed) is not bool or (suppressed and state != "FAILED"):
             raise ValueError('invalid execution state')
-        return ExecutionSnapshot(self._execution_from_item(item), state, int(version))
+        return ExecutionSnapshot(self._execution_from_item(item), state, int(version), suppressed)
 
     def execution_state(self, execution_id: str) -> str | None:
         item = self._get("EXEC", execution_id)
@@ -375,8 +376,8 @@ class DynamoRegistry:
         if second != first:
             raise RegistryConflict('execution changed during status lookup')
         terminal = first.state in {'SUCCEEDED', 'FAILED'}
-        if (terminal and result is None) or (result is not None and
-                (not terminal or result.get('state') != first.state)):
+        if ((terminal and result is None and not first.result_suppressed)
+                or (result is not None and (first.result_suppressed or not terminal or result.get('state') != first.state))):
             raise RegistryConflict('execution result and state disagree')
         return first, result
 
@@ -746,8 +747,8 @@ class DynamoRegistry:
                expected_execution: Execution | None = None,
                recipe_source_guard: BoundRecipeSourceGuard | None = None,
                combi_source_guard: ReceivedCombiReads | None = None,
-               tonkatsu_source_guard: ReceivedTonkatsuReads | None = None) -> None:
-        """Persist result, settle cost and terminal state in one transaction."""
+               tonkatsu_source_guard: ReceivedTonkatsuReads | None = None) -> bool:
+        """Settle atomically. Return False when a blocked account's result was suppressed."""
         if succeeded != (response_text is not None) or (not succeeded and not error_code):
             raise ValueError("success requires a response; failure requires an error code")
         if response_text is not None and len(response_text.encode("utf-8")) > 16384:
@@ -804,7 +805,7 @@ class DynamoRegistry:
         overage = max(delta, Decimal("0"))
         settlement_status = "REVIEW_REQUIRED" if overage else "SETTLED"
         execution_key = _key("EXEC", execution_id)
-        changes = [{"Update": {"TableName": self.table_name, "Key": self._av(execution_key),
+        execution_update = {"Update": {"TableName": self.table_name, "Key": self._av(execution_key),
                     "UpdateExpression": "SET #s = :final, #v = #v + :one, actual_cost_usd = :actual, settlement_status = :settlement",
                     "ConditionExpression": "#s = :reserved AND #v = :v",
                     "ExpressionAttributeNames": {"#s": "state", "#v": "version"},
@@ -812,7 +813,8 @@ class DynamoRegistry:
                                                            ":reserved": "RESERVED", ":one": 1,
                                                            ":actual": actual_cost_usd,
                                                            ":settlement": settlement_status,
-                                                           ":v": self._read_versions[execution_key["pk"]]})}}]
+                                                           ":v": self._read_versions[execution_key["pk"]]})}}
+        changes = [execution_update]
         completed_at = datetime.now(timezone.utc)
         result = {"pk": execution_key["pk"], "sk": "RESULT",
                   "state": "SUCCEEDED" if succeeded else "FAILED",
@@ -825,6 +827,7 @@ class DynamoRegistry:
                   "response_text": response_text, "error_code": error_code}
         changes.append({"Put": {"TableName": self.table_name, "Item": self._av(result),
                                 "ConditionExpression": "attribute_not_exists(pk)"}})
+        accounting = []
         for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
                                   ("PROJECT", "GLOBAL")):
             key = _key("LIMIT", self._limit_id(scope, identifier))
@@ -841,13 +844,14 @@ class DynamoRegistry:
                 update = "SET remaining_usd = remaining_usd + :refund, #v = #v + :one"
             else:
                 update = "SET #v = #v + :one"
-            changes.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
+            accounting.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
                             "UpdateExpression": update,
                             "ConditionExpression": condition,
                             "ExpressionAttributeNames": {"#v": "version"},
                             "ExpressionAttributeValues": self._av(values)}})
-        changes.append({"Delete": {"TableName": self.table_name,
+        accounting.append({"Delete": {"TableName": self.table_name,
                                     "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"})}})
+        changes.extend(accounting)
         changes.extend(combi_checks)
         if fryer:
             changes[0], checks = self._fryer_transaction(stored_execution, tonkatsu_source_guard, changes[0],
@@ -861,8 +865,40 @@ class DynamoRegistry:
             if any(check['ConditionCheck']['TableName'] == self.table_name for check in checks):
                 raise ValueError('recipe source tables must differ from execution registry')
             changes.extend(checks)
+        unstructured = stored_execution.feature != Feature.RECIPE_CORRECTION
+        if unstructured:
+            changes.append(self._active_tenant_guard(tenant_id))
         try:
             token = _transaction_token(self.table_name, "finish", execution_id, changes)
             self.client.transact_write_items(TransactItems=changes, ClientRequestToken=token)
         except self.client.exceptions.TransactionCanceledException as error:
-            raise RegistryConflict("execution or limit changed during settlement") from error
+            reasons = getattr(error, "response", {}).get("CancellationReasons") or []
+            if (not unstructured or len(reasons) != len(changes) or reasons[-1].get("Code") != "ConditionalCheckFailed"
+                    or any(reason.get("Code") != "None" for reason in reasons[:-1])):
+                raise RegistryConflict("execution or limit changed during settlement") from error
+            self._settle_blocked_call(execution_id, tenant_id, execution_update, accounting, overage)
+            return False
+        return True
+
+    def _settle_blocked_call(self, execution_id, tenant_id, execution_update, accounting, overage):
+        # Release the active marker and keep cost metadata without writing a RESULT row.
+        # Recheck the blocked state in this transaction. A generic conflict or a
+        # changed account cannot authorize closing the previously rejected result.
+        update = execution_update["Update"]
+        values = {**update["ExpressionAttributeValues"],
+                  **self._av({":final": "FAILED", ":overage": overage, ":suppressed": True})}
+        blocked = "suspended = :yes OR attribute_exists(deletion_lock_request)"
+        if self.require_principal:
+            blocked = "attribute_not_exists(pk) OR " + blocked
+        actions = [{"Update": {**update, "ExpressionAttributeValues": values,
+            "UpdateExpression": update["UpdateExpression"] + ", unreconciled_usd = :overage, result_suppressed = :suppressed"}},
+            *accounting,
+            {"ConditionCheck": {"TableName": self.auth_table, "Key": self._av({"pk": f"USER#{tenant_id}"}),
+                "ConditionExpression": blocked,
+                "ExpressionAttributeValues": self._av({":yes": True}),
+                "ReturnValuesOnConditionCheckFailure": "NONE"}}]
+        token = _transaction_token(self.table_name, "finish-blocked", execution_id, actions)
+        try:
+            self.client.transact_write_items(TransactItems=actions, ClientRequestToken=token)
+        except self.client.exceptions.TransactionCanceledException as error:
+            raise RegistryConflict("execution or account changed during blocked settlement") from error

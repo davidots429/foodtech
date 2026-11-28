@@ -26,7 +26,12 @@ class ConditionalCheckFailedException(ValueError):
 
 
 class TransactionCanceledException(Exception):
-    pass
+    @classmethod
+    def failed_condition(cls, failed_index, size):
+        error = cls()
+        error.response = {"CancellationReasons": [
+            {"Code": "ConditionalCheckFailed" if index == failed_index else "None"} for index in range(size)]}
+        return error
 
 
 class MemoryTable:
@@ -84,7 +89,7 @@ class AtomicClient:
         updates = []
         puts = []
         deletes = []
-        for action in TransactItems:
+        for index, action in enumerate(TransactItems):
             if "Delete" in action:
                 deletes.append(self._decode(action["Delete"]["Key"]))
                 continue
@@ -98,13 +103,20 @@ class AtomicClient:
             key = self._decode(spec["Key"])
             if spec.get("TableName") == "auth-test":
                 state = self.auth_states.get(key["pk"], {})
+                blocked = state.get("suspended") is True or "deletion_lock_request" in state
+                if "suspended = :yes" in spec["ConditionExpression"]:
+                    missing_is_blocked = ("attribute_not_exists(pk)" in spec["ConditionExpression"]
+                                          and key["pk"] not in self.auth_states)
+                    if not blocked and not missing_is_blocked:
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                    continue
                 if 'attribute_exists(pk)' in spec['ConditionExpression']:
                     epoch = state.get('epoch')
                     if key['pk'] not in self.auth_states or isinstance(epoch, bool) or \
                             not isinstance(epoch, (int, Decimal)) or not 0 <= epoch < 2**63:
-                        raise TransactionCanceledException()
-                if state.get("suspended") or "deletion_lock_request" in state:
-                    raise TransactionCanceledException()
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                if blocked:
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 expected = self._decode(spec['ExpressionAttributeValues']).get(':expected_epoch')
                 if expected is not None and state.get('epoch') != expected:
                     raise TransactionCanceledException()
@@ -154,6 +166,9 @@ class AtomicClient:
                 else:
                     item["actual_cost_usd"] = values[":actual"]
                     item["settlement_status"] = values[":settlement"]
+                    if ":overage" in values:
+                        item["unreconciled_usd"] = values[":overage"]
+                        item["result_suppressed"] = values[":suppressed"]
             elif key["pk"].startswith("QUOTE#"):
                 item["state"] = values[":used"]
             else:
@@ -504,6 +519,37 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(self.registry.budget("tenant-a", "ollama").project_remaining_usd,
                          Decimal("0"))
 
+    def test_late_block_after_cost_race_keeps_execution_reserved_for_reconciliation(self):
+        self.assertTrue(self.service.prepare(Caller("business-api", "tenant-a"), "run-1").allowed)
+        project = self.resource.table.items[("LIMIT#2026-11#PROJECT#GLOBAL", "META")]
+
+        def change_before_settlement():
+            self.client.auth_states["USER#tenant-a"]["suspended"] = True
+            project["version"] += 1
+
+        self.client.before_commit = change_before_settlement
+        calls_before = len(self.client.calls)
+        with self.assertRaises(RegistryConflict):
+            self.registry.finish("run-1", succeeded=True, actual_cost_usd=Decimal("0.1"),
+                                 response_text="synthetic ignored response")
+        self.assertEqual(len(self.client.calls), calls_before + 1)
+        self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.resource.table.items)
+
+    def test_local_response_after_lock_is_not_returned(self):
+        class ModelClient:
+            async def generate(_self, model_id, prompt):
+                self.assertEqual((model_id, prompt), ("local-model", "synthetic prompt"))
+                self.client.auth_states["USER#tenant-a"]["deletion_lock_request"] = "synthetic-lock"
+                return OllamaResult("synthetic local response", 1, 2)
+
+        result = asyncio.run(self.service.execute_local(Caller("business-api", "tenant-a"),
+                                                        "run-1", "synthetic prompt", ModelClient()))
+        self.assertEqual((result.state, result.error_code, result.response_text), ("FAILED", "ACCOUNT_UNAVAILABLE", None))
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertEqual(self.registry.budget("tenant-a", "ollama").project_remaining_usd, Decimal("1"))
+
     def test_tenant_mismatch_cannot_consume_budget(self):
         self.assertEqual(self.service.prepare(Caller("business-api", "tenant-b"), "run-1").code,
                          "EXECUTION_NOT_FOUND")
@@ -626,8 +672,10 @@ class RegistryTests(unittest.TestCase):
         self.client.auth_states = {'USER#tenant-a': {'epoch': 0}}
         self.assertTrue(self.service.prepare(Caller('business-api', 'tenant-a'), 'run-1').allowed)
         self.client.auth_states.clear()
-        self.registry.finish('run-1', succeeded=False, actual_cost_usd=Decimal('0'), error_code='SYNTHETIC_FAILURE')
+        self.assertFalse(self.registry.finish('run-1', succeeded=False, actual_cost_usd=Decimal('0'),
+                                             error_code='SYNTHETIC_FAILURE'))
         self.assertEqual(self.registry.execution_state('run-1'), 'FAILED')
+        self.assertIsNone(self.registry.execution_result('run-1'))
         self.assertNotIn(('ACTIVE#tenant-a', 'EXEC#run-1'), self.resource.table.items)
 
     def test_locked_tenant_cannot_create_execution_quote_or_new_limit(self):
@@ -656,9 +704,10 @@ class RegistryTests(unittest.TestCase):
         marker = ('ACTIVE#tenant-a', 'EXEC#run-1')
         self.assertIn(marker, self.resource.table.items)
         self.client.auth_states = {'USER#tenant-a': {'deletion_lock_request': 'synthetic'}}
-        self.registry.finish('run-1', succeeded=True, actual_cost_usd=Decimal('0.1'), response_text='synthetic')
+        self.assertFalse(self.registry.finish('run-1', succeeded=True, actual_cost_usd=Decimal('0.1'), response_text='synthetic'))
         self.assertNotIn(marker, self.resource.table.items)
-        self.assertEqual(self.registry.execution_state('run-1'), 'SUCCEEDED')
+        self.assertEqual(self.registry.execution_state('run-1'), 'FAILED')
+        self.assertIsNone(self.registry.execution_result('run-1'))
 
     def test_active_marker_remains_if_settlement_fails(self):
         self.assertTrue(self.service.prepare(Caller('business-api', 'tenant-a'), 'run-1').allowed)

@@ -375,6 +375,16 @@ class GatewayService:
             return ExecutionOutcome(execution_id, "FAILED", error_code=code)
         return ExecutionOutcome(execution_id, "DENIED", error_code=code)
 
+    def _finish_unstructured(self, execution_id: str, *, actual_cost_usd: Decimal,
+                             response_text: str | None = None, error_code: str | None = None) -> ExecutionOutcome:
+        succeeded = response_text is not None
+        published = self.registry.finish(execution_id, succeeded=succeeded, actual_cost_usd=actual_cost_usd,
+                                         response_text=response_text, error_code=error_code)
+        if published is False:
+            return ExecutionOutcome(execution_id, "FAILED", error_code="ACCOUNT_UNAVAILABLE")
+        return ExecutionOutcome(execution_id, "SUCCEEDED" if succeeded else "FAILED",
+                                response_text=response_text, error_code=error_code)
+
     async def execute_local(self, caller: Caller, execution_id: str, prompt: str | None,
                             ollama: OllamaClient, *, messages: list[dict] | None = None) -> ExecutionOutcome:
         execution = self.registry.execution(execution_id)
@@ -392,17 +402,11 @@ class GatewayService:
             result = (await ollama.chat(decision.model_id, messages) if messages is not None
                       else await ollama.generate(decision.model_id, prompt))
         except OllamaFailure as error:
-            self.registry.finish(execution_id, succeeded=False,
-                                 actual_cost_usd=Decimal("0"), error_code=error.code)
-            return ExecutionOutcome(execution_id, "FAILED", error_code=error.code)
+            return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"), error_code=error.code)
         except Exception:
-            self.registry.finish(execution_id, succeeded=False,
-                                 actual_cost_usd=Decimal("0"),
-                                 error_code="OLLAMA_UNEXPECTED_ERROR")
-            return ExecutionOutcome(execution_id, "FAILED", error_code="OLLAMA_UNEXPECTED_ERROR")
-        self.registry.finish(execution_id, succeeded=True,
-                             actual_cost_usd=Decimal("0"), response_text=result.text)
-        return ExecutionOutcome(execution_id, "SUCCEEDED", response_text=result.text)
+            return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"),
+                                             error_code="OLLAMA_UNEXPECTED_ERROR")
+        return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"), response_text=result.text)
 
     async def execute_external(self, caller: Caller, execution_id: str,
                                prompt: str) -> ExecutionOutcome:
@@ -441,20 +445,12 @@ class GatewayService:
         except (VaultFailure, ProviderFailure) as error:
             # A provider can have charged for a failed response. Keep the
             # reservation until billing reconciliation rather than refunding it.
-            self.registry.finish(execution_id, succeeded=False,
-                                 actual_cost_usd=execution.estimated_cost_usd,
-                                 error_code=error.code)
-            return ExecutionOutcome(execution_id, "FAILED", error_code=error.code)
+            return self._finish_unstructured(execution_id, actual_cost_usd=execution.estimated_cost_usd,
+                                             error_code=error.code)
         except Exception:
-            self.registry.finish(execution_id, succeeded=False,
-                                 actual_cost_usd=execution.estimated_cost_usd,
-                                 error_code="EXTERNAL_EXECUTION_FAILED")
-            return ExecutionOutcome(execution_id, "FAILED",
-                                    error_code="EXTERNAL_EXECUTION_FAILED")
+            return self._finish_unstructured(execution_id, actual_cost_usd=execution.estimated_cost_usd,
+                                             error_code="EXTERNAL_EXECUTION_FAILED")
         finally:
             if secret is not None:
                 secret[:] = b"\x00" * len(secret)
-        self.registry.finish(execution_id, succeeded=True,
-                             actual_cost_usd=result.actual_cost_usd,
-                             response_text=result.text)
-        return ExecutionOutcome(execution_id, "SUCCEEDED", response_text=result.text)
+        return self._finish_unstructured(execution_id, actual_cost_usd=result.actual_cost_usd, response_text=result.text)
