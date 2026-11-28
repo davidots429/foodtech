@@ -6,7 +6,7 @@ from decimal import Decimal
 from boto3.dynamodb.types import Binary, TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from .claim_check import ClaimReference, EncryptedClaim, MAX_RETENTION_SECONDS
+from .claim_check import ClaimReference, EncryptedClaim, MAX_RETENTION_SECONDS, expiry_bucket
 
 
 class ClaimConflict(Exception):
@@ -37,7 +37,8 @@ class DynamoClaimStore:
     def _item(self, claim):
         reference = claim.reference
         return {**self._key(reference), **asdict(reference), 'schema': '1', 'policy_version': claim.policy_version,
-                'encrypted_payload': claim.encrypted_payload, 'encrypted_dek': claim.encrypted_dek}
+                'encrypted_payload': claim.encrypted_payload, 'encrypted_dek': claim.encrypted_dek,
+                'expiry_bucket': expiry_bucket(reference.job_id)}
 
     def initial_write(self, claim):
         return {'Put': {'TableName': self.table_name, 'Item': self._encode(self._item(claim)),
@@ -92,6 +93,17 @@ class DynamoClaimStore:
         if (not item or item.get('tenant_id') != {'S': tenant_id}
                 or item.get('claim_auth_epoch') != {'N': str(auth_epoch)}):
             return None
+        return self._stored_reference(item, job_id)
+
+    def expired_pending_reference(self, job_id, *, tenant_id, now):
+        item = self._execution_item(job_id)
+        if (not item or item.get('tenant_id') != {'S': tenant_id}
+                or item.get('state') != {'S': 'PENDING'} or 'claim_reference' not in item):
+            return None
+        reference = self._stored_reference(item, job_id)
+        return reference if reference.expires_at <= now else None
+
+    def _stored_reference(self, item, job_id):
         try:
             data = self.deserializer.deserialize(item['claim_reference'])
             expiry = data['expires_at']
@@ -186,17 +198,27 @@ class DynamoClaimStore:
             raise ClaimConflict('AI claim does not match reference') from None
 
     def purge(self, reference):
-        try:
-            self.client.delete_item(TableName=self.table_name, Key=self._encode(self._key(reference)),
-                ConditionExpression='attribute_not_exists(pk) OR (attempt_id = :attempt AND tenant_pseudonym = :tenant '
-                                    'AND expires_at = :expires)',
-                ExpressionAttributeValues=self._encode({':attempt': reference.attempt_id,
-                    ':tenant': reference.tenant_pseudonym, ':expires': reference.expires_at}),
-                ReturnValues='NONE', ReturnValuesOnConditionCheckFailure='NONE')
-        except ClientError as error:
-            if error.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
-                raise ClaimConflict('AI claim changed before deletion') from None
-            raise
+        purge_claim(self.client, self.table_name, reference)
+
+
+def purge_claim(client, table_name, reference, *, expires_before=None):
+    serializer = TypeSerializer()
+    values = {':attempt': reference.attempt_id, ':tenant': reference.tenant_pseudonym,
+              ':expires': reference.expires_at}
+    condition = 'attempt_id = :attempt AND tenant_pseudonym = :tenant AND expires_at = :expires'
+    if expires_before is not None:
+        values[':cutoff'] = expires_before
+        condition += ' AND expires_at <= :cutoff'
+    try:
+        client.delete_item(TableName=table_name,
+            Key={'pk': {'S': f'CLAIM#{reference.job_id}'}, 'sk': {'S': 'META'}},
+            ConditionExpression=f'attribute_not_exists(pk) OR ({condition})',
+            ExpressionAttributeValues={name: serializer.serialize(value) for name, value in values.items()},
+            ReturnValues='NONE', ReturnValuesOnConditionCheckFailure='NONE')
+    except ClientError as error:
+        if error.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+            raise ClaimConflict('AI claim changed before deletion') from None
+        raise
 
 
 class ClaimCheckQueue:

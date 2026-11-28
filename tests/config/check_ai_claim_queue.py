@@ -33,6 +33,11 @@ def verify(template):
     assert table['TimeToLiveSpecification'] == {'AttributeName': 'expires_at', 'Enabled': True}
     assert table['PointInTimeRecoverySpecification'] == {'PointInTimeRecoveryEnabled': False}
     assert table['SSESpecification'] == {'SSEEnabled': True}
+    index, = table['GlobalSecondaryIndexes']
+    assert index['IndexName'] == 'claim-expiry'
+    assert index['KeySchema'] == [{'AttributeName': 'expiry_bucket', 'KeyType': 'HASH'},
+                                  {'AttributeName': 'expires_at', 'KeyType': 'RANGE'}]
+    assert index['Projection'] == {'ProjectionType': 'INCLUDE', 'NonKeyAttributes': ['attempt_id', 'tenant_pseudonym']}
     keys = {name: resource for name, resource in resources.items() if resource['Type'] == 'AWS::KMS::Key'}
     outputs = template['Outputs']
     envelope_id, envelope_attr = outputs['ClaimEnvelopeKeyArn']['Value']['Fn::GetAtt']

@@ -16,6 +16,11 @@ SUITE = Algorithm.AES_256_GCM_HKDF_SHA512_COMMIT_KEY_ECDSA_P384
 MAX_PAYLOAD_BYTES = 32768
 MAX_ENVELOPE_BYTES = 65536
 MAX_RETENTION_SECONDS = 300
+EXPIRY_BUCKETS = tuple(f"EXPIRY#{index}" for index in range(8))
+
+
+def expiry_bucket(job_id: str) -> str:
+    return EXPIRY_BUCKETS[int(job_id[-1], 16) % len(EXPIRY_BUCKETS)]
 
 
 def _unique_json_object(pairs):

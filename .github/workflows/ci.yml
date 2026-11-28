@@ -331,6 +331,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimQueue-dev --strict --no-lookups -c provisionAiClaimQueue=true --output /tmp/foodtech-ai-claim-queue-cdk > /dev/null
           python3 ../../tests/config/check_ai_claim_queue.py /tmp/foodtech-ai-claim-queue-cdk/FoodtechAiClaimQueue-dev.template.json
+      - name: Check bounded AI Claim Check expiry sweep task
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimSweepTask-dev --strict --no-lookups -c provisionAiClaimSweepTask=true --output /tmp/foodtech-ai-claim-sweep-cdk > /dev/null
+          python3 ../../tests/config/check_ai_claim_sweep_task.py /tmp/foodtech-ai-claim-sweep-cdk/FoodtechAiClaimSweepTask-dev.template.json 123456789012
       - name: Check manual AI Claim Check worker task
         working-directory: infra/cdk
         run: |

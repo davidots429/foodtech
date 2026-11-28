@@ -123,6 +123,22 @@ class ClaimStoreTests(unittest.TestCase):
         self.assertEqual(result['Item']['actual_cost_usd'], {'N': '0'})
 
 
+    def test_status_can_reconcile_expired_bound_execution_without_a_claim_read(self):
+        self.store.stage(self.claim, tenant_id='alice', auth_epoch=5, now=1000)
+        actions = self.client.transact_write_items.call_args.kwargs['TransactItems']
+        fields = actions[1]['Update']['ExpressionAttributeValues']
+        self.client.get_item.return_value = {'Item': {
+            'tenant_id': {'S': 'alice'}, 'state': {'S': 'PENDING'},
+            'claim_reference': fields[':reference'], 'claim_auth_epoch': fields[':epoch'],
+        }}
+        self.assertIsNone(self.store.expired_pending_reference(self.claim.reference.job_id, tenant_id='foreign', now=1050))
+        self.assertIsNone(self.store.expired_pending_reference(self.claim.reference.job_id, tenant_id='alice', now=1049))
+        self.assertEqual(self.store.expired_pending_reference(
+            self.claim.reference.job_id, tenant_id='alice', now=1050), self.claim.reference)
+        self.assertEqual(self.client.get_item.call_args.kwargs['TableName'], 'registry')
+        self.assertEqual(actions[2]['Put']['Item']['expiry_bucket']['S'][:7], 'EXPIRY#')
+
+
 class ClaimQueueTests(unittest.TestCase):
     def setUp(self):
         self.store, self.sqs, self.cipher, self.clock = Mock(), Mock(), Mock(), Mock(return_value=1000)

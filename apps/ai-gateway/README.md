@@ -214,3 +214,5 @@ Native TLS가 CA/클라이언트 인증서를 검증한 뒤 H11 연결 프로토
 Worker는 별도 실행 역할의 Task에서 `FOODTECH_SERVICE=ai-claim-worker`, `FOODTECH_AI_CLAIM_WORKER_ENABLED=true`, `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`로 시작한다. 공통 Claim Check 설정과 인증·실행·자격증명 Vault 설정을 사용한다. 한 번 실행하여 최대 한 메시지를 처리하며, 빈 큐에서는 정상 종료한다. 재시도가 필요한 메시지는 큐에서 확인 처리하지 않고 오류 코드로 종료한다. 수동 시험과 상시 실행을 위한 AWS Task 및 실행 권한은 별도 정의에서 관리한다.
 
 `provisionAiClaimIntakeTask=true`는 기존 Gateway와 별도로 견적 생성·확인·상태 조회만 노출하는 개발용 mTLS Task 정의를 추가한다. `claimIntakeTlsSecretArn`으로 전용 TLS 자료를 지정한다. 업무 API에서 `FOODTECH_EXTERNAL_GATEWAY_ENABLED=true`와 외부 Gateway URL·서버 leaf·클라이언트 인증서·키 경로를 지정하면 외부 AI 경로만 해당 접수기로 보낸다. 연결이 실패하면 동기 경로로 재전송하지 않는다.
+
+Queue 전달이 누락된 항목은 만료 시각 인덱스를 조회하는 개발용 `FoodtechAiClaimSweepTask-dev`를 수동 실행해 정리한다. 인덱스에는 메타데이터만 투영하며 Task는 한 번에 버킷별 최대 25건을 읽어, 동일 시도·가명·만료 시각이 유지된 항목만 조건부 삭제한다. 견적을 확정한 사용자의 상태 조회는 payload가 이미 지워진 경우에도 동일한 실행 참조와 인증 epoch를 확인해 `EXPIRED_RETRY_REQUIRED`를 기록한다. 새 인덱스가 없는 기존 항목의 보조 정리는 DynamoDB TTL을 사용한다.

@@ -451,9 +451,15 @@ async def execution_status(request: Request, execution_id: str, tenant_id: str) 
     _internal(request)
     service = _service(request)
     try:
+        build_intake = getattr(request.app.state, "external_claim_intake_factory", None)
+        if build_intake is not None:
+            intake = build_intake(service.registry)
+            await asyncio.to_thread(intake.reconcile_expiry, tenant_id=tenant_id, execution_id=execution_id)
         snapshot = await asyncio.to_thread(service.registry.execution_status_snapshot, execution_id, tenant_id)
-    except RegistryConflict:
+    except (RegistryConflict, ClaimConflict):
         raise HTTPException(409, "EXECUTION_STATUS_CHANGED") from None
+    except (ClientError, BotoCoreError, ValueError, OSError):
+        raise HTTPException(503, "EXECUTION_STATUS_UNAVAILABLE") from None
     if snapshot is None:
         raise HTTPException(404, "EXECUTION_NOT_FOUND")
     execution, result = snapshot
