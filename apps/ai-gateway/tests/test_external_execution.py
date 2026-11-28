@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from uuid import uuid4
 
 from foodtech_ai_gateway.policy import Caller, Consent, Credential, Execution, Feature, Model, Tier
 from foodtech_ai_gateway.provider import ProviderFailure, ProviderResult
@@ -160,7 +161,7 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_outbound_authorization_can_be_claimed_only_once(self):
         execution = self.registry.execution("run-1")
-        self.assertTrue(self.service.prepare(self.caller, "run-1").allowed)
+        self.assertTrue(self.service.prepare(self.caller, "run-1", track_external_dispatch=True).allowed)
         self.registry.authorize_external_dispatch(execution, "openai")
         self.assertTrue(self.registry.resource.table.items[
             ("ACTIVE#tenant-a", "EXEC#run-1")]["external_dispatch_authorized"])
@@ -170,6 +171,54 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.registry.finish("run-1", succeeded=False, actual_cost_usd=Decimal("0"),
                 error_code="EXTERNAL_DISPATCH_REJECTED", expected_execution=execution, require_unclaimed_dispatch=True)
         self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+
+    def _lock_withdrawal(self):
+        request_id = str(uuid4())
+        self.registry.client.auth_states["USER#tenant-a"].update(suspended=True, deletion_lock_request=request_id)
+        row = {"status": "DELETING", "request_id": request_id}
+        self.registry.client.deletion_requests["REQ#" + request_id] = row
+        return {"subject": "tenant-a", "request_id": request_id, "deletion_registry_table": "deletion-registry-test"}, row
+
+    def test_withdrawal_recovers_reservation_abandoned_before_dispatch(self):
+        self.assertTrue(self.service.prepare(self.caller, "run-1", track_external_dispatch=True).allowed)
+        scope, _ = self._lock_withdrawal()
+        self.registry.reconcile_unstarted_external("run-1", **scope)
+        self.assertEqual(self.registry.execution_state("run-1"), "FAILED")
+        self.assertIsNone(self.registry.execution_result("run-1"))
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("1"))
+        self.assertNotIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
+
+    def test_withdrawal_keeps_an_old_reservation_without_the_dispatch_protocol(self):
+        self.assertTrue(self.service.prepare(self.caller, "run-1").allowed)
+        scope, _ = self._lock_withdrawal()
+        with self.assertRaises(ValueError):
+            self.registry.reconcile_unstarted_external("run-1", **scope)
+        self.assertIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
+
+    def test_withdrawal_never_refunds_an_authorized_dispatch(self):
+        execution = self.registry.execution("run-1")
+        self.assertTrue(self.service.prepare(self.caller, "run-1", track_external_dispatch=True).allowed)
+        self.registry.authorize_external_dispatch(execution, "openai")
+        scope, _ = self._lock_withdrawal()
+        # A recreated active pointer without its old contents is not proof
+        # that the existing execution was never authorized for dispatch.
+        del self.registry.resource.table.items[("ACTIVE#tenant-a", "EXEC#run-1")]["external_dispatch_authorized"]
+        with self.assertRaises(RegistryConflict):
+            self.registry.reconcile_unstarted_external("run-1", **scope)
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
+        self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+
+    def test_recovery_checks_the_request_hold_and_original_period(self):
+        self.assertTrue(self.service.prepare(self.caller, "run-1", track_external_dispatch=True).allowed)
+        scope, entry = self._lock_withdrawal()
+        entry["reconciliation_hold_until"] = 1000
+        with self.assertRaises(RegistryConflict):
+            self.registry.reconcile_unstarted_external("run-1", **scope)
+        del entry["reconciliation_hold_until"]
+        self.registry.period = "2026-12"
+        with self.assertRaisesRegex(RegistryConflict, "different accounting period"):
+            self.registry.reconcile_unstarted_external("run-1", **scope)
+        self.assertIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
 
     async def test_dispatch_confirmation_loss_retains_reservation_without_sending(self):
         original = self.registry.authorize_external_dispatch

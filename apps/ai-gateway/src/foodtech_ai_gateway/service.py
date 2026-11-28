@@ -54,7 +54,8 @@ class GatewayService:
         self.recipe_source_guard = recipe_source_guard
 
     def prepare(self, caller: Caller, execution_id: str, *, local_recipe: bool = False,
-                disallow_recipe: bool = False, combi_source_guard: ReceivedCombiReads | None = None) -> Decision:
+                disallow_recipe: bool = False, combi_source_guard: ReceivedCombiReads | None = None,
+                track_external_dispatch: bool = False) -> Decision:
         # The caller supplies no model, credential, consent or cost fields.
         self.registry.begin_request()
         decision = self.policy.authorize(caller, execution_id)
@@ -76,8 +77,12 @@ class GatewayService:
         if self.registry.snapshot_versions() != authorized_versions:
             return Decision(False, "EXECUTION_CONFLICT_OR_LIMIT_EXCEEDED")
         try:
-            self.registry.reserve(execution, model.provider, **(
-                {"combi_source_guard": combi_source_guard} if combi_source_guard is not None else {}))
+            options = {}
+            if combi_source_guard is not None:
+                options["combi_source_guard"] = combi_source_guard
+            if track_external_dispatch:
+                options["track_external_dispatch"] = True
+            self.registry.reserve(execution, model.provider, **options)
         except RegistryConflict:
             return Decision(False, "EXECUTION_CONFLICT_OR_LIMIT_EXCEEDED")
         return decision
@@ -431,7 +436,7 @@ class GatewayService:
         model = self.registry.model(execution.model_id)
         if not model or model.local or not execution.credential_id:
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_MODEL_REQUIRED")
-        decision = self.prepare(caller, execution_id, disallow_recipe=True)
+        decision = self.prepare(caller, execution_id, disallow_recipe=True, track_external_dispatch=True)
         if not decision.allowed:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
         secret: bytearray | None = None
