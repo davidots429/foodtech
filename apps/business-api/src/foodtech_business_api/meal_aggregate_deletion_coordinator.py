@@ -1,6 +1,6 @@
 """Resumable meal aggregate cleanup; verification is not account deletion.
 
-No writer-fencing proof is connected yet, so this coordinator cannot mutate.
+Mutations require separately verified writer fencing.
 """
 import json
 
@@ -8,17 +8,20 @@ from .meal_aggregate_group_deletion import clean_one_meal_aggregate_group
 
 
 class MealAggregateDeletionCoordinator:
-    @staticmethod
-    def _writer_quiescence_proven():
-        return False
+    def _writer_quiescence_proven(self, *, subject, request_id):
+        return self.writer_fence is not None and self.writer_fence.held(subject=subject, request_id=request_id)
 
-    def __init__(self, *, inventory, worker, residual):
+    def __init__(self, *, inventory, worker, residual, writer_fence=None):
         if worker.inventory is not inventory or residual.source_table is not inventory.source_table or \
                 residual.progress_store is not inventory.progress_store or residual.cipher is not inventory.cipher or \
                 getattr(residual, 'DOMAIN', None) != 'MEAL_AGGREGATE_RESIDUAL':
             raise ValueError('meal aggregate deletion dependencies do not match')
         self.inventory, self.worker, self.residual = inventory, worker, residual
         self.store, self.cipher = inventory.progress_store, inventory.cipher
+
+        if writer_fence is not None and writer_fence.store is not self.store:
+            raise ValueError('deletion writer fence storage mismatch')
+        self.writer_fence = writer_fence
 
     def step(self, *, subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -38,7 +41,7 @@ class MealAggregateDeletionCoordinator:
                     type(version) is not int or version < 1 or \
                     item['state'] != ('VERIFYING' if state['phase'] == 'VERIFYING' else 'IN_PROGRESS'):
                 raise ValueError('invalid meal aggregate deletion checkpoint')
-        if not self._writer_quiescence_proven():
+        if not self._writer_quiescence_proven(subject=subject, request_id=request_id):
             return {'phase': 'QUIESCENCE', 'writer_quiescence_required': True}
         phase = state['phase']
         if phase == 'VERIFYING':

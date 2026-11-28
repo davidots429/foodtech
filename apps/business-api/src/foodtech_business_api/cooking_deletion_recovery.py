@@ -8,12 +8,10 @@ import json
 
 
 class CookingDeletionRecovery:
-    @staticmethod
-    def _writer_quiescence_proven():
-        # No deployed writer-fencing evidence is available to this coordinator yet.
-        return False
+    def _writer_quiescence_proven(self, *, subject, request_id):
+        return self.writer_fence is not None and self.writer_fence.held(subject=subject, request_id=request_id)
 
-    def __init__(self, *, profile, job, meal, aggregate, progress_store, cipher):
+    def __init__(self, *, profile, job, meal, aggregate, progress_store, cipher, writer_fence=None):
         for recovery in (profile, job, meal, aggregate):
             coordinator = recovery.coordinator
             if coordinator.store is not progress_store or coordinator.cipher is not cipher or \
@@ -22,6 +20,10 @@ class CookingDeletionRecovery:
                 raise ValueError('cooking deletion recovery dependencies do not match')
         self.profile, self.job, self.meal, self.aggregate = profile, job, meal, aggregate
         self.store, self.cipher = progress_store, cipher
+
+        if writer_fence is not None and writer_fence.store is not progress_store:
+            raise ValueError('deletion writer fence storage mismatch')
+        self.writer_fence = writer_fence
 
     def step(self, *, authenticated_subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -45,7 +47,7 @@ class CookingDeletionRecovery:
                     phase = 'AGGREGATES'
             except (KeyError, TypeError, ValueError, UnicodeError):
                 raise ValueError('invalid cooking deletion checkpoint') from None
-        if not self._writer_quiescence_proven():
+        if not self._writer_quiescence_proven(subject=authenticated_subject, request_id=request_id):
             return {'phase': 'QUIESCENCE', 'writer_quiescence_required': True}
         if phase == 'VERIFYING':
             return {'phase': 'VERIFYING'}

@@ -7,17 +7,19 @@ import json
 
 
 class TierDeletionCoordinator:
-    @staticmethod
-    def _writer_quiescence_proven():
-        # No deployed legacy-writer fencing evidence is connected yet.
-        return False
+    def _writer_quiescence_proven(self, *, subject, request_id):
+        return self.writer_fence is not None and self.writer_fence.held(subject=subject, request_id=request_id)
 
-    def __init__(self, *, capture, worker):
+    def __init__(self, *, capture, worker, writer_fence=None):
         if worker.index_capture is not capture or worker.tier_store is not capture.tier_store or \
                 worker.progress_store is not capture.progress_store or worker.cipher is not capture.cipher:
             raise ValueError('tier deletion dependencies do not match')
         self.capture,self.worker=capture,worker
         self.progress,self.cipher=capture.progress_store,capture.cipher
+
+        if writer_fence is not None and writer_fence.store is not self.progress:
+            raise ValueError('deletion writer fence storage mismatch')
+        self.writer_fence = writer_fence
 
     def step(self, *, subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:raise ValueError('invalid tier deletion limit')
@@ -37,7 +39,7 @@ class TierDeletionCoordinator:
                     type(version) is not int or version < 1 or \
                     item['state'] != ('VERIFYING' if state['phase']=='VERIFYING' else 'IN_PROGRESS'):
                 raise ValueError('invalid tier coordinator checkpoint')
-        if not self._writer_quiescence_proven():
+        if not self._writer_quiescence_proven(subject=subject, request_id=request_id):
             return {'phase':'QUIESCENCE','writer_quiescence_required':True}
         if state['phase']=='VERIFYING':return {'phase':'VERIFYING'}
         if state['phase']=='CAPTURE':
@@ -78,7 +80,7 @@ class TierDeletionCoordinator:
                 state['phase']!='VERIFYING' or type(state['index']) is not int or type(state['total']) is not int or \
                 not 0 <= index < state['total'] < 10**12 or state['index']!=state['total']:
             raise ValueError('invalid tier verification checkpoint')
-        if not self._writer_quiescence_proven():
+        if not self._writer_quiescence_proven(subject=subject, request_id=request_id):
             return {'phase':'QUIESCENCE','writer_quiescence_required':True}
         result=self.capture.observe_and_record(subject=subject,request_id=request_id,index=index)
         observation=result.get('observation')
