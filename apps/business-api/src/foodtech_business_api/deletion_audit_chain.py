@@ -39,11 +39,39 @@ def _canonical_uuid(value, *, require_random=False):
         return False
 
 
+
+def _receipt_message(request_id: str) -> bytes:
+    if not _canonical_uuid(request_id):
+        raise ValueError("valid deletion request required")
+    return b"foodtech:deletion-audit:v1\x00" + request_id.encode("ascii")
+
+
 def deletion_audit_receipt(request_id: str, *, receipt_key: bytes) -> str:
     """Derive a receipt under a dedicated audit key, never the storage or identity key."""
-    if not _canonical_uuid(request_id) or not isinstance(receipt_key, bytes) or len(receipt_key) < 32:
-        raise ValueError("valid deletion request and dedicated audit key required")
-    return hmac.digest(receipt_key, b"foodtech:deletion-audit:v1\x00" + request_id.encode("ascii"), "sha256").hex()
+    if not isinstance(receipt_key, bytes) or len(receipt_key) < 32:
+        raise ValueError("dedicated audit key required")
+    return hmac.digest(receipt_key, _receipt_message(request_id), "sha256").hex()
+
+
+class KmsDeletionAuditReceipt:
+    """Use the fixed receipt HMAC key through the approved KMS client."""
+
+    def __init__(self, client, *, account: str, key_arn: str):
+        if (not isinstance(account, str) or not re.fullmatch(r"[0-9]{12}", account)
+                or not isinstance(key_arn, str) or not re.fullmatch(
+                    rf"arn:aws:kms:ap-southeast-2:{account}:key/[a-f0-9]{{8}}(?:-[a-f0-9]{{4}}){{3}}-[a-f0-9]{{12}}",
+                    key_arn)):
+            raise ValueError("explicit same-account deletion receipt key ARN required")
+        self.client, self.key_arn = client, key_arn
+
+    def __call__(self, request_id: str) -> str:
+        message = _receipt_message(request_id)
+        response = self.client.generate_mac(KeyId=self.key_arn, MacAlgorithm="HMAC_SHA_256", Message=message)
+        mac = response.get("Mac")
+        if (response.get("KeyId") != self.key_arn or response.get("MacAlgorithm") != "HMAC_SHA_256"
+                or not isinstance(mac, bytes) or len(mac) != 32):
+            raise ValueError("invalid deletion audit receipt response")
+        return mac.hex()
 
 
 def _utc(value: str) -> str:

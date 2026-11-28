@@ -15,6 +15,7 @@ from foodtech_business_api.deletion_audit_chain import (
     AuditChainHead,
     DeletionAuditChain,
     DeletionAuditEvidence,
+    KmsDeletionAuditReceipt,
     _record,
     deletion_audit_receipt,
 )
@@ -153,3 +154,37 @@ class DeletionAuditChainTest(unittest.TestCase):
         self.assertNotEqual(self.first.deletion_receipt, deletion_audit_receipt(self.request, receipt_key=b"b" * 32))
         with self.assertRaises(ValueError):
             deletion_audit_receipt(self.request, receipt_key=b"short")
+
+
+class KmsDeletionAuditReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.account = "123456789012"
+        self.key = f"arn:aws:kms:ap-southeast-2:{self.account}:key/11111111-1111-4111-8111-111111111111"
+        self.request = str(uuid4())
+        self.client = boto3.client("kms", region_name="ap-southeast-2", aws_access_key_id="synthetic",
+                                   aws_secret_access_key="synthetic")
+        self.signer = KmsDeletionAuditReceipt(self.client, account=self.account, key_arn=self.key)
+        self.args = {"KeyId": self.key, "MacAlgorithm": "HMAC_SHA_256",
+                     "Message": b"foodtech:deletion-audit:v1\x00" + self.request.encode("ascii")}
+
+    def test_fixed_key_preserves_existing_receipt_and_request_domain(self):
+        expected = deletion_audit_receipt(self.request, receipt_key=b"k" * 32)
+        with Stubber(self.client) as stub:
+            stub.add_response("generate_mac", {"KeyId": self.key, "MacAlgorithm": "HMAC_SHA_256",
+                                              "Mac": bytes.fromhex(expected)}, self.args)
+            self.assertEqual(self.signer(self.request), expected)
+            stub.assert_no_pending_responses()
+
+    def test_mismatched_key_algorithm_or_mac_length_cannot_issue_receipt(self):
+        base = {"KeyId": self.key, "MacAlgorithm": "HMAC_SHA_256", "Mac": b"x" * 32}
+        with Stubber(self.client) as stub:
+            for change in ({"KeyId": self.key.replace(self.account, "000000000000")},
+                           {"MacAlgorithm": "HMAC_SHA_384"}, {"Mac": b"x" * 31}):
+                stub.add_response("generate_mac", base | change, self.args)
+                with self.assertRaisesRegex(ValueError, "invalid deletion audit receipt response"):
+                    self.signer(self.request)
+            with self.assertRaises(ValueError):
+                self.signer("invalid-request")
+            stub.assert_no_pending_responses()
+        with self.assertRaises(ValueError):
+            KmsDeletionAuditReceipt(self.client, account=self.account, key_arn="alias/audit")

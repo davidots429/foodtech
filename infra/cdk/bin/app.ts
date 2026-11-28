@@ -24,6 +24,7 @@ import { PromptObjectIndexStack } from "./prompt-object-index.js";
 import { PromptStorageStack } from "./prompt-storage.js";
 import { EventAuditStorageStack } from "./event-audit-storage.js";
 import { DeletionAuditPublisherAccessStack } from "./deletion-audit-publisher-access.js";
+import { DeletionAuditReceiptKeyStack } from "./deletion-audit-receipt-key.js";
 import { DeletionAuditResumeTaskStack } from "./deletion-audit-resume-task.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
@@ -163,6 +164,14 @@ if (app.node.tryGetContext("provisionDeletionAuditPublisherAccess") === "true") 
   );
   Tags.of(publisher).add("Project", "foodtech");
   Tags.of(publisher).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionDeletionAuditReceiptKey") === "true") {
+  const receiptKey = new DeletionAuditReceiptKeyStack(
+    app, `FoodtechDeletionAuditReceiptKey-${stage}`, { env, terminationProtection: true }, stage,
+  );
+  Tags.of(receiptKey).add("Project", "foodtech");
+  Tags.of(receiptKey).add("Environment", stage);
 }
 
 if (app.node.tryGetContext("provisionDeletionAuditResumeTask") === "true") {
