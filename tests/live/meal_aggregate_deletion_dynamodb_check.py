@@ -32,7 +32,7 @@ def main():
     other_pk = f'SCOPE#USER#{other}#MEAL_AGGREGATE#{group}'
     reg_key = {'pk': 'REGISTRY', 'sk': f'REQ#{request}'}
     entries = [(auth, {'pk': f'USER#{subject}', 'suspended': True, 'deletion_lock_request': request}),
-               (registry, {**reg_key, 'status': 'DELETING'}),
+               (registry, {**reg_key, 'request_id': request, 'status': 'DELETING'}),
                (source, {'pk': group_pk, 'sk': f'RESULT#{first}', 'group_id': group, 'result_id': first}),
                (source, {'pk': group_pk, 'sk': f'RESULT#{second}', 'group_id': group, 'result_id': second}),
                (source, {'pk': index_pk, 'sk': f'GROUP#{group}', 'group_id': group}),

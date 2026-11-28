@@ -30,7 +30,7 @@ def main():
         auth.put_item(Item={**auth_key, 'suspended': True, 'deletion_lock_request': request_id},
                       ConditionExpression='attribute_not_exists(pk)')
         created_auth = True
-        registry.put_item(Item={**registry_key, 'status': 'DELETING'}, ConditionExpression='attribute_not_exists(pk)')
+        registry.put_item(Item={**registry_key, 'request_id': request_id, 'status': 'DELETING'}, ConditionExpression='attribute_not_exists(pk)')
         created_registry = True
         assert store.load_checkpoint(cipher=cipher, **scope) is None
         assert store.save_checkpoint(cipher=cipher, **scope, expected_version=0, state='IN_PROGRESS',

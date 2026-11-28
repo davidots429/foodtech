@@ -36,7 +36,7 @@ other_pk = f'SCOPE#USER#{other_subject}#COMBI_MEAL#{meal}'
 listing_pk = f'SCOPE#USER#{subject}#COMBI_MEALS'
 entries = [
     (auth, {'pk': f'USER#{subject}', 'suspended': True, 'deletion_lock_request': request}),
-    (registry, {'pk': 'REGISTRY', 'sk': f'REQ#{request}', 'status': 'DELETING'}),
+    (registry, {'pk': 'REGISTRY', 'sk': f'REQ#{request}', 'request_id': request, 'status': 'DELETING'}),
     (source, {'pk': meal_pk, 'sk': 'META', 'meal_batch_id': meal, 'version': 1,
               'source': {'device_id': 'synthetic'}}),
     (source, {'pk': meal_pk, 'sk': 'EVENT#1'}),

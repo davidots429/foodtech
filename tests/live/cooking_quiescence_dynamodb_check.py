@@ -29,7 +29,7 @@ def main():
     created = []
     try:
         for table, item in ((auth, {**auth_key, 'suspended': True, 'deletion_lock_request': request}),
-                            (registry, {**registry_key, 'status': 'DELETING'}),
+                            (registry, {**registry_key, 'request_id': request, 'status': 'DELETING'}),
                             (source, {**sentinel_key, 'provenance': 'SYNTHETIC'})):
             table.put_item(Item=item, ConditionExpression=Attr('pk').not_exists())
             created.append((table, {key: item[key] for key in ('pk', 'sk') if key in item}))

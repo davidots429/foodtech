@@ -25,7 +25,7 @@ created=[]
 if progress.query(KeyConditionExpression=boto3.dynamodb.conditions.Key('pk').eq(f'REQ#{q}'),ConsistentRead=True)['Items']:
  raise RuntimeError('synthetic progress key already exists')
 try:
- for table,item in [(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(reg,{**rk,'status':'DELETING'})]+[(src,{**k,'profile_id':'p','profile_version':('v1' if i%2==0 else 'v2')}) for i,k in enumerate(keys)]+[(src,{**orphan,'profile_id':'orphan','profile_version':'v1'})]:
+ for table,item in [(auth,{**ak,'suspended':True,'deletion_lock_request':q}),(reg,{**rk,'request_id':q,'status':'DELETING'})]+[(src,{**k,'profile_id':'p','profile_version':('v1' if i%2==0 else 'v2')}) for i,k in enumerate(keys)]+[(src,{**orphan,'profile_id':'orphan','profile_version':'v1'})]:
   table.put_item(Item=item,ConditionExpression='attribute_not_exists(pk)'); created.append((table,{k:item[k] for k in ('pk','sk') if k in item}))
  store=DeletionProgressStore(auth_table=auth.name,registry_table=reg.name,progress_table=progress.name,client=s.client('dynamodb'))
  cipher=DeletionCheckpointCipher(key,'dev',source_table_arn=src.table_arn,kms_client=s.client('kms'))

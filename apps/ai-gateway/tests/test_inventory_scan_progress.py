@@ -30,7 +30,9 @@ class Table:
 class Client:
     def __init__(self, table):
         self.table, self.decoder, self.fail = table, TypeDeserializer(), False
+        self.request_guard = None
     def transact_write_items(self, *, TransactItems):
+        self.request_guard = TransactItems[1]['ConditionCheck']
         if self.fail: raise RuntimeError('conflict')
         op = TransactItems[-1]
         if 'Put' in op:
@@ -73,6 +75,22 @@ class InventoryProgressTests(unittest.TestCase):
                 self.store.run_page(job_id=self.job, subject='owner', request_id=self.request,
                                     source_table=self.source, limit=1)
         self.assertEqual(self.table.item['version'], 1)
+
+    def test_progress_creation_and_update_require_unheld_request(self):
+        def check_guard():
+            guard = self.client.request_guard
+            self.assertEqual(guard['TableName'], 'deletion-registry')
+            self.assertEqual(guard['ExpressionAttributeValues'][':request'], {'S': self.request})
+            self.assertIn('request_id = :request', guard['ConditionExpression'])
+            self.assertIn('attribute_not_exists(reconciliation_hold_until)', guard['ConditionExpression'])
+            self.assertEqual(guard['ReturnValuesOnConditionCheckFailure'], 'NONE')
+
+        check_guard()
+        with patch('foodtech_ai_gateway.inventory_scan_progress.reconcile_reserved_page',
+                   return_value=InventoryPage((), None, 0)):
+            self.store.run_page(job_id=self.job, subject='owner', request_id=self.request,
+                                source_table=self.source, limit=1)
+        check_guard()
 
     def test_cipher_context_binds_request_and_source(self):
         cipher = object.__new__(InventoryCheckpointCipher); cipher.environment = 'dev'
