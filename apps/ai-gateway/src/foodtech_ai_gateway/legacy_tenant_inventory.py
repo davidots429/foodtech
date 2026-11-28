@@ -25,6 +25,41 @@ class VaultLocation:
     tenant_pseudonym: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class RegistryDeletionFence:
+    progress_table: str
+    registry_version: int
+    policy_version: str
+    verification_digest: str
+
+    def __post_init__(self):
+        if (not isinstance(self.progress_table, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{3,255}', self.progress_table)
+                or type(self.registry_version) is not int or not 1 <= self.registry_version < 2**63
+                or not isinstance(self.policy_version, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', self.policy_version)
+                or not isinstance(self.verification_digest, str) or not re.fullmatch(r'[a-f0-9]{64}', self.verification_digest)):
+            raise ValueError('invalid AI registry deletion fence')
+
+    def checks(self, *, registry_table, other_tables, request_id, encode):
+        if self.progress_table in (registry_table, *other_tables):
+            raise ValueError('AI deletion fence requires an independent progress table')
+        registry = _deletion_request_check(registry_table, request_id, encode)
+        registry_check = registry['ConditionCheck']
+        registry_check['ConditionExpression'] += ' AND #version = :version AND policy_version = :policy'
+        registry_check['ExpressionAttributeNames']['#version'] = 'version'
+        versions = {':version': self.registry_version, ':policy': self.policy_version}
+        registry_check['ExpressionAttributeValues'].update(encode(versions))
+        fence = {'ConditionCheck': {
+            'TableName': self.progress_table,
+            'Key': encode({'pk': f'DELETION_ATTESTATION#WRITER_FENCE#{request_id}', 'sk': 'VERIFIED'}),
+            'ConditionExpression': '#state = :held AND registry_version = :version '
+                                   'AND policy_version = :policy AND verification_digest = :digest',
+            'ExpressionAttributeNames': {'#state': 'state'},
+            'ExpressionAttributeValues': encode({**versions, ':held': 'HELD', ':digest': self.verification_digest}),
+            'ReturnValuesOnConditionCheckFailure': 'NONE',
+        }}
+        return [registry, fence]
+
+
 class CredentialDeletionConflict(Exception):
     pass
 
@@ -299,7 +334,7 @@ def observe_active_markers(table, client, *, auth_table: str, deletion_registry_
 
 
 def delete_registry_key(table, client, *, auth_table: str, deletion_registry_table: str, tenant: str, request_id: str,
-                        partition: str, sk: str) -> None:
+                        partition: str, sk: str, fence: RegistryDeletionFence | None = None) -> None:
     """Delete a noncredential registry key under the exact deletion lock.
 
     The trusted caller must enforce complete discovery and quiesce older
@@ -333,10 +368,13 @@ def delete_registry_key(table, client, *, auth_table: str, deletion_registry_tab
     serializer = TypeSerializer()
     def encode(values):
         return {name: serializer.serialize(value) for name, value in values.items()}
+    registry_checks = (fence.checks(registry_table=deletion_registry_table, other_tables=(auth_table, table_name),
+                                    request_id=request_id, encode=encode) if fence
+                       else [_deletion_request_check(deletion_registry_table, request_id, encode)])
     operations = [{'ConditionCheck': {'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
         'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
         'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
-        _deletion_request_check(deletion_registry_table, request_id, encode)]
+        *registry_checks]
     if execution:
         operations.append({'ConditionCheck': {'TableName': table_name,
             'Key': encode({'pk': f'ACTIVE#{tenant}', 'sk': partition}),
@@ -370,7 +408,8 @@ def delete_registry_key(table, client, *, auth_table: str, deletion_registry_tab
 
 
 def delete_registry_partition_page(table, client, *, auth_table: str, deletion_registry_table: str, tenant: str, request_id: str,
-                                   partition: str, limit: int, cursor: str | None = None) -> dict:
+                                   partition: str, limit: int, cursor: str | None = None,
+                                   fence: RegistryDeletionFence | None = None) -> dict:
     """Remove a bounded page of child keys, then remove META after a final check.
 
     Progress is returned only after the whole page succeeds. The caller must
@@ -382,17 +421,18 @@ def delete_registry_partition_page(table, client, *, auth_table: str, deletion_r
     for sk in page['keys']:
         if sk != 'META':
             delete_registry_key(table, client, auth_table=auth_table, deletion_registry_table=deletion_registry_table, tenant=tenant, request_id=request_id,
-                                partition=partition, sk=sk)
+                                partition=partition, sk=sk, fence=fence)
             removed += 1
     if page['next_cursor'] is None:
         delete_registry_key(table, client, auth_table=auth_table, deletion_registry_table=deletion_registry_table, tenant=tenant, request_id=request_id,
-                            partition=partition, sk='META')
+                            partition=partition, sk='META', fence=fence)
         return {'deleted_children': removed, 'next_cursor': None, 'partition_removed': True}
     return {'deleted_children': removed, 'next_cursor': page['next_cursor'], 'partition_removed': False}
 
 
 def delete_credential_pair(client, *, auth_table: str, registry_table: str, vault_table: str, deletion_registry_table: str,
-                           tenant: str, request_id: str, location: VaultLocation) -> None:
+                           tenant: str, request_id: str, location: VaultLocation,
+                           fence: RegistryDeletionFence | None = None) -> None:
     """Delete matched metadata and vault entry under the exact deletion lock.
 
     The caller must authenticate the request and obtain the location from a
@@ -419,12 +459,15 @@ def delete_credential_pair(client, *, auth_table: str, registry_table: str, vaul
     serializer = TypeSerializer()
     def encode(values):
         return {name: serializer.serialize(value) for name, value in values.items()}
+    registry_checks = (fence.checks(registry_table=deletion_registry_table, other_tables=(auth_table, registry_table, vault_table),
+                                    request_id=request_id, encode=encode) if fence
+                       else [_deletion_request_check(deletion_registry_table, request_id, encode)])
     try:
         client.transact_write_items(TransactItems=[
             {'ConditionCheck': {'TableName': auth_table, 'Key': encode({'pk': f'USER#{tenant}'}),
                                 'ConditionExpression': 'deletion_lock_request = :request AND suspended = :yes',
                                 'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
-            _deletion_request_check(deletion_registry_table, request_id, encode),
+            *registry_checks,
             {'Delete': {'TableName': registry_table, 'Key': encode(key),
                         'ConditionExpression': 'attribute_not_exists(pk) OR (tenant_id = :tenant AND credential_id = :id AND tenant_pseudonym = :pseudonym AND vault_ref = :vault)',
                         'ExpressionAttributeValues': encode({':tenant': tenant, ':id': credential_id,

@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from foodtech_ai_gateway.legacy_tenant_inventory import (ActiveReconciliationConflict, RegistryDeletionConflict, VaultLocation,
+from foodtech_ai_gateway.legacy_tenant_inventory import (ActiveReconciliationConflict, RegistryDeletionConflict, RegistryDeletionFence, VaultLocation,
                                                          delete_credential_pair,
                                                          delete_registry_key, delete_registry_partition_page, ensure_reserved_marker,
                                                          InventoryPage, list_partition_keys, observe_active_markers, reconcile_reserved_page, resolve_credential_vault,
@@ -196,6 +196,31 @@ class TenantInventoryTests(unittest.TestCase):
             self.assertEqual(ensure.call_count, 2)
         for call in client.transact_write_items.call_args_list:
             self.assert_deletion_request_guard(call.kwargs['TransactItems'], request)
+
+    def test_delete_checks_the_same_fence_in_the_transaction(self):
+        table, client, request = Mock(), Mock(), str(uuid4())
+        table.name = 'registry'
+        table.query.return_value = {'Items': [{'pk': 'EXEC#run', 'sk': 'META'}]}
+        fence = RegistryDeletionFence('progress', 3, 'withdrawal-7d-v1', 'a' * 64)
+        scope = dict(auth_table='auth', deletion_registry_table='deletion', tenant='alice',
+                     request_id=request, fence=fence)
+        delete_registry_key(table, client, **scope, partition='EXEC#run', sk='META')
+        phase = client.transact_write_items.call_args.kwargs['TransactItems']
+        self.assertIn('Delete', phase[-1])
+        delete_credential_pair(client, **scope, registry_table='registry', vault_table='vault',
+                               location=VaultLocation({'pk': 'CREDENTIAL#key1', 'sk': 'META'}, 'pseudo'))
+        pair = client.transact_write_items.call_args.kwargs['TransactItems']
+        self.assertEqual([next(iter(op)) for op in pair], ['ConditionCheck'] * 3 + ['Delete'] * 2)
+        for transaction in (phase, pair):
+            registry = transaction[1]['ConditionCheck']
+            self.assertIn('#version = :version AND policy_version = :policy', registry['ConditionExpression'])
+            self.assertIn('attribute_not_exists(reconciliation_hold_until)', registry['ConditionExpression'])
+            held = transaction[2]['ConditionCheck']
+            self.assertEqual(held['Key']['pk'], {'S': f'DELETION_ATTESTATION#WRITER_FENCE#{request}'})
+            self.assertEqual(held['ExpressionAttributeValues'], {
+                ':held': {'S': 'HELD'}, ':version': {'N': '3'}, ':policy': {'S': 'withdrawal-7d-v1'}, ':digest': {'S': 'a' * 64},
+            })
+            self.assertEqual(held['ReturnValuesOnConditionCheckFailure'], 'NONE')
 
     def test_registry_delete_requires_empty_parent_and_blocks_active_execution(self):
         table, client, request = Mock(), Mock(), str(uuid4())
