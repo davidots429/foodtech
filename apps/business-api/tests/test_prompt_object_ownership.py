@@ -2,7 +2,9 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from foodtech_business_api.prompt_object_ownership import OwnedPromptPurgePlan, PromptObjectOwnership, PromptOwnerScope
+from foodtech_business_api.prompt_object_ownership import (
+    OwnedPromptPurgePlan, PromptObjectOwnership, PromptOwnerScope, PromptWritesInFlight,
+)
 from foodtech_business_api.prompt_object_purge import PromptObjectPurgePlan
 
 
@@ -19,6 +21,8 @@ class PromptOwnershipTests(unittest.TestCase):
                         "owner_scope": {"S": self.partition}}
         self.page_query = self.client.get_paginator.return_value.paginate
         self.s3 = Mock()
+        self.s3.meta.config.retries = {"total_max_attempts": 1}
+        self.s3.meta.region_name = "ap-southeast-2"
 
     def prepare(self, *, scopes=None, max_pages=2):
         return self.store.prepare_purge(self.s3, scopes=(self.scope,) if scopes is None else scopes,
@@ -31,8 +35,9 @@ class PromptOwnershipTests(unittest.TestCase):
         self.assertIn("attribute_not_exists(deletion_lock_request)", guard["ConditionCheck"]["ConditionExpression"])
         self.assertEqual(guard["ConditionCheck"]["ExpressionAttributeValues"][":epoch"], {"N": "2"})
         self.assertEqual(reverse["Update"]["ConditionExpression"],
-                         "attribute_not_exists(pk) OR owner_scope = :owner")
-        self.assertEqual(reverse["Update"]["ExpressionAttributeValues"], {":owner": {"S": self.partition}})
+                         "attribute_not_exists(pk)")
+        self.assertEqual(reverse["Update"]["ExpressionAttributeValues"],
+                         {":owner": {"S": self.partition}, ":pending": {"BOOL": True}})
         self.assertEqual(forward["Put"]["Item"], self.row)
 
     @patch("foodtech_business_api.prompt_object_ownership.prepare_prompt_object_purge")
@@ -112,3 +117,50 @@ class PromptOwnershipTests(unittest.TestCase):
             self.store.purge(self.s3, self.frozen_plan())
         purge.assert_not_called()
         self.client.transact_write_items.assert_not_called()
+
+    def test_successful_upload_settles_only_after_version_acknowledgement(self):
+        key_arn = "arn:aws:kms:ap-southeast-2:123456789012:key/example"
+        joined = Mock()
+        joined.attach_mock(self.client.transact_write_items, "reserve")
+        joined.attach_mock(self.s3.put_object, "upload")
+        joined.attach_mock(self.client.update_item, "settle")
+        self.s3.put_object.return_value = {"VersionId": "owned-version", "ResponseMetadata": {"RetryAttempts": 0}}
+        object_id = self.store.write(self.s3, scope=self.scope, subject="synthetic", auth_epoch=2,
+                                     payload=b"synthetic", max_bytes=20, key_arn=key_arn)
+        self.assertEqual([call[0] for call in joined.mock_calls], ["reserve", "upload", "settle"])
+        self.assertEqual(self.s3.put_object.call_args.kwargs["Key"], "objects/v1/" + object_id)
+        self.assertEqual(self.s3.put_object.call_args.kwargs["IfNoneMatch"], "*")
+        self.assertEqual(self.client.update_item.call_args.kwargs["UpdateExpression"], "REMOVE write_pending")
+
+    def test_unknown_outcome_remains_pending_and_blocks_deletion_planning(self):
+        self.s3.put_object.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.store.write(self.s3, scope=self.scope, subject="synthetic", auth_epoch=2,
+                             payload=b"synthetic", max_bytes=20,
+                             key_arn="arn:aws:kms:ap-southeast-2:123456789012:key/example")
+        self.client.transact_write_items.assert_called_once()
+        self.client.update_item.assert_not_called()
+        self.s3.reset_mock()
+        self.page_query.return_value = [{"Items": [self.row]}]
+        self.client.get_item.return_value = {"Item": self.reverse | {"write_pending": {"BOOL": True}}}
+        with self.assertRaises(PromptWritesInFlight):
+            self.prepare()
+        self.assertEqual(self.s3.mock_calls, [])
+
+    def test_locked_auth_or_unacknowledged_reservation_never_calls_s3(self):
+        self.client.transact_write_items.side_effect = RuntimeError("synthetic condition failure")
+        with self.assertRaisesRegex(RuntimeError, "condition failure"):
+            self.store.write(self.s3, scope=self.scope, subject="synthetic", auth_epoch=2,
+                             payload=b"synthetic", max_bytes=20,
+                             key_arn="arn:aws:kms:ap-southeast-2:123456789012:key/example")
+        self.s3.put_object.assert_not_called()
+        self.client.update_item.assert_not_called()
+
+    def test_sdk_retry_configuration_cannot_leave_an_untracked_upload_attempt(self):
+        self.s3.meta.config.retries = {"total_max_attempts": 3}
+        with self.assertRaisesRegex(ValueError, "single-attempt"):
+            self.store.write(self.s3, scope=self.scope, subject="synthetic", auth_epoch=2,
+                             payload=b"synthetic", max_bytes=20,
+                             key_arn="arn:aws:kms:ap-southeast-2:123456789012:key/example")
+        self.client.transact_write_items.assert_not_called()
+        self.s3.put_object.assert_not_called()
