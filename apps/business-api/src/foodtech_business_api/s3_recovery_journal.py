@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from datetime import timezone
 from uuid import UUID, uuid5
 
 import aws_encryption_sdk
@@ -28,6 +29,13 @@ def _encode(values):
 
 def _json(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def s3_recovery_plan_digest(plan: S3RecoveryPlan, restored_kms_key: str) -> str:
+    return hashlib.sha256(_json([
+        plan.source_bucket, plan.restored_bucket, plan.prefix, plan.restore_at.astimezone(timezone.utc).isoformat(),
+        [[step.key, step.source_version_id, step.delete_marker] for step in plan.steps], restored_kms_key,
+    ])).hexdigest()
 
 
 class S3RecoveryJournal:
@@ -63,10 +71,7 @@ class S3RecoveryJournal:
         pk = "S3_RECOVERY#" + hashlib.sha256(_json([self.owner, plan.restored_bucket])).hexdigest()
         head = {"pk": pk, "sk": "ATTEMPT"}
         steps = plan.steps
-        fingerprint = hashlib.sha256(_json([
-            plan.source_bucket, plan.restored_bucket, plan.prefix, plan.restore_at.isoformat(),
-            [[step.key, step.source_version_id, step.delete_marker] for step in steps], restored_kms_key,
-        ])).hexdigest()
+        fingerprint = s3_recovery_plan_digest(plan, restored_kms_key)
         next_index = 0
 
         def claim(_plan):
