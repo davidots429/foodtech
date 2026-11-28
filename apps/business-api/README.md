@@ -152,6 +152,8 @@
 
 고객의 합성 외부 AI 시험은 `/api/customer/ai/external/preview`에서 모델·자격증명 ID를 보내 견적을 받고, 표시된 외부 전송과 비용 가능성에 명시 동의한 경우에만 `/api/customer/ai/external/quotes/{id}/confirm`으로 실행한다. 두 요청 모두 고객 세션과 CSRF를 검사하고 tenant ID는 서버 세션에서만 가져온다. `/api/customer/ai/executions/{id}/status`는 확인 요청이 끊긴 경우 결과를 다시 읽는다. 업무 API는 Gateway에 고정된 합성 질문의 내용이나 저장된 API 키를 받지 않는다. Gateway의 외부 실행 설정이 꺼져 있으면 견적을 만들 수 없다.
 
+비동기 접수 후 고객 화면은 같은 실행 ID의 `GET /api/customer/ai/executions/{id}/events`를 연결한다. 업무 API는 5초 간격으로 저장 상태를 확인하고 이벤트 직전에 고객 세션을 다시 검사한다. 변경된 상태만 전달하며 재연결 시 `Last-Event-ID`와 최신 상태를 비교한다. 15초 heartbeat, 90초 연결 상한, 브라우저 재연결 간격 4초를 사용한다. 일반 상태 조회는 유지하고 실행 요청을 자동으로 다시 보내지 않는다. 실제 배포 프록시에서 이벤트 응답 버퍼링을 끄고 유휴 제한을 heartbeat와 상태 확인 여유보다 길게 설정한 뒤 시연 환경에서 검증한다.
+
 `POST /api/customer/ai/guidance`는 고객 세션·CSRF를 확인한 뒤 업무 API의 클라이언트 인증서로 Gateway에 mTLS 연결한다. Gateway에서 실행 ID를 만들고 그 ID로 로컬 AI 실행을 요청한다. 브라우저는 Gateway URL·인증서·모델 ID·자격증명을 받지 않는다. 이 첫 흐름은 `GENERAL_GUIDE`와 로컬 `llama3.1:8b`에 한정되며 실제 과금은 없다. Gateway mTLS 설정이 없으면 503으로 거절한다.
 
 고객 공개 가입과 로그인은 Cognito 관리형 화면에서 시작한다. Business API가 Authorization Code + PKCE의 state·verifier를 관리하고 코드 교환, ID·Access 토큰의 서명·발급자·client·용도를 확인한다. 브라우저에는 HttpOnly 세션 쿠키만 전달한다. 관리형 로그인 토큰에 `acr`·`amr`가 제공되지 않는 시험 Pool에서는 관리자 화면이 별도 App Client의 Cognito `USER_PASSWORD_AUTH` → `SOFTWARE_TOKEN_MFA` 챌린지를 사용한다. 관리자 세션은 Cognito가 실제 TOTP 응답을 승인하고 `foodtech-admin` 그룹과 현재 계정 상태를 확인한 경우에만 발급한다.

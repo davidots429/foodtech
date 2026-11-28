@@ -29,6 +29,7 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [streamInterrupted, setStreamInterrupted] = useState(false);
   const active = useRef(false);
   const currentCredentialId = useRef(credentialId);
   currentCredentialId.current = credentialId;
@@ -36,6 +37,41 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
   useEffect(() => {
     setQuote(null); setAgreed(false); setOutcome(null); setError("");
   }, [credentialId]);
+
+  const unsettledOutcome = outcome?.state === "INDETERMINATE" || outcome?.state === "RESERVED";
+  const queuedOutcome = outcome?.state === "PENDING";
+  const streamExecutionId = queuedOutcome || unsettledOutcome ? outcome?.execution_id : undefined;
+
+  useEffect(() => {
+    setStreamInterrupted(false);
+    if (!streamExecutionId || typeof EventSource === "undefined") return;
+    const subscribedCredential = currentCredentialId.current;
+    const source = new EventSource(
+      `/api/customer/ai/executions/${encodeURIComponent(streamExecutionId)}/events`,
+    );
+    source.onopen = () => setStreamInterrupted(false);
+    source.onerror = () => setStreamInterrupted(true);
+    source.addEventListener("status", (message: MessageEvent<string>) => {
+      if (currentCredentialId.current !== subscribedCredential) return;
+      let next: Outcome;
+      try {
+        next = JSON.parse(message.data) as Outcome;
+      } catch {
+        source.close();
+        setStreamInterrupted(true);
+        return;
+      }
+      if (!next || next.execution_id !== streamExecutionId) return;
+      setOutcome((current) => current?.execution_id === streamExecutionId
+        && current.state !== "SUCCEEDED" && current.state !== "FAILED" ? next : current);
+    });
+    source.addEventListener("complete", () => source.close());
+    source.addEventListener("unavailable", () => {
+      source.close();
+      setStreamInterrupted(true);
+    });
+    return () => source.close();
+  }, [streamExecutionId]);
 
   async function preview() {
     if (active.current) return;
@@ -82,20 +118,24 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
 
   async function checkStatus(executionId: string) {
     if (active.current) return;
+    const requestedCredentialId = currentCredentialId.current;
     active.current = true; setBusy(true); setError("");
     try {
       const response = await fetch(`/api/customer/ai/executions/${encodeURIComponent(executionId)}/status`, {
         credentials: "same-origin", cache: "no-store",
       });
       if (!response.ok) throw new Error("실행 상태를 읽지 못했습니다.");
-      setOutcome(await response.json() as Outcome);
+      const next = await response.json() as Outcome;
+      if (currentCredentialId.current !== requestedCredentialId || next.execution_id !== executionId) return;
+      setOutcome((current) => {
+        if (current?.execution_id === next.execution_id && (current.state === "SUCCEEDED" || current.state === "FAILED")
+            && next.state !== "SUCCEEDED" && next.state !== "FAILED") return current;
+        return next;
+      });
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "실행 상태를 읽지 못했습니다.");
     } finally { active.current = false; setBusy(false); }
   }
-
-  const unsettledOutcome = outcome?.state === "INDETERMINATE" || outcome?.state === "RESERVED";
-  const queuedOutcome = outcome?.state === "PENDING";
 
   return <section aria-labelledby="external-ai-title">
     <h2 id="external-ai-title">외부 AI 합성 시험</h2>
@@ -118,7 +158,8 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
       {outcome.response_text && <p>{outcome.response_text}</p>}
       {outcome.error_code && <p>오류 코드: {outcome.error_code}</p>}
       {outcome.actual_cost_usd && <p>정산된 추정 비용: ${outcome.actual_cost_usd} USD</p>}
-      {queuedOutcome && <p>처리 대기 중입니다. 기존 실행의 상태를 조회해 주세요.</p>}
+      {queuedOutcome && <p>처리 대기 중입니다.</p>}
+      {streamInterrupted && <p>실시간 연결이 중단되었습니다. 기존 실행의 상태를 조회할 수 있습니다.</p>}
       {unsettledOutcome && <p>공급자 호출 또는 비용이 확정될 때까지 기존 실행의 상태를 조회해 주세요.</p>}
       {(queuedOutcome || unsettledOutcome) && !quote && <button type="button" className="secondary"
         onClick={() => checkStatus(outcome.execution_id)} disabled={busy}>실행 상태 조회</button>}
