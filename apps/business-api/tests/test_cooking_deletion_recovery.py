@@ -32,6 +32,21 @@ class CookingDeletionRecoveryTests(unittest.TestCase):
         for domain in (self.profile, self.job, self.meal, self.aggregate):
             domain.step.assert_called_once_with(**self.scope, limit=20)
 
+    def test_checked_fence_is_scoped_to_the_lock_and_recovery_store(self):
+        fence = SimpleNamespace(store=self.store, held=Mock(side_effect=[False, True]))
+        service = CookingDeletionRecovery(profile=self.profile, job=self.job, meal=self.meal,
+            aggregate=self.aggregate, progress_store=self.store, cipher=self.cipher, writer_fence=fence)
+        self.assertEqual(service.step(**self.scope), {'phase': 'QUIESCENCE', 'writer_quiescence_required': True})
+        self.profile.step.assert_not_called()
+        self.assertEqual(service.step(**self.scope), {'phase': 'JOB'})
+        self.profile.step.assert_called_once_with(**self.scope, limit=20)
+        self.assertEqual(fence.held.call_args.kwargs,
+                         {'subject': self.scope['authenticated_subject'], 'request_id': self.scope['request_id']})
+        with self.assertRaisesRegex(ValueError, 'fence storage mismatch'):
+            CookingDeletionRecovery(profile=self.profile, job=self.job, meal=self.meal, aggregate=self.aggregate,
+                                    progress_store=self.store, cipher=self.cipher,
+                                    writer_fence=SimpleNamespace(store=object()))
+
     def test_blocked_domain_does_not_advance(self):
         self.service._writer_quiescence_proven = Mock(return_value=True)
         self.profile.step.return_value = {'phase': 'RESIDUAL', 'residual_found': True}
