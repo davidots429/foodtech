@@ -24,7 +24,11 @@ class WithdrawalReservationWorkerTests(unittest.TestCase):
             "Responses": [{"Item": self.inventory._av(self.auth)}, {"Item": self.inventory._av(self.request_record)}]}
         self.inventory.active_execution_keys.return_value = {"keys": ["EXEC#one"], "next_cursor": None}
         self.rows = {"EXEC#one": self.eligible("EXEC#one")}
-        self.inventory.table.get_item.side_effect = lambda Key, **_: {"Item": self.rows.get(Key["pk"])}
+        def read(Key, **_):
+            if Key == {"pk": "ACTIVE#" + self.subject, "sk": "EXEC#one"}:
+                return {"Item": Key}
+            return {"Item": self.rows.get(Key["pk"])}
+        self.inventory.table.get_item.side_effect = read
         self.accounting = Mock(period="2026-10", table_name=self.inventory.table_name, auth_table=self.inventory.auth_table,
                                client=self.inventory.client)
         self.factory = Mock(return_value=self.accounting)
@@ -32,7 +36,8 @@ class WithdrawalReservationWorkerTests(unittest.TestCase):
 
     def eligible(self, key):
         return {"pk": key, "sk": "META", "tenant_id": self.subject, "state": "RESERVED",
-                "external_dispatch_protocol": "MARKER_V1", "external_dispatch_period": "2026-10"}
+                "external_dispatch_protocol": "MARKER_V1", "external_dispatch_period": "2026-10",
+                "reserved_provider": "openai"}
 
     def run_worker(self, **bounds):
         return run_pass(inventory=self.inventory, registry_for=self.factory, **self.scope,
@@ -87,7 +92,10 @@ class WithdrawalReservationWorkerTests(unittest.TestCase):
 
     def test_command_logs_only_counts(self):
         environment = {"FOODTECH_EXTERNAL_DISPATCH_RECOVERY_SUBJECT": self.subject,
-                       "FOODTECH_EXTERNAL_DISPATCH_RECOVERY_REQUEST_ID": self.request}
+                       "FOODTECH_EXTERNAL_DISPATCH_RECOVERY_REQUEST_ID": self.request,
+                       "FOODTECH_EXTERNAL_DISPATCH_RECOVERY_EXECUTION_ID": "one",
+                       "FOODTECH_EXTERNAL_DISPATCH_RECOVERY_PERIOD": "2026-10",
+                       "FOODTECH_EXTERNAL_DISPATCH_RECOVERY_PROVIDER": "openai"}
         output = StringIO()
         module = "foodtech_ai_gateway.withdrawal_reservation_worker"
         with (patch.dict(os.environ, environment, clear=True),
@@ -95,6 +103,18 @@ class WithdrawalReservationWorkerTests(unittest.TestCase):
               redirect_stdout(output)):
             self.assertEqual(main(), 0)
         self.assertEqual(json.loads(output.getvalue()), {"pages": 1, "reconciled": 1, "deferred": 0,
-                                                        "finished_scan": True, "deletion_complete": False})
+                                                        "finished_scan": True, "deletion_complete": False,
+                                                        "target_observed": True})
         for identifier in (self.subject, self.request, "EXEC#one"):
             self.assertNotIn(identifier, output.getvalue())
+
+    def test_target_mode_ignores_other_markers_and_defers_accounting_mismatch(self):
+        self.inventory.active_execution_keys.return_value = {"keys": ["EXEC#foreign", "EXEC#one"], "next_cursor": None}
+        self.assertEqual(self.run_worker(target=("other", "2026-10", "openai"))["target_observed"], False)
+        self.inventory.table.get_item.assert_called_once_with(
+            Key={"pk": "ACTIVE#" + self.subject, "sk": "EXEC#other"}, ProjectionExpression="pk, sk", ConsistentRead=True)
+        result = self.run_worker(target=("one", "2026-10", "google"))
+        self.assertTrue(result["target_observed"])
+        self.assertEqual(result["deferred"], 1)
+        self.inventory.active_execution_keys.assert_not_called()
+        self.accounting.reconcile_unstarted_external.assert_not_called()

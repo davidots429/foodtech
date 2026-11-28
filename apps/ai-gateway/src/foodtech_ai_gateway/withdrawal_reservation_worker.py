@@ -44,7 +44,8 @@ def _require_withdrawal(inventory, *, subject, request_id, deletion_registry_tab
         raise RegistryConflict("withdrawal lock unavailable")
 
 
-def run_pass(*, inventory, registry_for, deletion_registry_table, subject, request_id, page_size, max_pages):
+def run_pass(*, inventory, registry_for, deletion_registry_table, subject, request_id, page_size, max_pages,
+             target=None):
     """Enumerate only this subject's active markers and return counts."""
     _validate_scope(subject, request_id)
     if (not isinstance(deletion_registry_table, str) or not deletion_registry_table
@@ -54,10 +55,20 @@ def run_pass(*, inventory, registry_for, deletion_registry_table, subject, reque
         raise ValueError("invalid withdrawal reservation worker bounds")
     scope = {"subject": subject, "request_id": request_id, "deletion_registry_table": deletion_registry_table}
     counts = {"pages": 0, "reconciled": 0, "deferred": 0, "finished_scan": False, "deletion_complete": False}
+    if target is not None:
+        counts["target_observed"] = False
     cursor = None
     for _ in range(max_pages):
         _require_withdrawal(inventory, **scope)
-        page = inventory.active_execution_keys(subject, limit=page_size, cursor=cursor)
+        if target is None:
+            page = inventory.active_execution_keys(subject, limit=page_size, cursor=cursor)
+        else:
+            marker_key = {"pk": f"ACTIVE#{subject}", "sk": f"EXEC#{target[0]}"}
+            marker = inventory.table.get_item(Key=marker_key, ProjectionExpression="pk, sk",
+                                              ConsistentRead=True).get("Item")
+            if marker is not None and marker != marker_key:
+                raise RegistryConflict("unexpected targeted active marker")
+            page = {"keys": [marker_key["sk"]] if marker is not None else [], "next_cursor": None}
         keys, next_cursor = page["keys"], page["next_cursor"]
         if (not isinstance(keys, list) or len(keys) > page_size or any(
             not isinstance(key, str) or not 6 <= len(key) <= 261 or not key.startswith("EXEC#") for key in keys
@@ -66,8 +77,10 @@ def run_pass(*, inventory, registry_for, deletion_registry_table, subject, reque
             raise RegistryConflict("invalid active reservation page")
         counts["pages"] += 1
         for key in keys:
+            if target is not None:
+                counts["target_observed"] = True
             row = inventory.table.get_item(Key={"pk": key, "sk": "META"}, ConsistentRead=True,
-                ProjectionExpression="pk, sk, tenant_id, #state, external_dispatch_protocol, "
+                ProjectionExpression="pk, sk, tenant_id, #state, reserved_provider, external_dispatch_protocol, "
                                      "external_dispatch_period, external_dispatch_authorized",
                 ExpressionAttributeNames={"#state": "state"}).get("Item")
             if row is not None and (row.get("pk"), row.get("sk"), row.get("tenant_id")) != (key, "META", subject):
@@ -75,7 +88,8 @@ def run_pass(*, inventory, registry_for, deletion_registry_table, subject, reque
             period = row.get("external_dispatch_period") if row else None
             if (not row or row.get("state") != "RESERVED" or row.get("external_dispatch_protocol") != "MARKER_V1"
                     or "external_dispatch_authorized" in row or not isinstance(period, str)
-                    or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", period)):
+                    or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", period)
+                    or (target is not None and (period, row.get("reserved_provider")) != target[1:])):
                 counts["deferred"] += 1
                 continue
             registry = registry_for(period)
@@ -131,11 +145,16 @@ def main():
     try:
         subject = os.environ["FOODTECH_EXTERNAL_DISPATCH_RECOVERY_SUBJECT"]
         request_id = os.environ["FOODTECH_EXTERNAL_DISPATCH_RECOVERY_REQUEST_ID"]
+        execution = os.environ["FOODTECH_EXTERNAL_DISPATCH_RECOVERY_EXECUTION_ID"]
+        period = os.environ["FOODTECH_EXTERNAL_DISPATCH_RECOVERY_PERIOD"]
+        provider = os.environ["FOODTECH_EXTERNAL_DISPATCH_RECOVERY_PROVIDER"]
         page_size = int(os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_PAGE_SIZE", "20"))
         max_pages = int(os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_MAX_PAGES", "20"))
         seconds = int(os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_MAX_SECONDS", "120"))
         _validate_scope(subject, request_id)
-        if not 1 <= page_size <= 100 or not 1 <= max_pages <= 100 or not 10 <= seconds <= 600:
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", execution) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", period)
+                or provider not in {"openai", "google", "anthropic"}
+                or not 1 <= page_size <= 100 or not 1 <= max_pages <= 100 or not 10 <= seconds <= 600):
             raise ValueError
     except (KeyError, ValueError):
         print("Explicit valid external dispatch recovery scope and bounds required.", file=sys.stderr)
@@ -149,7 +168,8 @@ def main():
     try:
         inventory, factory, registry = configured_worker()
         results = run_pass(inventory=inventory, registry_for=factory, deletion_registry_table=registry,
-                           subject=subject, request_id=request_id, page_size=page_size, max_pages=max_pages)
+                           subject=subject, request_id=request_id, page_size=page_size, max_pages=max_pages,
+                           target=(execution, period, provider))
     except Exception:
         print("External dispatch recovery stopped. Inspect the withdrawal request before retrying.", file=sys.stderr)
         return 1
@@ -157,7 +177,7 @@ def main():
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
     print(json.dumps(results, sort_keys=True))
-    return 0 if results["finished_scan"] and not results["deferred"] else 1
+    return 0 if results["target_observed"] and results["finished_scan"] and not results["deferred"] else 1
 
 
 if __name__ == "__main__":
