@@ -1,12 +1,15 @@
 import unittest
 from io import BytesIO
 from dataclasses import replace
+from unittest.mock import Mock
 from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.config import Config
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
+from foodtech_business_api.s3_recovery_replay import replay_s3_recovery
 from foodtech_business_api.s3_restore_verification import (
     RestoredS3Version, S3RecoveryVersionMapping, S3RestoreInventory, S3RestoreVerificationError,
     S3RecoveryStep, plan_s3_recovery, verify_s3_recovery_point, verify_s3_restored_versions,
@@ -218,4 +221,84 @@ class S3RestoreVerificationTests(unittest.TestCase):
                 {**self.source, "Prefix": self.scope["Prefix"]})
             with self.assertRaisesRegex(S3RestoreVerificationError, "replay order is ambiguous"):
                 self.plan()
+            stub.assert_no_pending_responses()
+
+
+    def replay_inputs(self):
+        self.recovery_inputs()
+        self.client = boto3.client("s3", region_name="ap-southeast-2",
+            aws_access_key_id="synthetic", aws_secret_access_key="synthetic",
+            config=Config(retries={"total_max_attempts": 1, "mode": "standard"}))
+        self.kms = "arn:aws:kms:ap-southeast-2:123456789012:key/restored"
+        self.claim, self.record = Mock(), Mock()
+
+    def replay_preflight(self, stub, *, nonempty=False, size=7):
+        self.source_history(stub)
+        plan = self.plan()
+        self.source_history(stub)
+        self.enable(stub)
+        empty = {"IsTruncated": False}
+        stub.add_response("list_object_versions", {**empty, "DeleteMarkers": [self.marker]} if nonempty else empty,
+                          self.scope)
+        if not nonempty:
+            stub.add_response("head_object", {"VersionId": "old", "ContentLength": size},
+                              {**self.source, "Key": self.key, "VersionId": "old"})
+        return plan
+
+    def replay(self, plan):
+        return replay_s3_recovery(self.client, plan=plan, restored_kms_key=self.kms,
+                                 claim_destination=self.claim, record_mapping=self.record)
+
+    def copy_response(self, stub, **changes):
+        payload = {"CopyObjectResult": {"ETag": "example"}, "VersionId": "restored-old",
+                   "ServerSideEncryption": "aws:kms", "SSEKMSKeyId": self.kms}
+        stub.add_response("copy_object", {**payload, **changes}, {
+            **self.bucket, "Key": self.key, "ExpectedSourceBucketOwner": self.buckets["expected_owner"],
+            "CopySource": {"Bucket": self.buckets["source_bucket"], "Key": self.key, "VersionId": "old"},
+            "ServerSideEncryption": "aws:kms", "SSEKMSKeyId": self.kms,
+        })
+
+    def test_replay_records_copy_and_marker_before_final_byte_verification(self):
+        self.replay_inputs()
+        with Stubber(self.client) as stub:
+            plan = self.replay_preflight(stub)
+            self.copy_response(stub)
+            stub.add_response("delete_object", {"DeleteMarker": True, "VersionId": "restored-tomb"},
+                              {**self.bucket, "Key": self.key})
+            self.source_history(stub)
+            self.restored_history(stub)
+            self.object_version(stub, self.source, "old", b"content")
+            self.object_version(stub, self.bucket, "restored-old", b"content")
+            self.assertEqual(self.replay(plan), S3RestoreInventory(1, 1))
+            stub.assert_no_pending_responses()
+        self.claim.assert_called_once_with(plan)
+        self.assertEqual([call.args[0] for call in self.record.call_args_list], [
+            S3RecoveryVersionMapping(self.key, "old", "restored-old"),
+            S3RecoveryVersionMapping(self.key, "tomb", "restored-tomb"),
+        ])
+
+    def test_partial_destination_oversize_or_ambiguous_write_stops(self):
+        for case in ("nonempty", "size", "result", "journal"):
+            with self.subTest(case=case):
+                self.replay_inputs()
+                with Stubber(self.client) as stub:
+                    plan = self.replay_preflight(stub, nonempty=case == "nonempty",
+                                                  size=5 * 1024**3 + 1 if case == "size" else 7)
+                    if case in ("result", "journal"):
+                        self.copy_response(stub, **({"VersionId": "null"} if case == "result" else {}))
+                    if case == "journal":
+                        self.record.side_effect = RuntimeError("synthetic sink timeout")
+                    with self.assertRaises(RuntimeError if case == "journal" else S3RestoreVerificationError):
+                        self.replay(plan)
+                    stub.assert_no_pending_responses()
+                self.assertEqual(self.record.call_count, 1 if case == "journal" else 0)
+
+    def test_client_with_retry_enabled_is_rejected_before_source_or_destination_reads(self):
+        self.recovery_inputs()
+        with Stubber(self.client) as stub:
+            self.source_history(stub)
+            plan = self.plan()
+            with self.assertRaisesRegex(ValueError, "automatic retries disabled"):
+                replay_s3_recovery(self.client, plan=plan, restored_kms_key="arn:aws:kms:ap-southeast-2:123456789012:key/restored",
+                                   claim_destination=Mock(), record_mapping=Mock())
             stub.assert_no_pending_responses()
