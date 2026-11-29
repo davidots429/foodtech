@@ -1455,7 +1455,8 @@ class DynamoCookingStore:
                 raise Conflict from exc
             raise
 
-    def bind_stream(self, pk: str, expected_version: int, meta: dict, stream_pk: str, expected_epoch: int = 0) -> None:
+    def bind_stream(self, pk: str, expected_version: int, meta: dict, stream_pk: str,
+                    expected_epoch: int = 0, *, uncollected_jeyuk_table: str | None = None) -> None:
         owner = _history_pk(pk).removeprefix('SCOPE#USER#').removesuffix('#JOBS')
         if not owner or ('owner_subject' in meta and meta['owner_subject'] != owner):
             raise ValueError('job owner mismatch')
@@ -1475,6 +1476,15 @@ class DynamoCookingStore:
                         })}},
             self._history_update(pk),
         ]
+        if uncollected_jeyuk_table is not None:
+            # Jeyuk ingestion writes this marker atomically with every new source sample.
+            if not stream_pk.startswith("JEYUK#"):
+                raise ValueError("fresh source check requires a Jeyuk stream")
+            operations.append({"ConditionCheck": {
+                "TableName": uncollected_jeyuk_table,
+                "Key": self._item({"pk": stream_pk, "sk": "SOURCE#REVISION"}),
+                "ConditionExpression": "attribute_not_exists(pk)",
+            }})
         try:
             self._history_transact(operations)
         except self.client.exceptions.TransactionCanceledException as exc:

@@ -39,6 +39,17 @@ C# Mock의 `simulate-jeyuk` 명령은 승인된 소형 볶음·교반 합성 fix
 `fixtures/jeyuk-{small,medium,large}-process-v1.json`은 각 규모의 합성 저속·고부하 상태를 30초간 전송한다. 플랫폼은 이를 바탕으로 5초 걸림 경고와 30초 실패를 판정한다. Mock은 원표본만 제공하고 장비를 제어하지 않는다.
 합성 작업의 투입 시각에 논리 시간축을 연결하려면 `bind-jeyuk --fixture <원본 fixture> --output <새 fixture> --fixture-id <작업의 연결 배치 ID> --start-at <UTC 투입 시각>`을 사용한다. 출력은 기존 파일을 덮어쓰지 않는다. 각 1초 표본의 `observedAt`은 입력된 합성 투입 시각으로부터 해당 초가 끝난 시각이다. 고객 작업의 투입·인양 시각과 맞으면 업무 감사에서 합성 시간축 일치를 확인한다. 시각이 없는 이전 표본은 그대로 사용 가능하지만 시간축 일치를 입증하지 않는다.
 
+개발 환경에서 고객 Core에 이미 생성한 합성 제육볶음 작업을 연결할 때는 저장소 루트에서 다음 명령을 사용한다. 기존 작업의 UUID, 소유자의 Cognito UUID, 현재 작업 버전, 등록된 계정 epoch와 검토한 개발 AWS 계정 번호를 제공한다. 새 합성 실행마다 별도 UUID를 사용한다. `START_AT`은 작업 시연에서 사용할 합성 투입 시각으로, 예를 들면 `2026-11-30T00:00:00Z` 형식이다.
+
+```sh
+uv run --package foodtech-business-api python -m foodtech_business_api.jeyuk_demo_binding \
+  --account-id "$DEV_ACCOUNT" --subject "$DEMO_SUBJECT" --job-id "$JOB_ID" \
+  --run-id "$RUN_ID" --start-at "$START_AT" --expected-version "$JOB_VERSION" \
+  --expected-epoch "$AUTH_EPOCH" --size small
+```
+
+기본 실행은 검토용이며 AWS를 호출하지 않는다. `--size`는 체크섬으로 고정한 공정 장애 fixture의 `small` 1.8kg, `medium` 12kg, `large` 60kg 중 하나이고 작업의 같은 규모와 투입량을 요구한다. 로컬에서 Mock을 Release로 빌드한 뒤 동일한 명령에 `--prepare-output <새 파일>`을 붙이면 C# Mock이 계획에 맞는 파일을 생성한다. 승인된 개발 시연 범위에서 동일한 명령에 `--apply <준비한 파일>`을 붙여 `foodtech` 프로필과 시드니 개발 테이블의 연결을 적용한다. `BOUND` 또는 `ALREADY_BOUND`가 확인된 뒤에만 그 파일로 Mock 수집을 시작한다. 연결 트랜잭션에서 수집 원본의 리비전이 아직 없는지 확인한다. 동일 계획 재시도는 양방향 연결과 계정 epoch가 일치하고 수집 데이터가 없을 때만 허용한다. 충돌한 연결이나 수집 레코드는 덮어쓰거나 정리하지 않는다. 이 fixture는 30초 교반 장애를 시연한다.
+
 안전 표본이 있는 fixture에서는 `--last-addition-second 120`처럼 선택적으로 마지막 채소·소스 투입 완료를 나타낼 표본 번호를 지정할 수 있다. 예를 들어 `--start-at` 이후 정확히 120초에 최종 투입이 끝난 합성 기록에는 120번 표본을 지정한다. 온도·RPM·부하의 원래 1초 값은 바꾸지 않으며, 기존 완료 표시만 옮긴다. 유효 범위를 벗어난 번호나 안전 표본이 없는 fixture는 거부한다. 원래 fixture의 안전 판정 체크포인트는 새 투입 시각에 맞지 않으므로 출력 fixture에서 제거한다. 60초 유지에 필요한 표본이 부족하면 안전 합격이 나지 않는다.
 
 `fixtures/combi-rice-low-v1.json`, `combi-transition-timeout-v1.json`, `combi-mackerel-low-v1.json`은 독립된 합성 장애 시험이다. 각각 밥 저온 60초, 건열 전환 미준비 300초, 고등어 온도 복원 후 저온 30초를 재현한다. Mock은 판정하지 않으며 `tests/integration/test_combi_mock.py`가 원표본을 플랫폼 규칙에 전달해 해당 실패와 전환 시 투입 차단을 확인한다. 전환 시간 초과 fixture 뒤의 고등어 원표본은 생성기의 세 단계 형식 유지를 위한 자료이며, 강제 투입 승인이나 정상 업무 진행을 뜻하지 않는다.
