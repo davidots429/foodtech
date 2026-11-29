@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 from contextlib import contextmanager
@@ -60,6 +61,33 @@ class LiteLLMProviderTests(unittest.IsolatedAsyncioTestCase):
                     "openai", "gpt-test", "synthetic prompt", bytearray(b"dummy-secret"))
         self.assertEqual(str(raised.exception), "PROVIDER_CALL_FAILED")
         self.assertIsNone(raised.exception.__cause__)
+
+    async def test_total_deadline_cancels_in_flight_provider_call_without_retry(self):
+        import litellm
+
+        cancelled = asyncio.Event()
+
+        async def slow_response(**_options):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        call = AsyncMock(side_effect=slow_response)
+        with patch.object(litellm, "acompletion", call), \
+             patch.object(transport_module, "_TIMEOUT", 0.1), \
+             patch("socket.getaddrinfo", side_effect=AssertionError("Unexpected provider network traffic")):
+            with self.assertRaises(ProviderFailure) as raised:
+                await asyncio.wait_for(
+                    LiteLLMProvider().generate(
+                        "openai", "gpt-4o-mini", "synthetic prompt", bytearray(b"dummy-secret")),
+                    timeout=3,
+                )
+
+        self.assertEqual(raised.exception.code, "PROVIDER_TIMEOUT")
+        self.assertTrue(cancelled.is_set())
+        call.assert_awaited_once()
+
     async def test_real_adapter_dispatch_uses_the_registered_provider_origin_and_key(self):
         import litellm
 
