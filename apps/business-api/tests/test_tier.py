@@ -74,8 +74,12 @@ class TierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/api/admin/tier-requests/pending")).json()["applications"], [])
         self.surface = "customer"
         self.assertEqual((await self.client.get("/api/customer/me")).json()["tier"], "DEMO_PAID")
-        self.assertEqual((await self.client.get("/api/customer/tier-requests/current")).json()["application"]["status"],
-                         "APPROVED_FOR_DEMO")
+        current = await self.client.get("/api/customer/tier-requests/current")
+        self.assertEqual(current.headers["Cache-Control"], "no-store")
+        self.assertEqual(current.json()["application"]["status"], "APPROVED_FOR_DEMO")
+        self.assertNotIn("reviewed_by", current.json()["application"])
+        self.assertEqual(self.store.current(self.subject)["reviewed_by"],
+                         approved.json()["application"]["reviewed_by"])
 
     async def test_rejection_allows_new_application_without_number_echo(self):
         body = {"business_name": "시험 식당", "business_registration_number": "1234567890",

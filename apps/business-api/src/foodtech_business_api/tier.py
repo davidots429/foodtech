@@ -13,6 +13,17 @@ from .auth import DEMO_NOTICE, _csrf, _session
 from .tier_store import TierConflict, get_tier_store
 
 router = APIRouter(prefix="/api", tags=["demo-tier"])
+CUSTOMER_APPLICATION_FIELDS = (
+    "subject", "application_id", "business_name", "business_number_last4", "status",
+    "tier", "version", "submitted_at", "reviewed_at",
+)
+
+
+def _customer_application(item: dict | None) -> dict | None:
+    if item is None:
+        return None
+    return {key: item[key] for key in CUSTOMER_APPLICATION_FIELDS if key in item}
+
 
 
 class Application(BaseModel):
@@ -33,8 +44,8 @@ def _now() -> str:
 async def current(request: Request, response: Response) -> dict:
     session = await _session(request, "customer")
     response.headers["Cache-Control"] = "no-store"
-    return {"application": await asyncio.to_thread(get_tier_store().current, session.subject),
-            "price": "00원", "notice": DEMO_NOTICE}
+    item = await asyncio.to_thread(get_tier_store().current, session.subject)
+    return {"application": _customer_application(item), "price": "00원", "notice": DEMO_NOTICE}
 
 
 @router.post("/customer/tier-requests", status_code=201)
@@ -58,7 +69,7 @@ async def submit(request: Request, body: Application, response: Response) -> dic
     except TierConflict as exc:
         raise HTTPException(409, "이미 처리 중이거나 승인된 신청이 있습니다.") from exc
     response.headers["Cache-Control"] = "no-store"
-    return {"application": item, "price": "00원", "notice": DEMO_NOTICE}
+    return {"application": _customer_application(item), "price": "00원", "notice": DEMO_NOTICE}
 
 
 @router.get("/admin/tier-requests/pending")
