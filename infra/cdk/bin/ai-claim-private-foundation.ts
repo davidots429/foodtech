@@ -16,7 +16,7 @@ import { customerChatGatewayLogGroup, customerChatGatewayPort, customerChatInfer
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
   customerCoreEndpointKeys, customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierEndpointKeys,
-  customerCoreTierTable } from "./customer-core-runtime.js";
+  customerCoreTierSubmissionConditions, customerCoreTierTable } from "./customer-core-runtime.js";
 import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
@@ -388,7 +388,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["kms:Decrypt"], [vault]),
       ...(admin && adminRefresh ? [allowRole(admin.api, adminRefresh.actions, adminRefresh.resource, adminRefresh.conditions)] : []),
       ...(refreshKey && coreRole ? [allowRole(coreRole, ["kms:GenerateDataKey", "kms:Decrypt"], refreshKey,
-        shared(customerCoreRefreshConditions(coreEquals, true)))] : []),
+        customerCoreRefreshConditions(coreEquals, true))] : []),
       ...(registration ? [
         allowRegistration(["kms:GenerateDataKey"], [vault], {
           StringEquals: { "kms:EncryptionContext:purpose": "EXTERNAL_AI_CREDENTIAL",
@@ -435,14 +435,17 @@ export class AiClaimPrivateFoundationStack extends Stack {
         ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),
       ]) {
         dynamo.addToPolicy(allowRole(coreRole, actions, resource,
-          shared(customerCoreKeyConditions(customerCoreEndpointKeys(keys), coreEquals, operation))));
+          customerCoreKeyConditions(customerCoreEndpointKeys(keys), coreEquals, operation)));
       }
     }
     dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
     if (coreRole) {
       dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:GetItem"],
         `arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`,
-        shared(customerCoreKeyConditions(customerCoreTierEndpointKeys, coreEquals))));
+        customerCoreKeyConditions(customerCoreTierEndpointKeys, coreEquals)));
+      dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:PutItem"],
+        `arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`,
+        customerCoreTierSubmissionConditions(coreEquals, true)));
     }
 
     if (admin) {

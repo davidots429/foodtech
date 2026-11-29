@@ -11,6 +11,7 @@ import sys
 
 ROLE_PARAMETERS = ("AdminApiRoleArn", "AdminApiExecutionRoleArn", "AdminWebExecutionRoleArn")
 ROLE_REFS = [{"Ref": key} for key in ROLE_PARAMETERS]
+CORE_ROLE = {"Ref": "CustomerCoreBusinessRoleArn"}
 
 
 def endpoint_name(resource):
@@ -37,7 +38,9 @@ def compare_endpoint(before, after, account):
             assert statement.pop("Principal") == {"AWS": "*"}
             scoped.append((admin["Ref"], statement))
         else:
-            if "aws:PrincipalArn" not in conditions.get("StringEquals", {}):
+            if admin == CORE_ROLE:
+                assert "ArnNotEquals" not in conditions
+            elif "aws:PrincipalArn" not in conditions.get("StringEquals", {}):
                 assert conditions.pop("ArnNotEquals") == {"aws:PrincipalArn": ROLE_REFS}
             shared.append(statement)
     assert shared == policy_statements(before)
@@ -65,7 +68,8 @@ def verify(baseline, foundation, tasks, account):
         assert not re.fullmatch(parameter["AllowedPattern"], "arn:aws:iam::000000000000:role/exampleRole")
         assert not re.fullmatch(parameter["AllowedPattern"], f"arn:aws:iam::{account}:user/exampleRole")
     pairs = foundation["Rules"]["DistinctAdminRoles"]["Assertions"]
-    assert len(pairs) >= 3
+    assert all({"Fn::Not": [{"Fn::Equals": [role, CORE_ROLE]}]} in
+               [pair["Assert"] for pair in pairs] for role in ROLE_REFS)
 
     web = foundation["Outputs"]["AdminWebSecurityGroupId"]["Value"]
     api = foundation["Outputs"]["AdminApiSecurityGroupId"]["Value"]

@@ -71,12 +71,7 @@ if __name__ == "__main__":
     assert after["CoreTask"] == before["CoreTask"]
     additions = [item for item in new_policy if item not in old_policy]
     assert [item for item in new_policy if item not in additions] == old_policy
-    assert additions == [
-        {"Action": "dynamodb:ConditionCheckItem", "Effect": "Allow",
-         "Resource": f"arn:aws:dynamodb:{region}:{account}:table/foodtech-auth-sessions-dev",
-         "Condition": condition([f"USER#{uuid}"], role_caller, "condition-check")},
-        *work_statements(role_caller),
-    ]
+    assert additions == work_statements(role_caller)
 
     previous = read(baseline, "AiClaimPrivateFoundation")
     foundation = read(enabled, "AiClaimPrivateFoundation")

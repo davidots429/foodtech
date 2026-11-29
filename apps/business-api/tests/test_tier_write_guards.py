@@ -21,13 +21,31 @@ class TierGuardTests(unittest.TestCase):
                      'status': 'REQUESTED', 'version': 1}
 
     def test_submit_checks_epoch_and_lock(self):
-        self.store.submit('customer', self.item, 4)
-        ops = self.store.client.transact_write_items.call_args.kwargs['TransactItems']
-        guard = ops[0]['ConditionCheck']
-        self.assertEqual(guard['Key']['pk'], {'S': 'USER#customer'})
+        subject = str(uuid4())
+        application_id = str(uuid4())
+        item = {**self.item, 'subject': subject, 'application_id': application_id,
+                'business_name': '합성 사업장', 'business_number_last4': '4680', 'tier': 'FREE'}
+        self.store.require_principal = True
+        self.store.submit(subject, item, 4)
+        guard_op, current_op, history_op = self.store.client.transact_write_items.call_args.kwargs['TransactItems']
+        guard = guard_op['ConditionCheck']
+        self.assertEqual(guard['Key']['pk'], {'S': f'USER#{subject}'})
         self.assertEqual(guard['ExpressionAttributeValues'][':expected'], {'N': '4'})
-        self.assertIn('deletion_lock_request', guard['ConditionExpression'])
-        self.assertEqual(len(ops), 3)
+        for required in ('attribute_exists(pk)', '#epoch = :expected', 'suspended', 'deletion_lock_request'):
+            self.assertIn(required, guard['ConditionExpression'])
+        current, history = current_op['Put'], history_op['Put']
+        for put, sort_key in ((current, 'CURRENT'), (history, f'APPLICATION#{application_id}')):
+            self.assertEqual(put['TableName'], 'tier')
+            self.assertEqual(put['Item']['pk'], {'S': f'TENANT#{subject}'})
+            self.assertEqual(put['Item']['sk'], {'S': sort_key})
+            self.assertEqual(put['Item']['business_number_last4'], {'S': '4680'})
+        self.assertEqual(set(history['Item']), {
+            'pk', 'sk', 'subject', 'application_id', 'business_name', 'business_number_last4',
+            'status', 'tier', 'version', 'submitted_at',
+        })
+        self.assertEqual(set(current['Item']) - set(history['Item']), {'queue_status', 'queue_sort'})
+        self.assertEqual(current['ExpressionAttributeValues'], {':rejected': {'S': 'REJECTED'}})
+        self.assertEqual(history['ConditionExpression'], 'attribute_not_exists(pk)')
 
     def test_review_checks_customer_and_admin_without_duplicate_keys(self):
         self.store.current = Mock(return_value=self.item)

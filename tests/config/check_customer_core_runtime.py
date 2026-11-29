@@ -12,6 +12,10 @@ LOG_PATH = "/foodtech/dev/customer-core-api:log-stream:app/core/*"
 AUTH_TABLE = "foodtech-auth-sessions-dev"
 TIER_TABLE = "foodtech-tier-requests-dev"
 TIER_KEY = "TENANT#????????-????-????-????-????????????"
+TIER_SUBMISSION_ATTRIBUTES = [
+    "pk", "sk", "subject", "application_id", "business_name", "business_number_last4",
+    "status", "tier", "version", "submitted_at", "queue_status", "queue_sort",
+]
 ENROLLMENT_KEY = "CONTROL#PRINCIPAL_ENROLLMENT"
 USER_KEY = "USER#????????-????-????-????-????????????"
 KMS_CONTEXT = {
@@ -89,9 +93,10 @@ def verify_runtime(template, account):
         (["PutItem", "DeleteItem"], ["CUSTOMER#FLOW#" + "?" * 43], AUTH_TABLE),
         (["GetItem", "PutItem", "UpdateItem", "DeleteItem"], ["CUSTOMER#SESSION#" + "?" * 43], AUTH_TABLE),
         ("GetItem", [USER_KEY, ENROLLMENT_KEY], AUTH_TABLE),
-        ("ConditionCheckItem", [ENROLLMENT_KEY], AUTH_TABLE),
+        ("ConditionCheckItem", [ENROLLMENT_KEY, USER_KEY], AUTH_TABLE),
         ("UpdateItem", [USER_KEY], AUTH_TABLE),
         ("GetItem", [TIER_KEY], TIER_TABLE),
+        ("PutItem", [TIER_KEY], TIER_TABLE),
     ]
     assert len(business) == len(expected_dynamo) + 2
     for statement, (actions, keys, table) in zip(business, expected_dynamo):
@@ -106,6 +111,13 @@ def verify_runtime(template, account):
         assert statement["Condition"]["StringEqualsIfExists"] == {"dynamodb:ReturnValues": "NONE"}
     assert business[4]["Condition"]["ForAllValues:StringEquals"] == {"dynamodb:Attributes": ["pk", "epoch"]}
     assert business[4]["Condition"]["Null"]["dynamodb:Attributes"] == "false"
+    assert business[6]["Condition"] == {
+        "StringEquals": {"aws:RequestedRegion": REGION, "dynamodb:EnclosingOperation": "TransactWriteItems"},
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [TIER_KEY]},
+        "ForAllValues:StringEquals": {"dynamodb:Attributes": TIER_SUBMISSION_ATTRIBUTES},
+        "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"},
+        "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"},
+    }
     cognito, kms = business[-2:]
     assert cognito["Action"] == "cognito-idp:AdminGetUser"
     assert cognito["Resource"] == {
@@ -159,14 +171,24 @@ def verify_network(template, baseline, proxy, account):
         "ArnEquals": {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}},
     }
     old_dynamo, new_dynamo = statements("VpcClaimTables")
-    assert new_dynamo[:-1] == old_dynamo
-    assert new_dynamo[-1]["Action"] == "dynamodb:GetItem"
-    assert new_dynamo[-1]["Resource"] == f"arn:aws:dynamodb:{REGION}:{account}:table/{TIER_TABLE}"
-    assert new_dynamo[-1]["Condition"] == {
+    assert new_dynamo[:-2] == old_dynamo
+    read_tier, submit_tier = new_dynamo[-2:]
+    tier_arn = f"arn:aws:dynamodb:{REGION}:{account}:table/{TIER_TABLE}"
+    assert read_tier["Action"] == "dynamodb:GetItem" and read_tier["Resource"] == tier_arn
+    assert read_tier["Condition"] == {
         "StringEquals": {"aws:PrincipalAccount": account, "aws:RequestedRegion": REGION},
         "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["TENANT#*"]},
         "Null": {"dynamodb:LeadingKeys": "false"},
         "ArnEquals": {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}},
+    }
+    assert submit_tier["Action"] == "dynamodb:PutItem" and submit_tier["Resource"] == tier_arn
+    read_conditions = read_tier["Condition"]
+    assert submit_tier["Condition"] == {
+        **read_conditions,
+        "StringEquals": {**read_conditions["StringEquals"], "dynamodb:EnclosingOperation": "TransactWriteItems"},
+        "ForAllValues:StringEquals": {"dynamodb:Attributes": TIER_SUBMISSION_ATTRIBUTES},
+        "Null": {**read_conditions["Null"], "dynamodb:Attributes": "false"},
+        "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"},
     }
     instructions = proxy["Resources"]["ProxyToCoreIngress"]["Properties"]
     assert instructions["SourceSecurityGroupId"] == {"Ref": "CustomerProxySecurityGroupId"}
