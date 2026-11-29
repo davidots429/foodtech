@@ -71,6 +71,14 @@ def _transaction_token(table: str, operation: str, identifier: str, items: list[
     return str(uuid5(NAMESPACE_URL, f"{table}:{operation}:{identifier}:{digest}"))
 
 
+def _model_fields(value: Model) -> dict[str, Any]:
+    fields = asdict(value)
+    fields["tier"] = value.tier.value
+    for name in ("approved_at", "activated_at"):
+        fields[name] = _iso(fields[name])
+    return fields
+
+
 def _time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
@@ -214,11 +222,7 @@ class DynamoRegistry:
     def create_model(self, value: Model) -> None:
         if value.model_id == UNCONFIGURED_TIER1:
             raise ValueError("reserved request marker is not a model")
-        fields = asdict(value)
-        fields["tier"] = value.tier.value
-        for field in ("approved_at", "activated_at"):
-            fields[field] = _iso(fields[field])
-        self._put_new("MODEL", value.model_id, fields)
+        self._put_new("MODEL", value.model_id, _model_fields(value))
 
     def create_credential(self, value: Credential, *, vault_ref: str) -> None:
         if not vault_ref or not vault_ref.startswith("vault:"):
