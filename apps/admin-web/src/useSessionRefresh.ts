@@ -19,7 +19,7 @@ export async function loadSession(surface: "customer" | "admin"): Promise<Respon
 
 /** Refresh only when configured; the server retains the refresh token. */
 export function useSessionRefresh(surface: "customer" | "admin", session: RefreshSession | null,
-                                  report: (message: string) => void) {
+                                  report: (message: string) => void, onSessionEnded: () => void) {
   useEffect(() => {
     if (!session?.refresh_available) return;
     const controller = new AbortController();
@@ -34,15 +34,18 @@ export function useSessionRefresh(surface: "customer" | "admin", session: Refres
           method: "POST", credentials: "same-origin", signal: controller.signal,
           headers: { "X-CSRF-Token": session.csrf },
         });
+        if (controller.signal.aborted) return;
         if (response.status === 409) {
           if (++conflicts >= 6) { report("로그인 상태 갱신이 지연되었습니다. 다시 로그인해 주세요."); return; }
           timer = setTimeout(() => { void refresh(); }, 10_000); return;
         }
         if (response.status === 401 || response.status === 403) {
-          report("로그인 상태를 갱신하지 못했습니다. 다시 로그인해 주세요."); return;
+          onSessionEnded();
+          return;
         }
         if (!response.ok) throw new Error("refresh unavailable");
         const value: { expires_in: number } = await response.json();
+        if (controller.signal.aborted) return;
         if (!Number.isFinite(value.expires_in) || value.expires_in <= 0) throw new Error("invalid expiry");
         conflicts = 0;
         schedule(value.expires_in);
@@ -55,5 +58,5 @@ export function useSessionRefresh(surface: "customer" | "admin", session: Refres
     };
     schedule(session.expires_in);
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer); };
-  }, [surface, session?.csrf, session?.refresh_available, report]);
+  }, [surface, session, report, onSessionEnded]);
 }
