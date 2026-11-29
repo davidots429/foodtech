@@ -89,6 +89,12 @@ function App() {
     };
   }, []);
 
+  const changeTier = useCallback((csrf: string, tier: Session["tier"]) => {
+    const current = lifetime.current;
+    if (current?.csrf !== csrf || current.controller.signal.aborted) return;
+    setSession(previous => previous?.csrf === csrf && previous.tier !== tier ? { ...previous, tier } : previous);
+  }, []);
+
   const sessionCsrf = session?.csrf;
   useEffect(() => {
     const current = lifetime.current;
@@ -216,8 +222,7 @@ function App() {
       <CredentialEnrollment csrf={session.csrf} onRegistered={changeCredential} />
       <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}
         onCredentialIdChange={changeCredential} />
-      <TierConversion csrf={session.csrf} onTierChanged={tier => setSession(previous =>
-        previous?.csrf === session.csrf ? { ...previous, tier } : previous)} />
+      <TierConversion csrf={session.csrf} onTierChanged={changeTier} onSessionEnded={endSession} />
       <section><h2>계정 보안</h2><p>관리자 추가 인증에 사용할 인증 앱을 등록할 수 있습니다.</p>
         {totpCompleted ? null : !totpSecret ? <button type="button" onClick={() => void updateTotp("start")} disabled={totpBusy}>인증 앱 등록 시작</button> : <>
           <p>인증 앱에서 수동 설정을 선택하고 아래 등록 키를 입력하세요. 키와 인증 코드를 다른 사람에게 공유하지 마세요.</p>
