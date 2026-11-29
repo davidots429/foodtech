@@ -626,11 +626,11 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 
 `includeAiClaimWorkerAwsOnly=true`는 기존 격리 서브넷과 Worker 전용 보안 그룹을 출력한다. Worker의 TCP 443 송신은 AWS 인터페이스 엔드포인트 그룹과 S3·DynamoDB Prefix List로 제한하고, 그 서브넷에는 인터넷 기본 경로를 추가하지 않는다. 외부 모델 호출 없이 만료 Claim 정리와 SQS 수신·확인을 시험할 때 사용한다. 두 Worker 네트워크 옵션 중 하나를 선택한다.
 
-
 ### 개발용 고객 로컬 채팅 런타임
 
-기존 Core와 사설 Foundation을 배포할 때만 `includeCustomerLocalChat=true`로 선택한다. 별도 `provisionCustomerChatRuntime=true`는 Gateway Task와 정지 상태의 서비스를 등록한다. Gateway는 기존 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. Foundation의 사설 A 레코드와 Gateway 송신 규칙은 같은 검토된 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹과 TCP 8449, 추론 호스트 수신은 전용 Gateway 보안 그룹과 TCP 8450에 한정한다.
+`includeCustomerLocalChat=true`는 Foundation과 Core를 연결하고, `provisionCustomerChatRuntime=true`는 별도 Gateway Task와 기본 실행 수 0인 Service를 등록한다. Gateway는 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. Foundation의 사설 A 레코드와 Gateway의 송신 규칙은 같은 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹의 TCP 8449, 추론 릴레이 수신은 Gateway 보안 그룹의 TCP 8450으로 제한한다.
 
-적용 전 Cloud Map namespace와 hosted zone이 모두 Foundation VPC에 연결되어 있는지 확인한다. `CustomerChatInferencePrivateIp`가 담당 호스트의 고정 사설 IP인지, `CustomerChatInferenceHostSecurityGroupId`가 그 ENI에 붙은 전용 그룹인지 확인한다. 이 정의에는 추론 호스트 리소스가 없다. 호스트에서 Ollama를 루프백에 바인딩하고, 추론 릴레이에 검토한 서버 Secret 버전의 인증서·키를 안전한 초기화 경로로 전달한다. 실행 시 인스턴스 프로파일, Task 역할, AWS 자격증명 없이 기동되는지 검증한다.
-
-동일한 리뷰에서 선택한 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트의 ARN과 Secret 버전 ID를 Foundation의 Secrets Manager endpoint 정책과 각 Task에 동일하게 설정한다. Task 실행 역할은 해당 버전에만 접근하며 애플리케이션 역할은 TLS 저장소에 접근하지 않는다. 기본 서비스 수는 0이다. 승인된 모델과 공급자·프로젝트 월 한도를 확인하고, 고객 한도 자동 준비를 켜려면 승인된 월 호출 회수를 명시한다. AWS 적용과 실제 기동, 인증서 유효 기간 내 종단간 시험은 별도 검토한다.
+1. Foundation이 `REVIEW_IN_PROGRESS`이면 먼저 `includeCustomerLocalChat`을 끈 기본 Foundation의 변경 세트를 검토하고 별도 승인 후 적용한다. VPC·격리 서브넷·클러스터와 Core 보안 그룹의 실제 출력을 확인한다.
+2. Intake 네트워크에서 `ai-claim.foodtech.internal` 사설 Cloud Map namespace를 준비하고 namespace와 hosted zone이 모두 해당 VPC에 연결됐는지 확인한다. 추론 호스트를 같은 VPC에 별도 준비한다. 고정 사설 IP는 `CustomerChatInferencePrivateIp`, 해당 ENI의 전용 보안 그룹은 `CustomerChatInferenceHostSecurityGroupId`로 대조한다. Ollama는 루프백에 바인딩하고, 검토한 추론 서버 Secret 버전의 인증서와 키는 승인된 초기화 경로를 통해 호스트에 전달한다. 호스트에 인스턴스 프로파일·Task 역할·AWS 자격증명이 없는지 확인한다.
+3. `includeCustomerLocalChat=true`를 켜고 Foundation의 추가 변경과 Core·Gateway의 정지 상태 Task/Service 정의를 검토한다. Core 클라이언트·Gateway 서버·Gateway 추론 클라이언트의 완전한 Secret ARN과 버전 ID를 Foundation의 Secrets Manager 엔드포인트 정책과 해당 Task에 동일하게 설정한다. 추론 서버 번들은 호스트에만 전달한다. 실행 역할의 허용 버전과 KMS 암호화 문맥을 대조하고 승인된 이미지 digest를 사용한다.
+4. 모델 승인, 월 공급자·프로젝트·고객 한도, 인증서 유효 기간을 확인한다. 고객 한도 자동 준비를 켜면 승인된 월 호출 횟수를 명시한다. 별도 기동 승인 후 Gateway부터 올리고 ECS 상태, 사설 DNS, 릴레이 mTLS와 승인된 합성 채팅을 확인한다. Gateway 검증이 통과한 뒤 채팅 설정이 포함된 Core를 시작하고 고객 화면에서 로그인·채팅을 검증한다.
