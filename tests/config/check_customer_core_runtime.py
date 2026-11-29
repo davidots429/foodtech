@@ -51,7 +51,9 @@ def verify_runtime(template, account):
             "Fn::Join": ["", [{"Ref": surface.capitalize() + "Web"}, f"/api/auth/{surface}/callback"]],
         }
     assert env["FOODTECH_AUTH_REFRESH_KEY_ARN"] == {"Ref": "AuthRefreshKeyArn"}
-    assert service["DesiredCount"] == 0 and service["EnableExecuteCommand"] is False
+    assert service["DesiredCount"] == {"Ref": "DesiredCount"} and service["EnableExecuteCommand"] is False
+    desired = template["Parameters"]["DesiredCount"]
+    assert (desired["Type"], desired["Default"], set(desired["AllowedValues"])) == ("Number", 0, {"0", "1"})
     assert service["TaskDefinition"] == {"Ref": "CoreTask"} and "LoadBalancers" not in service
     assert service["NetworkConfiguration"]["AwsvpcConfiguration"] == {
         "AssignPublicIp": "DISABLED",
@@ -316,7 +318,7 @@ def verify_access_only(template, promotion):
     }
     assert service.keys() - access.keys() == {"CoreTask", "CoreRecords", "CoreService"}
     assert {key: service[key] for key in access} == access
-    assert service["CoreService"]["Properties"]["DesiredCount"] == 0
+    assert service["CoreService"]["Properties"]["DesiredCount"] == {"Ref": "DesiredCount"}
     assert service["CoreService"]["Properties"]["TaskDefinition"] == {"Ref": "CoreTask"}
     assert template["Metadata"]["AWSToolsMetrics"]["AWSAgentToolkit"] == "aws-cloudformation@3"
     assert not template.get("Outputs")
