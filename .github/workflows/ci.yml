@@ -717,6 +717,21 @@ jobs:
       - name: Verify the production customer proxy with synthetic upstreams
         run: python3 tests/config/customer_web_proxy_smoke.py --image foodtech-ci/customer-web:test
 
+  admin-web-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/containers/admin-web.Dockerfile
+          push: false
+          load: true
+          tags: foodtech-ci/admin-web:test
+      - name: Verify the production admin proxy with a synthetic upstream
+        run: python3 tests/config/admin_web_proxy_smoke.py --image foodtech-ci/admin-web:test
+
   mock-image:
     runs-on: ubuntu-latest
     steps:
