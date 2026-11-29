@@ -12,7 +12,8 @@ import { customerCoreRegistrationTlsName } from "./credential-registration-netwo
 
 const serviceName = "foodtech-customer-core-api-dev";
 const dnsLabel = "core";
-const port = 8080;
+export const customerCoreApiHostname = `${dnsLabel}.${claimNamespaceName}`;
+export const customerCoreApiPort = 8080;
 export const customerCoreLogGroup = "/foodtech/dev/customer-core-api";
 export const customerCoreTierTable = "foodtech-tier-requests-dev";
 export const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
@@ -248,7 +249,7 @@ export class CustomerCoreRuntimeStack extends Stack {
         ...(secrets.length ? {
           mountPoints: [{ sourceVolume: "tls", containerPath: "/run/foodtech-tls", readOnly: false }], secrets,
         } : {}),
-        portMappings: [{ containerPort: port, protocol: "tcp" }],
+        portMappings: [{ containerPort: customerCoreApiPort, protocol: "tcp" }],
         healthCheck: {
           command: ["CMD", "python", "-c",
             "from http.client import HTTPConnection; client = HTTPConnection('127.0.0.1', 8080, timeout=3); client.request('GET', '/healthz'); raise SystemExit(client.getresponse().status != 200)"],
@@ -280,8 +281,8 @@ export class CustomerCoreRuntimeStack extends Stack {
       serviceRegistries: [{ registryArn: records.attrArn }],
       enableExecuteCommand: false,
     });
-    new CfnOutput(this, "CustomerCoreApiHostname", { value: `${dnsLabel}.${claimNamespaceName}` });
-    new CfnOutput(this, "CustomerCoreApiPort", { value: String(port) });
+    new CfnOutput(this, "CustomerCoreApiHostname", { value: customerCoreApiHostname });
+    new CfnOutput(this, "CustomerCoreApiPort", { value: String(customerCoreApiPort) });
     new CfnOutput(this, "CoreTaskDefinitionArn", { value: task.ref });
     new CfnOutput(this, "CoreServiceArn", { value: service.ref });
     this.templateOptions.description = "Stopped private customer Core API for development authentication and customer home";

@@ -617,6 +617,10 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 `provisionCustomerWebRuntime=true`는 고정 고객 웹 이미지의 Task와 사설 Fargate Service를 정의한다. 실행 역할은 고객 웹 ECR pull과 전용 로그만 허용하며 애플리케이션 Task 역할은 없다. 비루트 컨테이너의 읽기 전용 파일시스템에 쓰기 가능한 임시 `/tmp`를 연결한다. 실행 수 기본값은 0이다.
 
+`customerWebRuntimeMode=task-only`를 함께 지정하면 같은 개발 스택에서 Task 정의, 실행 역할과 정책, 7일 보존 로그만 검토할 수 있다. `CustomerWebImageUri`에는 검증한 ECR digest, `CustomerCoreApiHostname`과 `CustomerCoreApiPort`에는 `core.ai-claim.foodtech.internal`과 `8080`을 전달한다. Claim upstream은 `business.ai-claim.foodtech.internal:8080`으로 고정된다. 서비스나 네트워크 적용은 별도 변경 세트에서 검토한다.
+
+이후 같은 스택을 기본 `service` 모드로 업데이트할 때에는 세 입력에 `UsePreviousValue`를 지정하고 추가 네트워크 입력과 `DesiredCount=0`을 확인한다. 전환 검토에서 Task 정의·역할·로그 교체 없이 서비스와 보안 그룹 규칙만 추가되는지 확인한다. 서비스 전환 이후에는 `task-only` 모드로 되돌리면 서비스와 규칙이 제거된다.
+
 `includeCustomerWebProxy=true`인 AI Claim 기반 스택의 고객 프록시 그룹을 사용한다. 해당 그룹에는 AWS 엔드포인트 및 이미지 계층 접근을 부여한다. 기존 고객 API의 사설 DNS·포트·보안 그룹, 동일 VPC의 HTTPS 종료 계층 그룹과 기존 ALB IP Target Group을 전달한다. Target Group은 HTTP 8080, `/healthz`, 성공 코드 204를 사용한다. 외부 AI 연결은 `FoodtechAiClaimBusinessNetwork-dev`에서 같은 프록시 그룹으로 연결한다. HTTPS 리스너를 만들거나 서비스를 실행하는 작업에는 별도 검토가 필요하다.
 
 `provisionAdminWebPublishing=true`는 `FoodtechAdminWebPublishing-dev`를 선택한다. 시드니 개발 계정의 `foodtech/admin-web-dev` 비공개 ECR 저장소에 AES256·불변 태그·게시 시 스캔을 설정한다. 전용 게시 역할은 등록된 OIDC provider와 확인한 `main` subject만 신뢰하며 이 저장소의 게시와 메타데이터 조회로 권한을 제한한다.
