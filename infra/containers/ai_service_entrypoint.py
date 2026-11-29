@@ -31,6 +31,10 @@ def service_settings():
             "foodtech_ai_gateway.serve_customer_chat",
             chat_tls_paths("SERVER_CERT", "SERVER_KEY", "CLIENT_CA", "CLIENT_CERT"),
         ),
+        "customer-chat-inference": (
+            "foodtech_ai_gateway.serve_customer_chat_inference",
+            chat_tls_paths("INFERENCE_SERVER_CERT", "INFERENCE_SERVER_KEY", "INFERENCE_CLIENT_CA", "INFERENCE_CLIENT_CERT"),
+        ),
         "ai-claim-worker": ("foodtech_ai_gateway.run_claim_worker", {}),
         "ai-claim-sweeper": ("foodtech_ai_gateway.run_claim_sweeper", {}),
         "customer-core-business-api": ("foodtech_business_api.serve_customer_core_api", {}),
@@ -111,6 +115,10 @@ def main() -> None:
             )})
     if service == "customer-chat-gateway" and os.environ.get("FOODTECH_CUSTOMER_CHAT_ENABLED") != "true":
         raise ValueError("Customer chat Gateway disabled")
+    if service == "customer-chat-gateway" and "FOODTECH_CUSTOMER_CHAT_INFERENCE_ORIGIN" in os.environ:
+        paths.update(chat_tls_paths("INFERENCE_SERVER_CERT", "INFERENCE_CLIENT_CERT", "INFERENCE_CLIENT_KEY"))
+    if service == "customer-chat-inference" and os.environ.get("FOODTECH_CUSTOMER_CHAT_INFERENCE_ENABLED") != "true":
+        raise ValueError("Customer chat inference disabled")
     if probe == "true":
         needed = {
             "tonkatsu-business-api": ("BROKER_SERVER_CERT", "BFF_CERT", "BFF_KEY", "GATEWAY_RECORDS_SERVER_CERT",
@@ -130,7 +138,9 @@ def main() -> None:
         materials[path_name] = material
 
     if materials:
-        volume = "/run/foodtech-tls" if service in {"claim-business-api", "customer-core-business-api", "customer-chat-gateway"} else None
+        volume = "/run/foodtech-tls" if service in {
+            "claim-business-api", "customer-core-business-api", "customer-chat-gateway", "customer-chat-inference",
+        } else None
         directory = tempfile.mkdtemp(prefix="foodtech-tls-", dir=volume)
         os.chmod(directory, 0o700)
     for path_name, material in materials.items():

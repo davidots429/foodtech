@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
 
 from .combi_tls import client_leaf_pin, pinned_http_protocol
+from .customer_chat_inference import CustomerChatInferenceTLS, MODEL, PREFIX as INFERENCE_PREFIX
 from .main import ChatMessage, InvokeExecution, RecipeScopeRequest, _service, _trial_limits, registry_conflict
 from .ollama import OllamaClient
 from .policy import Caller, Execution, Feature
@@ -61,7 +62,7 @@ def build_app(pin, *, ollama, service_factory=_service, trial_limits=_trial_limi
                                     expected_epoch=body.auth_epoch)
         execution_id = str(uuid4())
         execution = Execution(execution_id, body.tenant_id, Feature.GENERAL_GUIDE,
-                              "llama3.1:8b", None, "CUSTOMER", Decimal("0"), chat_auth_epoch=body.auth_epoch)
+                              MODEL, None, "CUSTOMER", Decimal("0"), chat_auth_epoch=body.auth_epoch)
         await asyncio.to_thread(service.registry.create_execution, execution)
         return JSONResponse({"execution_id": execution_id, "state": "PENDING"}, status_code=201, headers=NO_STORE)
 
@@ -95,6 +96,18 @@ def server_config(*, server_cert, server_key, client_ca, client_certificate, oll
     return config
 
 
+def configured_ollama(env, bind_host):
+    origin = env.get(INFERENCE_PREFIX + "ORIGIN")
+    credential_names = ("SERVER_CERT", "CLIENT_CERT", "CLIENT_KEY")
+    if (origin is None and bind_host in {"127.0.0.1", "localhost"}
+            and not any(INFERENCE_PREFIX + name in env for name in credential_names)):
+        return OllamaClient(timeout=85)
+    if not origin or not all(env.get(INFERENCE_PREFIX + name) for name in credential_names):
+        raise ValueError("customer chat Gateway requires the private inference endpoint")
+    tls = CustomerChatInferenceTLS(*(env[INFERENCE_PREFIX + name] for name in credential_names))
+    return OllamaClient(origin, timeout=85, private_tls=tls)
+
+
 def main():
     if (os.getenv(PREFIX + "ENABLED") != "true" or os.getenv("FOODTECH_STAGE") != "dev"
             or os.getenv("FOODTECH_AI_REGISTRY_TABLE") != "foodtech-ai-execution-registry-dev"
@@ -102,10 +115,12 @@ def main():
             or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"
             or os.getenv("FOODTECH_CREDENTIAL_VAULT_TABLE") or os.getenv("FOODTECH_CREDENTIAL_KMS_KEY_ARNS")):
         raise ValueError("customer chat requires the dedicated development Gateway settings")
+    host = os.getenv(PREFIX + "BIND_HOST", "127.0.0.1")
+    ollama = configured_ollama(os.environ, host)
     config = server_config(
         server_cert=os.environ[PREFIX + "SERVER_CERT"], server_key=os.environ[PREFIX + "SERVER_KEY"],
         client_ca=os.environ[PREFIX + "CLIENT_CA"], client_certificate=os.environ[PREFIX + "CLIENT_CERT"],
-        ollama=OllamaClient(timeout=85), host=os.getenv(PREFIX + "BIND_HOST", "127.0.0.1"),
+        ollama=ollama, host=host,
         port=int(os.getenv(PREFIX + "PORT", "8449")),
     )
     uvicorn.Server(config).run()

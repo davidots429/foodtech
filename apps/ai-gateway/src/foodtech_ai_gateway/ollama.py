@@ -6,16 +6,13 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .customer_chat_inference import (
+    CHAT_SYSTEM, MODEL as CUSTOMER_CHAT_MODEL, CustomerChatInferenceTLS, customer_chat_history,
+)
 from .tonkatsu_ollama_tls import TonkatsuInferenceTLS
 
 TONKATSU_INFERENCE_MODEL = "llama3.1:8b"
-
-CHAT_SYSTEM = ("스마트키친 조리 의사결정 지원 대화입니다. 이전 대화는 참고 자료입니다. "
-               "확인되지 않은 측정값을 만들지 말고, 안전 이상은 현장 운영자 확인을 안내하세요. "
-               "장비를 직접 제어하거나 권장값을 자동 적용한다고 말하지 마세요. "
-               "마지막 사용자 질문에 한국어로 간결하게 답하세요. 합성 작업 맥락이 제공되면 "
-               "기록된 상태만 설명하고 누락값을 추정하지 마세요. 조리 설정 변경값이나 "
-               "안전 합격을 확정하지 말고 운영자 확인이 필요함을 안내하세요.")
+OLLAMA_OPTIONS = {"num_ctx": 4096, "num_predict": 128}
 
 
 class OllamaFailure(Exception):
@@ -34,9 +31,10 @@ class OllamaResult:
 class OllamaClient:
     def __init__(self, base_url: str = "http://127.0.0.1:11434", *, timeout: float = 180,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 private_tls: TonkatsuInferenceTLS | None = None):
+                 private_tls: TonkatsuInferenceTLS | CustomerChatInferenceTLS | None = None):
         self.verify = True
         self.private = private_tls is not None
+        self.customer_chat_relay = isinstance(private_tls, CustomerChatInferenceTLS)
         if private_tls is not None:
             if transport is not None:
                 raise ValueError("private inference requires the native TLS transport")
@@ -44,7 +42,7 @@ class OllamaClient:
         else:
             parsed = urlparse(base_url)
             if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or \
-                    parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query:
+                    parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
                 raise ValueError("Ollama must be bound to the local loopback address")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -63,17 +61,28 @@ class OllamaClient:
                                              "format": schema}, chat=True)
 
     async def _request(self, endpoint: str, body: dict, *, chat: bool) -> OllamaResult:
-        if self.private and (endpoint != "chat" or not isinstance(body.get("format"), dict)
-                             or body.get("model") != TONKATSU_INFERENCE_MODEL):
+        if self.customer_chat_relay:
+            if (endpoint != "chat" or set(body) != {"model", "messages"}
+                    or body["model"] != CUSTOMER_CHAT_MODEL or not customer_chat_history(body["messages"])):
+                raise OllamaFailure("OLLAMA_PRIVATE_REQUEST_INVALID")
+        elif self.private and (endpoint != "chat" or not isinstance(body.get("format"), dict)
+                               or body.get("model") != TONKATSU_INFERENCE_MODEL):
             raise OllamaFailure("OLLAMA_PRIVATE_REQUEST_INVALID")
         try:
             async with httpx.AsyncClient(timeout=self.timeout, trust_env=False,
                                          transport=self.transport, verify=self.verify, follow_redirects=False) as client:
                 async with client.stream(
                     "POST", f"{self.base_url}/api/{endpoint}", headers={"Accept-Encoding": "identity"},
-                    json={**body, "stream": False, "options": {"num_ctx": 4096, "num_predict": 128}},
+                    json={**body, "stream": False, "options": OLLAMA_OPTIONS},
                 ) as response:
+                    if self.customer_chat_relay and response.status_code == 504:
+                        raise OllamaFailure("OLLAMA_TIMEOUT")
                     response.raise_for_status()
+                    if self.customer_chat_relay and (
+                        response.headers.get("Cache-Control") != "no-store"
+                        or response.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"
+                    ):
+                        raise OllamaFailure("OLLAMA_RESPONSE_INVALID")
                     if self.private and response.headers.get("Content-Encoding", "identity") != "identity":
                         raise OllamaFailure("OLLAMA_RESPONSE_INVALID")
                     payload = bytearray()
