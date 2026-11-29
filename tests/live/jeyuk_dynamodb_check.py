@@ -39,7 +39,8 @@ FIXTURE = ROOT / "fixtures/jeyuk-small-process-v2.json"
 MOCK_DLL = ROOT / "apps/mock-control/bin/Release/net10.0/MockControl.dll"
 
 
-def csharp_samples(fixture_id: str, fixture_path: Path = FIXTURE, logical_start_at: str | None = None) -> list[str]:
+def csharp_samples(fixture_id: str, fixture_path: Path = FIXTURE, logical_start_at: str | None = None, *,
+                   timeout: float | None = None) -> list[str]:
     dotnet = shutil.which("dotnet")
     if not dotnet or not MOCK_DLL.is_file():
         raise RuntimeError("Build the .NET 10 Mock in Release mode and add dotnet to PATH.")
@@ -51,7 +52,7 @@ def csharp_samples(fixture_id: str, fixture_path: Path = FIXTURE, logical_start_
         source, output = (Path(directory) / name for name in ("fixture.json", "samples.jsonl"))
         source.write_text(json.dumps(fixture), encoding="utf-8")
         subprocess.run([dotnet, str(MOCK_DLL), "simulate-jeyuk", "--fixture", str(source),
-                        "--output", str(output)], check=True, capture_output=True)
+                        "--output", str(output)], check=True, capture_output=True, timeout=timeout)
         return output.read_text().splitlines()
 
 
