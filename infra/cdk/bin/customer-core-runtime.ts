@@ -14,6 +14,28 @@ export const customerCoreLogGroup = "/foodtech/dev/customer-core-api";
 export const customerCoreTierTable = "foodtech-tier-requests-dev";
 export const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
 const sessionTable = "foodtech-auth-sessions-dev";
+export const customerCoreCookingTable = "foodtech-cooking-jobs-dev";
+const uuid = "????????-????-????-????-????????????";
+const customer = `SCOPE#USER#${uuid}`;
+const jobKey = `${customer}#JOB#${uuid}`;
+const listingKey = `${customer}#JOBS`;
+const aggregateKey = `${customer}#AGGREGATE#${"?".repeat(64)}`;
+const cookingKeys = [jobKey, listingKey, aggregateKey];
+export const customerCoreCookingPermissions = [
+  { actions: ["dynamodb:GetItem", "dynamodb:Query"], keys: cookingKeys, transaction: false },
+  { actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], keys: cookingKeys, transaction: true },
+  { actions: ["dynamodb:ConditionCheckItem"], keys: [jobKey, aggregateKey], transaction: true },
+];
+
+export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>, transaction = false) {
+  return {
+    "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
+    Null: { "dynamodb:LeadingKeys": "false" },
+    StringEquals: { ...equals, ...(transaction ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}) },
+    ...(transaction ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
+  };
+}
+
 const refreshContextEquals = {
   "kms:EncryptionContext:purpose": "COGNITO_REFRESH_TOKEN",
   "kms:EncryptionContext:environment": "dev",
@@ -55,6 +77,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     const registration = registrationEnabled ? {
       secret: input("CustomerCoreRegistrationTlsMaterialArn",
         `^arn:aws:secretsmanager:${region}:${account}:secret:${customerCoreRegistrationTlsName}-[A-Za-z0-9]{6}$`,
@@ -113,14 +136,10 @@ export class CustomerCoreRuntimeStack extends Stack {
     }
 
     const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/${name}`;
-    const scopedKeys = (keys: string[]) => ({
-      "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
-      Null: { "dynamodb:LeadingKeys": "false" },
-      StringEquals: regional,
-    });
+    const scopedKeys = (keys: string[]) => customerCoreKeyConditions(keys, regional);
     const sessions = `CUSTOMER#SESSION#${"?".repeat(43)}`;
     const flows = `CUSTOMER#FLOW#${"?".repeat(43)}`;
-    const user = "USER#????????-????-????-????-????????????";
+    const user = `USER#${uuid}`;
     const fence = "CONTROL#PRINCIPAL_ENROLLMENT";
     // The customer launcher and private Claim reader must share the scoped keys.
     allow(business, ["dynamodb:PutItem", "dynamodb:DeleteItem"], table(sessionTable), scopedKeys([flows]));
@@ -140,6 +159,12 @@ export class CustomerCoreRuntimeStack extends Stack {
       StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
     });
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
+    if (cookingEnabled) {
+      allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable), customerCoreKeyConditions([user], regional, true));
+      for (const { actions, keys, transaction } of customerCoreCookingPermissions) {
+        allow(business, actions, table(customerCoreCookingTable), customerCoreKeyConditions(keys, regional, transaction));
+      }
+    }
     // Refresh/revoke/TOTP operations use Cognito caller-provided tokens, not IAM.
     allow(business, ["cognito-idp:AdminGetUser"], Fn.join("", [
       `arn:aws:cognito-idp:${region}:${account}:userpool/`, pool,
@@ -152,6 +177,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_ENVIRONMENT: stage,
       FOODTECH_AUTH_TABLE: sessionTable,
       FOODTECH_TIER_TABLE: customerCoreTierTable,
+      ...(cookingEnabled ? { FOODTECH_CUSTOMER_CORE_COOKING_TABLE: customerCoreCookingTable } : {}),
       FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
       FOODTECH_COGNITO_DOMAIN: domain,
       FOODTECH_CUSTOMER_CLIENT_ID: customerId,

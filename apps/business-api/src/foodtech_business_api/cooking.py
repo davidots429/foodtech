@@ -81,6 +81,9 @@ async def _context(request: Request, *, write: bool = False):
     session = await _session(request, "customer")
     if write:
         _csrf(request, session)
+    scoped_store = getattr(request.app.state, "customer_core_cooking_store", None)
+    if scoped_store is not None:
+        return session, scoped_store(request)
     if os.getenv("FOODTECH_SECURE_COOKIES", "true").lower() == "true" and not os.getenv("FOODTECH_COOKING_TABLE"):
         raise HTTPException(503, "배포 환경에는 공유 조리작업 저장소가 필요합니다.")
     return session, get_cooking_store()

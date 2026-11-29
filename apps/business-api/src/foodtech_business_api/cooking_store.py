@@ -1888,5 +1888,7 @@ def _store(table_name: str, auth_table_name: str = '') -> CookingStore:
     return DynamoCookingStore(table_name, auth_table_name) if table_name else MemoryCookingStore()
 
 
-def get_cooking_store() -> CookingStore:
-    return _store(os.getenv("FOODTECH_COOKING_TABLE", ""), os.getenv("FOODTECH_AUTH_TABLE", ""))
+def get_cooking_store(*, table_name: str | None = None) -> CookingStore:
+    if table_name is None:
+        table_name = os.getenv("FOODTECH_COOKING_TABLE", "")
+    return _store(table_name, os.getenv("FOODTECH_AUTH_TABLE", ""))

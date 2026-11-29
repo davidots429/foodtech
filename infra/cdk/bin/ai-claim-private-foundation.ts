@@ -7,7 +7,8 @@ import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
-import { customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
+import { customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
+  customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
   customerCoreTierTable } from "./customer-core-runtime.js";
 import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
@@ -32,6 +33,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     if (registrationEnabled && !coreEnabled) {
       throw new Error("Private credential registration requires the Customer Core foundation lane");
+    }
+    const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
+    if (cookingEnabled && !coreEnabled) {
+      throw new Error("Customer cooking requires the Customer Core foundation lane");
     }
     const workerEgress = this.node.tryGetContext("includeAiClaimWorkerEgress") === "true";
     const workerAwsOnly = this.node.tryGetContext("includeAiClaimWorkerAwsOnly") === "true";
@@ -259,6 +264,15 @@ export class AiClaimPrivateFoundationStack extends Stack {
         "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["CREDENTIAL#????????-????-????-????-????????????"] },
         Null: { "dynamodb:LeadingKeys": "false" },
       }));
+    }
+    if (cookingEnabled) {
+      const resource = `arn:aws:dynamodb:${region}:${account}:table/${customerCoreCookingTable}`;
+      for (const { actions, keys, transaction } of customerCoreCookingPermissions) {
+        dynamo.addToPolicy(new iam.PolicyStatement({
+          principals: [new iam.AnyPrincipal()], actions, resources: [resource],
+          conditions: customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, transaction),
+        }));
+      }
     }
     dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
     if (coreEnabled) {
