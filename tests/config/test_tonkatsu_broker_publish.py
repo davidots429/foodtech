@@ -132,38 +132,57 @@ class TonkatsuBrokerPublisherTests(unittest.TestCase):
             if "run" in step:
                 subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
 
-    def test_customer_web_publisher_uses_only_its_reviewed_target(self):
-        env = {**self.env, "PUBLISH_ROLE_ARN": "arn:aws:iam::123456789012:role/foodtech-customer-web-publish-dev"}
-        repository = {key: value.replace("tonkatsu-broker-dev", "customer-web-dev") if isinstance(value, str) else value
+    def test_web_publishers_use_only_their_reviewed_targets(self):
+        for service, peer in (("customer-web", "admin-web"), ("admin-web", "customer-web")):
+            with self.subTest(service=service):
+                self.verify_web_publisher(service, peer)
+
+    def verify_web_publisher(self, service, peer):
+        env = {**self.env, "PUBLISH_ROLE_ARN": f"arn:aws:iam::123456789012:role/foodtech-{service}-publish-dev"}
+        repository = {key: value.replace("tonkatsu-broker-dev", f"{service}-dev") if isinstance(value, str) else value
                       for key, value in self.repository.items()}
-        candidate = publish.manifest(env, "sha256:" + "a" * 64, service="customer-web")
-        self.assertEqual(candidate["workload"], "customer-web")
-        self.assertIn("/foodtech/customer-web-dev@sha256:", candidate["image_uri"])
-        self.assertEqual(publish.verify_repository(env, {"repositories": [repository]}, service="customer-web"),
+        candidate = publish.manifest(env, "sha256:" + "a" * 64, service=service)
+        self.assertEqual(candidate["workload"], service)
+        self.assertIn(f"/foodtech/{service}-dev@sha256:", candidate["image_uri"])
+        self.assertEqual(publish.verify_repository(env, {"repositories": [repository]}, service=service),
                          {"repository_verified": True})
+        peer_role = env["PUBLISH_ROLE_ARN"].replace(service, peer)
+        peer_repo = {key: value.replace(service, peer) if isinstance(value, str) else value
+                     for key, value in repository.items()}
         for candidate_env, candidate_repo in (
             (self.env, repository),
             (env, self.repository),
+            ({**env, "PUBLISH_ROLE_ARN": peer_role}, repository),
+            (env, peer_repo),
             ({**env, "EXPECTED_SOURCE_SHA": "b" * 40}, repository),
             ({**env, "GITHUB_REF": "refs/heads/feature"}, repository),
         ):
             with self.assertRaises(ValueError):
-                publish.verify_repository(candidate_env, {"repositories": [candidate_repo]}, service="customer-web")
+                publish.verify_repository(candidate_env, {"repositories": [candidate_repo]}, service=service)
 
-        path = ".github/workflows/publish-customer-web-image.yml"
-        self.assertEqual(publish.workflow("customer-web"), f"{publish.common.REPOSITORY}/{path}@refs/heads/main")
+        path = f".github/workflows/publish-{service}-image.yml"
+        self.assertEqual(publish.workflow(service), f"{publish.common.REPOSITORY}/{path}@refs/heads/main")
         workflow = yaml.load((ROOT / path).read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["operation"]["default"], "inspect")
         job, = workflow["jobs"].values()
         steps = job["steps"]
+        inspect, = [index for index, step in enumerate(steps) if " inspect --service " in step.get("run", "")]
+        target, = [index for index, step in enumerate(steps) if step.get("id") == "target"]
         build, = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("docker/build-push-")]
-        smoke, = [index for index, step in enumerate(steps) if "customer_web_proxy_smoke.py" in step.get("run", "")]
+        smoke_file = service.replace("-", "_") + "_proxy_smoke.py"
+        smoke, = [index for index, step in enumerate(steps) if smoke_file in step.get("run", "")]
         auth, = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("aws-actions/")]
-        self.assertLess(build, smoke)
-        self.assertLess(smoke, auth)
-        self.assertEqual(steps[build]["with"]["file"], "infra/containers/customer-web.Dockerfile")
+        verification, = [index for index, step in enumerate(steps) if " verify-repository " in step.get("run", "")]
+        push, = [index for index, step in enumerate(steps) if "docker push" in step.get("run", "")]
+        self.assertEqual(sorted((inspect, target, build, smoke, auth, verification, push)),
+                         [inspect, target, build, smoke, auth, verification, push])
+        self.assertEqual(steps[build]["with"]["file"], f"infra/containers/{service}.Dockerfile")
         self.assertEqual(steps[build]["with"]["push"], "false")
+        self.assertEqual(steps[auth]["with"]["role-duration-seconds"], "900")
+        self.assertIn(f"foodtech/{service}-dev", steps[verification]["run"])
+        self.assertIn("describe-images", steps[push]["run"])
+        self.assertIn(f"manifest --service {service}", steps[push]["run"])
         for step in steps:
             if "aws " in step.get("run", "") or step.get("uses", "").startswith(("aws-actions/", "docker/")):
                 self.assertEqual(step["if"], "inputs.operation == 'publish'")
