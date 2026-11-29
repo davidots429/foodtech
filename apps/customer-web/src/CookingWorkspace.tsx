@@ -13,7 +13,7 @@ import { TonkatsuBatch } from "./TonkatsuBatch";
 import { TonkatsuInitialContext } from "./TonkatsuInitialContext";
 import { JeyukFeeds } from "./JeyukFeeds";
 
-type Props = { csrf: string; cookingChatEnabled?: boolean };
+type Props = { csrf: string; cookingChatEnabled?: boolean; onSessionEnded: (csrf: string) => void };
 type ScoreForm = Record<ScoreKey, number | "">;
 type ObservationForm = Record<ScoreKey, string>;
 type Comparison = {
@@ -205,7 +205,7 @@ function scoreLabel(value: number): string {
   return ["", "매우 나쁨", "나쁨", "보통", "좋음", "매우 좋음"][value] ?? "";
 }
 
-export function CookingWorkspace({ csrf, cookingChatEnabled = true }: Props) {
+export function CookingWorkspace({ csrf, cookingChatEnabled = true, onSessionEnded }: Props) {
   const [job, setJob] = useState<CookingJob | null>(null);
   const [current, setCurrent] = useState<CurrentAssessment | null>(null);
   const [processView, setProcessView] = useState<ProcessAssessmentView | null>(null);
@@ -895,7 +895,7 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true }: Props) {
               <p>원본 작업: <code>{job.recipe_candidate_selection.source_job_id}</code> · 승인 버전 {job.recipe_candidate_selection.review_version}</p>
               <p>권고 조건은 계획 참조입니다. 장비 설정·공정 판정 기준을 자동 변경하지 않으며 이 작업의 안전·평가는 별도로 확인합니다.</p>
             </div>}
-            {cookingChatEnabled && <LocalChat key={job.job_id} csrf={csrf} jobId={job.job_id} />}
+            {cookingChatEnabled && <LocalChat key={job.job_id} csrf={csrf} jobId={job.job_id} onSessionEnded={onSessionEnded} />}
             <RecommendationEvidence key={`${job.job_id}-${job.version}-${comparisonFreshness === "CURRENT" ? comparison?.comparison_id ?? "" : ""}`}
               jobId={job.job_id} csrf={csrf} menu={job.menu} equipmentProfile={job.equipment_profile} onCreated={id => { void refresh(id).catch(() => setError("생성된 작업을 불러오지 못했습니다. 작업 ID로 다시 조회해 주세요.")); }} comparisonId={comparisonFreshness === "CURRENT" ? comparison?.comparison_id : undefined} />
             {job.equipment_profile === "synthetic-fryer-approved-v2" && <TonkatsuBatch key={job.job_id} job={job} csrf={csrf} onSaved={() => refresh(job.job_id)} />}

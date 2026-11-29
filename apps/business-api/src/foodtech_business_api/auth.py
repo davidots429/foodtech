@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 import jwt
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -27,6 +28,7 @@ FLOW_COOKIE = "ft_login_flow"
 FLOW_SECONDS = 300
 SESSION_SECONDS = 3600
 REFRESH_SESSION_SECONDS = 8 * 3600
+REFRESH_LEASE_SECONDS = 30
 DEMO_NOTICE = "실제 과금이 발생하지 않으며 사업자 진위 조회를 수행하지 않는 비영리 시연 기능입니다."
 ADMIN_ACR = "urn:cognito:loa:4"
 _DEV_COGNITO_ISSUER = re.compile(
@@ -306,7 +308,9 @@ async def _refresh_fields(session_id: str, surface: str, token: object) -> dict:
 
 
 def _cognito_refresh(client_id: str, token: str) -> dict:
-    client = boto3.client("cognito-idp", region_name="ap-southeast-2")
+    # A lost response can follow a successful rotation. Send one exchange only.
+    client = boto3.client("cognito-idp", region_name="ap-southeast-2",
+                          config=Config(retries={"total_max_attempts": 1, "mode": "standard"}))
     return client.get_tokens_from_refresh_token(ClientId=client_id, RefreshToken=token)["AuthenticationResult"]
 
 
@@ -472,8 +476,6 @@ async def _session(request: Request, surface: str, *, allow_expired_access: bool
     session = await asyncio.to_thread(store.read_session, session_id)
     if not session or session.surface != surface:
         raise HTTPException(401, "로그인이 필요합니다.")
-    if not allow_expired_access and session.access_expires is not None and session.access_expires <= time.time():
-        raise HTTPException(401, "세션 갱신이 필요합니다.")
     strict_principal = settings is not None or os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED') == 'true'
     principal = await asyncio.to_thread(store.principal_record if strict_principal else store.principal, session.subject)
     if principal is None:
@@ -497,11 +499,18 @@ async def _session(request: Request, surface: str, *, allow_expired_access: bool
                                          session.subject, surface):
         await asyncio.to_thread(store.delete_session, session_id)
         raise HTTPException(401, "현재 계정 권한이 없습니다.")
+    if not allow_expired_access and session.access_expires is not None and session.access_expires <= time.time():
+        headers = {"Cache-Control": "no-store"}
+        if session.refresh_ciphertext and session.refresh_deadline > time.time():
+            headers["X-Foodtech-Session-State"] = "refresh-required"
+        raise HTTPException(401, "세션 갱신이 필요합니다.", headers=headers)
     return session
 
 
 @router.post("/{surface}/session/refresh")
 async def refresh_session(surface: str, request: Request) -> Response:
+    from .session_token_cipher import SessionTokenTemporarilyUnavailable
+
     session = await _session(request, surface, allow_expired_access=True)
     _csrf(request, session)
     cipher = _refresh_cipher()
@@ -513,7 +522,7 @@ async def refresh_session(surface: str, request: Request) -> Response:
     lease = secrets.token_urlsafe(32)
     store = auth_store_for(request)
     now = int(time.time())
-    claimed = await asyncio.to_thread(store.claim_refresh, session_id, lease, now, now + 30)
+    claimed = await asyncio.to_thread(store.claim_refresh, session_id, lease, now, now + REFRESH_LEASE_SECONDS)
     if not claimed:
         raise HTTPException(409, "세션 갱신이 진행 중이거나 만료되었습니다.")
     plaintext = None
@@ -521,9 +530,18 @@ async def refresh_session(surface: str, request: Request) -> Response:
     tokens = None
     completed = False
     try:
-        plaintext = await asyncio.to_thread(cipher.open, claimed.refresh_ciphertext, session_id, surface)
+        retry_headers = {"Cache-Control": "no-store", "Retry-After": str(REFRESH_LEASE_SECONDS)}
+        try:
+            plaintext = await asyncio.to_thread(cipher.open, claimed.refresh_ciphertext, session_id, surface)
+        except SessionTokenTemporarilyUnavailable:
+            raise HTTPException(503, "세션을 잠시 갱신할 수 없습니다.", headers=retry_headers) from None
         original_token = plaintext.decode("utf-8")
-        tokens = await asyncio.to_thread(_cognito_refresh, client_id, original_token)
+        try:
+            tokens = await asyncio.to_thread(_cognito_refresh, client_id, original_token)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "TooManyRequestsException":
+                raise HTTPException(503, "세션을 잠시 갱신할 수 없습니다.", headers=retry_headers) from None
+            raise
         identity = _claims(tokens["IdToken"], settings, client_id, "id")
         access = _claims(tokens["AccessToken"], settings, client_id, "access")
         if identity.get("sub") != session.subject or access.get("sub") != session.subject or \
@@ -561,6 +579,11 @@ async def refresh_session(surface: str, request: Request) -> Response:
                                             int(time.time()), tokens["AccessToken"], ciphertext, expires)
         if not completed:
             raise HTTPException(409, "세션이 변경되었습니다. 다시 로그인해 주세요.")
+    except HTTPException as exc:
+        if tokens is not None and exc.status_code == 503:
+            # A completed exchange may already have invalidated the stored token.
+            raise HTTPException(401, "세션을 갱신하지 못했습니다. 다시 로그인해 주세요.") from None
+        raise
     except (BotoCoreError, ClientError, KeyError, ValueError, UnicodeError) as exc:
         raise HTTPException(401, "세션을 갱신하지 못했습니다. 다시 로그인해 주세요.") from exc
     finally:

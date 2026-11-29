@@ -1,24 +1,30 @@
 import { useEffect, useRef, useState } from "react";
+import { isRefreshRequired, SESSION_REFRESH_PENDING } from "./useSessionRefresh";
 
 type Message = { role: "user" | "assistant"; content: string; contextVersion?: number; contextView?: string };
 type Outcome = { execution_id: string; state: string; response_text: string | null; error_code: string | null;
   context_job_version?: number; context_process_view?: string };
 
-export function LocalChat({ csrf, jobId }: { csrf: string; jobId?: string }) {
+export function LocalChat({ csrf, jobId, onSessionEnded }: {
+  csrf: string; jobId?: string; onSessionEnded: (csrf: string) => void;
+}) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState("");
   const [error, setError] = useState("");
-  const active = useRef(false);
+  const active = useRef<AbortController | null>(null);
   const end = useRef<HTMLDivElement>(null);
 
   useEffect(() => { end.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [messages, pending]);
+  useEffect(() => () => active.current?.abort(), []);
 
   async function send(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const question = draft.trim();
     if (!question || question.length > 1000 || active.current) return;
-    active.current = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    active.current = controller;
     setPending(question);
     setDraft("");
     setError("");
@@ -27,10 +33,13 @@ export function LocalChat({ csrf, jobId }: { csrf: string; jobId?: string }) {
     while (context.length > 1 && JSON.stringify(context).length > 3400) context.splice(0, 2);
     try {
       const response = await fetch(jobId ? "/api/customer/ai/cooking-chat" : "/api/customer/ai/chat", {
-        method: "POST", credentials: "same-origin", cache: "no-store",
+        method: "POST", credentials: "same-origin", cache: "no-store", signal,
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: JSON.stringify(jobId ? { job_id: jobId, messages: context } : { messages: context }),
       });
+      if (signal.aborted) return;
+      if (isRefreshRequired(response)) throw new Error(SESSION_REFRESH_PENDING);
+      if (response.status === 401) { onSessionEnded(csrf); return; }
       if (!response.ok) {
         const errorBody = await response.json().catch(() => ({})) as { detail?: unknown };
         const messages: Record<string, string> = {
@@ -44,6 +53,7 @@ export function LocalChat({ csrf, jobId }: { csrf: string; jobId?: string }) {
             : "답변을 받지 못했습니다. 질문을 확인하고 다시 시도해 주세요.");
       }
       const outcome = await response.json() as Outcome;
+      if (signal.aborted) return;
       if (outcome.state !== "SUCCEEDED" || !outcome.response_text) {
         const messages: Record<string, string> = {
           OLLAMA_UNAVAILABLE: "로컬 AI에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.",
@@ -57,11 +67,15 @@ export function LocalChat({ csrf, jobId }: { csrf: string; jobId?: string }) {
         { role: "assistant", content: outcome.response_text!, contextVersion: outcome.context_job_version,
           contextView: outcome.context_process_view }]);
     } catch (failure) {
-      setDraft(question);
-      setError(failure instanceof Error ? failure.message : "답변을 받지 못했습니다.");
+      if (!signal.aborted) {
+        setDraft(question);
+        setError(failure instanceof Error ? failure.message : "답변을 받지 못했습니다.");
+      }
     } finally {
-      setPending("");
-      active.current = false;
+      if (active.current === controller) {
+        active.current = null;
+        if (!signal.aborted) setPending("");
+      }
     }
   }
 
