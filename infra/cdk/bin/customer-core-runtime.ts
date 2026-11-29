@@ -5,6 +5,9 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as discovery from "aws-cdk-lib/aws-servicediscovery";
 import { Construct } from "constructs";
 import { claimNamespaceName } from "./ai-claim-intake-network.js";
+import { customerCoreChatTlsName } from "./customer-chat-tls.js";
+import { customerChatClientFields, customerChatGatewayOrigin, customerChatTlsInjection,
+  customerChatTlsParameters } from "./customer-chat-network-contract.js";
 import { customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
 const serviceName = "foodtech-customer-core-api-dev";
@@ -91,6 +94,8 @@ export class CustomerCoreRuntimeStack extends Stack {
     const refreshKey = input("AuthRefreshKeyArn",
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
+    const chat = this.node.tryGetContext("includeCustomerLocalChat") === "true"
+      ? customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName) : undefined;
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     const combiFileEnabled = this.node.tryGetContext("includeCustomerCoreCombiFile") === "true";
@@ -122,6 +127,10 @@ export class CustomerCoreRuntimeStack extends Stack {
         assertDescription: "Customer and administrator App Clients must differ" },
       ...(registration ? [{ assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, registration.key)),
         assertDescription: "Core session refresh and registration TLS keys must differ" }] : []),
+      ...(chat ? [refreshKey, ...(registration ? [registration.key] : [])].map(other => ({
+        assert: Fn.conditionNot(Fn.conditionEquals(other, chat.key!)),
+        assertDescription: "Core chat TLS must use its own storage key",
+      })) : []),
     ] });
 
     const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com").withConditions({
@@ -142,15 +151,16 @@ export class CustomerCoreRuntimeStack extends Stack {
     allow(execution, ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
       `arn:aws:ecr:${region}:${account}:repository/${businessRepository}`);
     allow(execution, ["logs:CreateLogStream", "logs:PutLogEvents"], logStreamArn);
-    if (registration) {
-      allow(execution, ["secretsmanager:GetSecretValue"], registration.secret, {
-        StringEquals: { ...regional, "secretsmanager:VersionId": registration.version },
+    for (const bundle of [registration, chat]) {
+      if (!bundle) continue;
+      allow(execution, ["secretsmanager:GetSecretValue"], bundle.secret, {
+        StringEquals: { ...regional, "secretsmanager:VersionId": bundle.version },
       });
-      allow(execution, ["kms:Decrypt"], registration.key, { StringEquals: {
+      allow(execution, ["kms:Decrypt"], bundle.key!, { StringEquals: {
         ...regional,
         "kms:ViaService": `secretsmanager.${region}.amazonaws.com`,
-        "kms:EncryptionContext:SecretARN": registration.secret,
-        "kms:EncryptionContext:SecretVersionId": registration.version,
+        "kms:EncryptionContext:SecretARN": bundle.secret,
+        "kms:EncryptionContext:SecretVersionId": bundle.version,
       } });
     }
 
@@ -211,28 +221,32 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_SECURE_COOKIES: "true",
       PYTHONDONTWRITEBYTECODE: "1",
       ...(registration ? { FOODTECH_PRIVATE_REGISTRATION_ENABLED: "true" } : {}),
+      ...(chat ? { FOODTECH_CUSTOMER_CHAT_ENABLED: "true", FOODTECH_CUSTOMER_CHAT_URL: customerChatGatewayOrigin } : {}),
     };
     const registrationTlsFields = {
       FOODTECH_REGISTRATION_PINNED_SERVER_CERT_PEM: "server_cert_pem",
       FOODTECH_REGISTRATION_CORE_CLIENT_CERT_PEM: "client_cert_pem",
       FOODTECH_REGISTRATION_CORE_CLIENT_KEY_PEM: "client_key_pem",
     };
+    const secrets = [
+      ...(registration ? Object.entries(registrationTlsFields).map(([name, field]) => ({
+        name, valueFrom: Fn.join("", [registration.secret, `:${field}::`, registration.version]),
+      })) : []),
+      ...(chat ? customerChatTlsInjection(chat, "", customerChatClientFields) : []),
+    ];
     const task = new ecs.CfnTaskDefinition(this, "CoreTask", {
       family: serviceName, cpu: "256", memory: "512",
       requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc",
       runtimePlatform: { operatingSystemFamily: "LINUX", cpuArchitecture: "X86_64" },
       taskRoleArn: business.roleArn, executionRoleArn: execution.roleArn,
-      ...(registration ? { volumes: [{ name: "tls" }] } : {}),
+      ...(secrets.length ? { volumes: [{ name: "tls" }] } : {}),
       containerDefinitions: [{
         name: "core", image, essential: true, user: "10001:10001",
         readonlyRootFilesystem: true, privileged: false, stopTimeout: 30,
         linuxParameters: { capabilities: { drop: ["ALL"] } },
         environment: Object.entries(variables).map(([name, value]) => ({ name, value })),
-        ...(registration ? {
-          mountPoints: [{ sourceVolume: "tls", containerPath: "/run/foodtech-tls", readOnly: false }],
-          secrets: Object.entries(registrationTlsFields).map(([name, field]) => ({
-            name, valueFrom: Fn.join("", [registration.secret, `:${field}::`, registration.version]),
-          })),
+        ...(secrets.length ? {
+          mountPoints: [{ sourceVolume: "tls", containerPath: "/run/foodtech-tls", readOnly: false }], secrets,
         } : {}),
         portMappings: [{ containerPort: port, protocol: "tcp" }],
         healthCheck: {

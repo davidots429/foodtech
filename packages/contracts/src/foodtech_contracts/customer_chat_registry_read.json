@@ -1,0 +1,16 @@
+{
+  "EXEC": [
+    "pk", "sk", "version", "state", "execution_id", "tenant_id", "feature", "model_id",
+    "credential_id", "data_classification", "estimated_cost_usd", "external_transfer_approved",
+    "external_transfer_consent_id", "downgrade_consent_id", "parent_execution_id",
+    "chat_auth_epoch", "reserved_provider", "result_suppressed",
+    "external_dispatch_protocol", "external_dispatch_period"
+  ],
+  "ACTIVE": ["pk", "sk", "chat_execution_id", "chat_auth_epoch", "chat_recover_after"],
+  "MODEL": [
+    "pk", "sk", "version", "model_id", "provider", "tier", "state", "local", "regression_passed",
+    "approved_at", "activated_at", "custom", "approved_by"
+  ],
+  "TENANT_LIMIT": ["pk", "sk", "version", "remaining_usd", "calls_remaining"],
+  "SHARED_LIMIT": ["pk", "sk", "version", "remaining_usd"]
+}

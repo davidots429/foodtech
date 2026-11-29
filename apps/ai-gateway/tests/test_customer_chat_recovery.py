@@ -24,14 +24,14 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.atomic.auth_states["USER#customer-1"] = {"epoch": 8}
         self.atomic.auth_states["USER#customer-2"] = {"epoch": 2}
         self.registry = DynamoRegistry("test-ai", "2026-11", resource=resource, client=self.atomic,
-                                       auth_table="auth-test", local_models={"llama3.1:8b"})
+                                       auth_table="auth-test", local_models={"llama3.1:8b"}, customer_chat_only=True)
         self.service = GatewayService(self.registry)
         now = datetime.now(timezone.utc)
         self.registry.create_model(Model("llama3.1:8b", "ollama", Tier.TIER_3, "ACTIVE", True, True, now, now))
         for scope, subject in (("PROVIDER", "ollama"), ("PROJECT", "GLOBAL")):
             self.registry.create_limit(scope, subject, Decimal("0"))
         self.registry.ensure_trial_tenant_limit("customer-1", Decimal("0"), 3, expected_epoch=8)
-        self.pointer_key = ("ACTIVE#customer-1", "CHAT#ACTIVE")
+        self.pointer_key = ("CHATACTIVE#customer-1", "CHAT#ACTIVE")
 
     def create(self, epoch):
         execution = Execution(str(uuid4()), "customer-1", Feature.GENERAL_GUIDE,
@@ -46,7 +46,7 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_recovery_after_epoch_renewal_keeps_call_charge_and_suppresses_result(self):
         first = self.create(8)
         self.assertTrue(self.reserve(first, 8).allowed)
-        stale_marker = ("ACTIVE#customer-1", f"EXEC#{first}")
+        stale_marker = ("CHATACTIVE#customer-1", f"CHATEXEC#{first}")
         self.assertFalse(self.registry.recover_customer_chat("customer-1", 8))
         self.assertIn(stale_marker, self.rows)
         self.assertTrue(self.registry.recover_customer_chat("customer-2", 2))
@@ -65,7 +65,7 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.pointer_key, self.rows)
         self.assertEqual(self.registry.execution_state(first), "FAILED")
         self.assertTrue(self.registry.execution_snapshot(first).result_suppressed)
-        self.assertIsNone(self.registry.execution_result(first))
+        self.assertNotIn((f"CHATEXEC#{first}", "RESULT"), self.rows)
         self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 2)
         with self.assertRaises(RegistryConflict):
             self.registry.finish(first, succeeded=True, actual_cost_usd=Decimal("0"),
@@ -102,7 +102,7 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.rows[self.pointer_key]["chat_recover_after"] = 1
 
         registry = DynamoRegistry("test-ai", "2026-11", resource=self.resource, client=self.atomic,
-                                  auth_table="auth-test", local_models={"llama3.1:8b"})
+                                  auth_table="auth-test", local_models={"llama3.1:8b"}, customer_chat_only=True)
         second = self.create(8)
         messages = [{"role": "user", "content": "재시작 후 합성 질문"}]
         outcome = await GatewayService(registry).execute_local(caller, second, None, Ollama(),
@@ -154,8 +154,8 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.execution_state(execution_id), "RESERVED")
         self.assertTrue(recover(execution_id, **scope))
         self.assertEqual(self.registry.execution_state(execution_id), "FAILED")
-        self.assertIsNone(self.registry.execution_result(execution_id))
-        self.assertNotIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.rows)
+        self.assertNotIn((f"CHATEXEC#{execution_id}", "RESULT"), self.rows)
+        self.assertNotIn(("CHATACTIVE#customer-1", f"CHATEXEC#{execution_id}"), self.rows)
         self.assertNotIn(self.pointer_key, self.rows)
         self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 2)
         self.assertFalse(recover(execution_id, **scope))
@@ -169,4 +169,4 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
             subject="customer-1", request_id=request_id, deletion_registry_table="deletion-registry-test",
             expected_locked_epoch=9))
         self.assertEqual(self.registry.execution_state(execution_id), "RESERVED")
-        self.assertIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.rows)
+        self.assertIn(("CHATACTIVE#customer-1", f"CHATEXEC#{execution_id}"), self.rows)

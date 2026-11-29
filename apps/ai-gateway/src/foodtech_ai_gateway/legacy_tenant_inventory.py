@@ -13,6 +13,8 @@ from uuid import UUID
 from boto3.dynamodb.conditions import Attr, Key
 from boto3.dynamodb.types import TypeSerializer
 
+from .customer_chat_registry_keys import CHAT_ACTIVE_POINTER, CHAT_EXECUTION_PREFIX, chat_active_partition, is_chat_execution_partition
+
 
 @dataclass(frozen=True)
 class InventoryPage:
@@ -133,7 +135,9 @@ def scan_registry_partitions(table, *, tenant: str, limit: int,
             elif item.get('tenant_id') == tenant:
                 raise ValueError('unexpected tenant limit key')
             continue
-        if item.get('tenant_id') != tenant or not re.fullmatch(r'(EXEC|CONSENT|QUOTE|CREDENTIAL)#[^#]{1,256}', pk):
+        if item.get('tenant_id') != tenant or not (
+            re.fullmatch(r'(EXEC|CONSENT|QUOTE|CREDENTIAL)#[^#]{1,256}', pk) or is_chat_execution_partition(pk)
+        ):
             raise ValueError('unexpected tenant registry record')
         partitions.append(pk)
     next_key = page.get('LastEvaluatedKey')
@@ -156,7 +160,8 @@ def list_partition_keys(table, *, tenant: str, partition: str, limit: int,
     if not owner or owner.get('pk') != partition or owner.get('sk') != 'META':
         raise ValueError('inventory partition unavailable')
     is_limit = bool(re.fullmatch(r'LIMIT#[0-9]{4}-(0[1-9]|1[0-2])#TENANT#' + re.escape(tenant), partition))
-    is_owned = bool(re.fullmatch(r'(EXEC|CONSENT|QUOTE|CREDENTIAL)#[^#]{1,256}', partition)) and owner.get('tenant_id') == tenant
+    is_owned = (bool(re.fullmatch(r'(EXEC|CONSENT|QUOTE|CREDENTIAL)#[^#]{1,256}', partition))
+                or is_chat_execution_partition(partition)) and owner.get('tenant_id') == tenant
     if not (is_limit or is_owned):
         raise ValueError('inventory partition unavailable')
     args = {'KeyConditionExpression': Key('pk').eq(partition), 'ProjectionExpression': 'pk, sk',
@@ -292,6 +297,8 @@ def reconcile_reserved_page(table, client, *, auth_table: str, registry_table: s
                 item.get('state') not in {'PENDING', 'RESERVED', 'SUCCEEDED', 'FAILED'}:
             raise ActiveReconciliationConflict('execution changed or is unavailable')
         if item['state'] == 'RESERVED':
+            if item.get('chat_auth_epoch') is not None:
+                raise ActiveReconciliationConflict('legacy customer chat reservation requires separate review')
             ensure_reserved_marker(client, auth_table=auth_table, registry_table=registry_table, deletion_registry_table=deletion_registry_table,
                                    tenant=tenant, request_id=request_id, execution_id=partition.removeprefix('EXEC#'))
     check_lock()
@@ -329,20 +336,33 @@ def observe_active_markers(table, client, *, auth_table: str, deletion_registry_
                 raise ActiveReconciliationConflict from exc
             raise
     check_lock()
-    page = table.query(KeyConditionExpression=Key('pk').eq(f'ACTIVE#{tenant}'),
+    legacy_partition = f'ACTIVE#{tenant}'
+    chat_partition = chat_active_partition(tenant)
+    page = table.query(KeyConditionExpression=Key('pk').eq(legacy_partition),
                        ProjectionExpression='pk, sk', ConsistentRead=True, Limit=1)
     items = page.get('Items')
     if not isinstance(items, list) or len(items) > 1:
         raise ValueError('invalid active marker response')
     if items:
         item = items[0]
-        if not isinstance(item, dict) or item.get('pk') != f'ACTIVE#{tenant}' or \
+        if not isinstance(item, dict) or item.get('pk') != legacy_partition or \
                 not isinstance(item.get('sk'), str) or not re.fullmatch(r'EXEC#[A-Za-z0-9_-]{1,128}', item['sk']):
             raise ValueError('invalid active marker record')
     elif page.get('LastEvaluatedKey') is not None:
         raise ValueError('invalid active marker response')
+    chat_page = table.query(KeyConditionExpression=Key('pk').eq(chat_partition),
+                            ProjectionExpression='pk, sk', ConsistentRead=True, Limit=1)
+    chat_items = chat_page.get('Items')
+    if (not isinstance(chat_items, list) or len(chat_items) > 1
+            or (not chat_items and chat_page.get('LastEvaluatedKey'))):
+        raise ValueError('invalid active chat marker response')
+    if chat_items:
+        item = chat_items[0]
+        if (not isinstance(item, dict) or item.get('pk') != chat_partition or not isinstance(item.get('sk'), str)
+                or (item['sk'] != CHAT_ACTIVE_POINTER and not is_chat_execution_partition(item['sk']))):
+            raise ValueError('invalid active chat marker record')
     check_lock()
-    return 'PRESENT' if items else 'CLEAR'
+    return 'PRESENT' if items or chat_items else 'CLEAR'
 
 
 def delete_registry_key(table, client, *, auth_table: str, deletion_registry_table: str, tenant: str, request_id: str,
@@ -365,7 +385,8 @@ def delete_registry_key(table, client, *, auth_table: str, deletion_registry_tab
             not table_name or not isinstance(deletion_registry_table,str) or not deletion_registry_table or \
             len({auth_table,table_name,deletion_registry_table}) != 3:
         raise ValueError('separate auth and registry tables required')
-    execution = bool(re.fullmatch(r'EXEC#[A-Za-z0-9_-]{1,128}', partition))
+    chat_execution = is_chat_execution_partition(partition)
+    execution = chat_execution or bool(re.fullmatch(r'EXEC#[A-Za-z0-9_-]{1,128}', partition))
     ordinary = bool(re.fullmatch(r'(CONSENT|QUOTE)#[A-Za-z0-9_-]{1,128}', partition))
     limit = bool(re.fullmatch(r'LIMIT#[0-9]{4}-(0[1-9]|1[0-2])#TENANT#' + re.escape(tenant), partition))
     if not (execution or ordinary or limit):
@@ -388,9 +409,16 @@ def delete_registry_key(table, client, *, auth_table: str, deletion_registry_tab
         'ExpressionAttributeValues': encode({':request': request_id, ':yes': True})}},
         *registry_checks]
     if execution:
+        active_partition = chat_active_partition(tenant) if chat_execution else f'ACTIVE#{tenant}'
         operations.append({'ConditionCheck': {'TableName': table_name,
-            'Key': encode({'pk': f'ACTIVE#{tenant}', 'sk': partition}),
+            'Key': encode({'pk': active_partition, 'sk': partition}),
             'ConditionExpression': 'attribute_not_exists(pk)'}})
+    if chat_execution:
+        operations.append({'ConditionCheck': {'TableName': table_name,
+            'Key': encode({'pk': active_partition, 'sk': CHAT_ACTIVE_POINTER}),
+            'ConditionExpression': 'attribute_not_exists(pk) OR chat_execution_id <> :execution',
+            'ExpressionAttributeValues': encode({':execution': partition.removeprefix(CHAT_EXECUTION_PREFIX)}),
+            'ReturnValuesOnConditionCheckFailure': 'NONE'}})
     if limit:
         parent_condition, parent_values, names = 'attribute_exists(pk)', {}, {}
     else:

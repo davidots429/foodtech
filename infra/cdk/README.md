@@ -625,3 +625,13 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 외부 IPv4 TCP 443 송신 후보는 Worker 그룹에만 추가한다. 이 네트워크 규칙은 공급자 도메인을 제한하지 않는다. 실제 적용 전 외부 시험의 공급자 계정·데이터·실행 횟수, HTTPS 송신 범위와 NAT 비용·정리를 함께 검토한다. 이 옵션은 ECS Service, 예약 또는 자동 실행을 생성하지 않는다.
 
 `includeAiClaimWorkerAwsOnly=true`는 기존 격리 서브넷과 Worker 전용 보안 그룹을 출력한다. Worker의 TCP 443 송신은 AWS 인터페이스 엔드포인트 그룹과 S3·DynamoDB Prefix List로 제한하고, 그 서브넷에는 인터넷 기본 경로를 추가하지 않는다. 외부 모델 호출 없이 만료 Claim 정리와 SQS 수신·확인을 시험할 때 사용한다. 두 Worker 네트워크 옵션 중 하나를 선택한다.
+
+### 개발용 고객 로컬 채팅 런타임
+
+`includeCustomerLocalChat=true`는 Foundation과 Core를 연결하고, `provisionCustomerChatRuntime=true`는 별도 Gateway Task와 기본 실행 수 0인 Service를 등록한다. Gateway는 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. Foundation의 사설 A 레코드와 Gateway의 송신 규칙은 같은 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹의 TCP 8449, 추론 릴레이 수신은 Gateway 보안 그룹의 TCP 8450으로 제한한다.
+
+1. Foundation이 `REVIEW_IN_PROGRESS`이면 먼저 `includeCustomerLocalChat`을 끈 기본 Foundation의 변경 세트를 검토하고 별도 승인 후 적용한다. VPC·격리 서브넷·클러스터와 Core 보안 그룹의 실제 출력을 확인한다.
+2. Intake 네트워크에서 `ai-claim.foodtech.internal` 사설 Cloud Map namespace를 준비하고 namespace와 hosted zone이 모두 해당 VPC에 연결됐는지 확인한다. 추론 호스트를 같은 VPC에 별도 준비한다. 고정 사설 IP는 `CustomerChatInferencePrivateIp`, 해당 ENI의 전용 보안 그룹은 `CustomerChatInferenceHostSecurityGroupId`로 대조한다. Ollama는 루프백에 바인딩하고, 검토한 추론 서버 Secret 버전의 인증서와 키는 승인된 초기화 경로를 통해 호스트에 전달한다. 호스트에 인스턴스 프로파일·Task 역할·AWS 자격증명이 없는지 확인한다.
+3. `includeCustomerLocalChat=true`를 켜고 Foundation의 추가 변경과 Core·Gateway의 정지 상태 Task/Service 정의를 검토한다. Core 클라이언트·Gateway 서버·Gateway 추론 클라이언트의 완전한 Secret ARN과 버전 ID를 Foundation의 Secrets Manager 엔드포인트 정책과 해당 Task에 동일하게 설정한다. 추론 서버 번들은 호스트에만 전달한다. 실행 역할의 허용 버전과 KMS 암호화 문맥을 대조하고 승인된 이미지 digest를 사용한다.
+4. Gateway 실제 역할로 명시적 프로젝션의 실행 메타데이터 조회가 허용되고, 프로젝션 없는 요청과 `response_text` 조회가 거부되는지 확인한다. 모델 승인, 월 공급자·프로젝트·고객 한도, 인증서 유효 기간을 확인한다. 고객 한도 자동 준비를 켜면 승인된 월 호출 횟수를 명시한다. 별도 기동 승인 후 Gateway부터 올리고 ECS 상태, 사설 DNS, 릴레이 mTLS와 승인된 합성 채팅을 확인한다. Gateway 검증이 통과한 뒤 채팅 설정이 포함된 Core를 시작하고 고객 화면에서 로그인·채팅을 검증한다.
+Gateway 역할은 전용 `CHATEXEC#`·`CHATACTIVE#` 파티션을 사용한다. 고객 월 호출 기록은 지정 속성과 트랜잭션 쓰기로 제한한다. 공급자와 프로젝트의 공유 월 한도는 승인 판단과 예약에서 조건 검사만 한다. 이 역할로 일반 실행·외부 공급자 마커를 수정할 수 없어야 한다. 실제 Task 역할로 투영 조회와 일반 실행 읽기·쓰기 거부, 공유 한도 값·버전 유지, 고객 호출 횟수 차감과 만료 정리를 확인한 뒤 서비스를 기동한다.
