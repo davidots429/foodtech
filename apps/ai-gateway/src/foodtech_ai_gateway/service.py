@@ -1,6 +1,6 @@
 """Execution-ID-only gateway entry point for the authenticated internal caller."""
 
-from time import time
+from time import monotonic, time
 from dataclasses import dataclass
 import asyncio
 from datetime import datetime, timezone
@@ -413,23 +413,37 @@ class GatewayService:
     async def execute_local(self, caller: Caller, execution_id: str, prompt: str | None,
                             ollama: OllamaClient, *, messages: list[dict] | None = None,
                             chat_auth_epoch: int | None = None) -> ExecutionOutcome:
+        if chat_auth_epoch is not None and caller.service != "business-api":
+            return ExecutionOutcome(execution_id, "DENIED", error_code="CALLER_NOT_AUTHORIZED")
         execution = self.registry.execution(execution_id)
         if (not execution or execution.tenant_id != caller.tenant_id
                 or execution.chat_auth_epoch != chat_auth_epoch):
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXECUTION_NOT_FOUND")
         if execution.feature == Feature.RECIPE_CORRECTION:
             return ExecutionOutcome(execution_id, "DENIED", error_code="STRUCTURED_RECIPE_REQUIRED")
+        if chat_auth_epoch is not None:
+            try:
+                ready = self.registry.recover_customer_chat(caller.tenant_id, chat_auth_epoch)
+            except (RegistryConflict, ClientError, BotoCoreError):
+                ready = False
+            if not ready:
+                return ExecutionOutcome(execution_id, "DENIED", error_code="EXECUTION_CONFLICT_OR_LIMIT_EXCEEDED")
         model = self.registry.model(execution.model_id)
         if not model or not model.local or (chat_auth_epoch is not None and model.provider != "ollama"):
             return ExecutionOutcome(execution_id, "DENIED", error_code="LOCAL_MODEL_REQUIRED")
+        started = monotonic() if chat_auth_epoch is not None else None
         decision = self.prepare(caller, execution_id, disallow_recipe=True, chat_auth_epoch=chat_auth_epoch)
         if not decision.allowed:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
         error_code = None
         response_text = None
         try:
-            # Leave time to settle before the caller's bounded synchronous request expires.
-            async with asyncio.timeout(90 if chat_auth_epoch is not None else None):
+            # Include reservation latency so a stalled task cannot begin inference
+            # after its local time allowance and race a restarted task's recovery.
+            remaining = None if started is None else 90 - (monotonic() - started)
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
                 result = (await ollama.chat(decision.model_id, messages) if messages is not None
                           else await ollama.generate(decision.model_id, prompt))
             response_text = result.text
