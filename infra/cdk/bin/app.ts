@@ -51,6 +51,7 @@ import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
+import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
 import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
 import { AiClaimPrivateFoundationStack } from "./ai-claim-private-foundation.js";
@@ -77,9 +78,15 @@ if (app.node.tryGetContext("provisionAiClaimIntakeTls") === "true") {
   Tags.of(tls).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionAiClaimPrivateFoundation") === "true") {
-  const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage);
+  const mode = app.node.tryGetContext("aiClaimPrivateFoundationMode") ?? "isolated";
+  const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage, mode);
   Tags.of(foundation).add("Project", "foodtech");
   Tags.of(foundation).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionAiClaimBusinessNetwork") === "true") {
+  const network = new AiClaimBusinessNetworkStack(app, `FoodtechAiClaimBusinessNetwork-${stage}`, { env }, stage);
+  Tags.of(network).add("Project", "foodtech");
+  Tags.of(network).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionAiClaimBusinessTask") === "true") {
   const task = new AiClaimBusinessTaskStack(app, `FoodtechAiClaimBusinessTask-${stage}`, { env }, stage);

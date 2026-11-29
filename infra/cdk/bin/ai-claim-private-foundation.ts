@@ -8,12 +8,16 @@ import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.
 export class AiClaimPrivateFoundationStack extends Stack {
   override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
 
-  constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string, mode: string) {
     super(scope, id, props);
     const { account, region } = this;
     if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
       throw new Error("AI claim private foundation requires dev and an explicit regional account");
     }
+    if (mode !== "isolated" && mode !== "cognito-access") {
+      throw new Error("AI claim private foundation mode must be isolated or cognito-access");
+    }
+    const cognitoAccess = mode === "cognito-access";
     new CfnParameter(this, "AvailabilityZone", {
       type: "AWS::EC2::AvailabilityZone::Name", allowedPattern: "^ap-southeast-2[a-z]$",
     });
@@ -38,15 +42,22 @@ export class AiClaimPrivateFoundationStack extends Stack {
         assertDescription: "Claim envelope, pseudonym and credential Vault keys must differ",
       })),
     ] });
+    const isolated: ec2.SubnetConfiguration = { name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 };
     const vpc = new ec2.Vpc(this, "Vpc", {
       ipAddresses: ec2.IpAddresses.cidr("10.45.0.0/24"),
       availabilityZones: this.availabilityZones,
-      natGateways: 0,
+      natGateways: cognitoAccess ? 1 : 0,
       enableDnsSupport: true,
       enableDnsHostnames: true,
-      subnetConfiguration: [{ name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 }],
+      subnetConfiguration: cognitoAccess ? [
+        isolated,
+        { name: "nat", subnetType: ec2.SubnetType.PUBLIC, cidrMask: 27, mapPublicIpOnLaunch: false },
+        { name: "business", subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 27 },
+      ] : [isolated],
     });
     const privateSubnet = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
+    const gatewaySubnets = [privateSubnet];
+    if (cognitoAccess) gatewaySubnets.push({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS });
     const group = (name: string, description: string) => {
       const resource = new ec2.CfnSecurityGroup(this, name, {
         vpcId: vpc.vpcId, groupDescription: description,
@@ -66,6 +77,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
       endpoints.addIngressRule(client, ec2.Port.tcp(443), "Specific trial task group");
       client.addEgressRule(ec2.Peer.prefixList(s3Prefix), ec2.Port.tcp(443), "Private ECR image layer route");
       client.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+    }
+
+    if (cognitoAccess) {
+      business.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "AWS Cognito regional public HTTPS via NAT");
+      new CfnOutput(this, "BusinessSubnetId", { value: vpc.privateSubnets[0].subnetId });
     }
 
     const allow = (actions: string[], resources: string[]) => new iam.PolicyStatement({
@@ -105,14 +121,14 @@ export class AiClaimPrivateFoundationStack extends Stack {
     ]);
 
     const s3 = vpc.addGatewayEndpoint("ImageLayers", {
-      service: ec2.GatewayVpcEndpointAwsService.S3, subnets: [privateSubnet],
+      service: ec2.GatewayVpcEndpointAwsService.S3, subnets: gatewaySubnets,
     });
     s3.addToPolicy(new iam.PolicyStatement({
       principals: [new iam.AnyPrincipal()], actions: ["s3:GetObject"],
       resources: [`arn:aws:s3:::prod-${region}-starport-layer-bucket/*`],
     }));
     const dynamo = vpc.addGatewayEndpoint("ClaimTables", {
-      service: ec2.GatewayVpcEndpointAwsService.DYNAMODB, subnets: [privateSubnet],
+      service: ec2.GatewayVpcEndpointAwsService.DYNAMODB, subnets: gatewaySubnets,
     });
     const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/foodtech-${name}-dev`;
     dynamo.addToPolicy(allow(
