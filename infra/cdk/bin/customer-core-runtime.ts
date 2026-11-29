@@ -14,6 +14,31 @@ export const customerCoreLogGroup = "/foodtech/dev/customer-core-api";
 export const customerCoreTierTable = "foodtech-tier-requests-dev";
 export const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
 const sessionTable = "foodtech-auth-sessions-dev";
+export const customerCoreCookingTable = "foodtech-cooking-jobs-dev";
+const uuid = "????????-????-????-????-????????????";
+const customer = `SCOPE#USER#${uuid}`;
+const jobKey = `${customer}#JOB#${uuid}`;
+const listingKey = `${customer}#JOBS`;
+const aggregateKey = `${customer}#AGGREGATE#${"?".repeat(64)}`;
+const cookingKeys = [jobKey, listingKey, aggregateKey];
+export const customerCoreCookingPermissions = [
+  { actions: ["dynamodb:GetItem", "dynamodb:Query"], keys: cookingKeys, operation: "read" as const },
+  { actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], keys: cookingKeys, operation: "mutation" as const },
+  { actions: ["dynamodb:ConditionCheckItem"], keys: [jobKey, aggregateKey], operation: "condition-check" as const },
+];
+
+export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>,
+  operation: "read" | "mutation" | "condition-check" = "read") {
+  // DynamoDB already confines ConditionCheckItem to transactions and does not
+  // evaluate EnclosingOperation for that permission.
+  return {
+    "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
+    Null: { "dynamodb:LeadingKeys": "false" },
+    StringEquals: { ...equals, ...(operation === "mutation" ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}) },
+    ...(operation !== "read" ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
+  };
+}
+
 const refreshContextEquals = {
   "kms:EncryptionContext:purpose": "COGNITO_REFRESH_TOKEN",
   "kms:EncryptionContext:environment": "dev",
@@ -55,6 +80,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     const registration = registrationEnabled ? {
       secret: input("CustomerCoreRegistrationTlsMaterialArn",
         `^arn:aws:secretsmanager:${region}:${account}:secret:${customerCoreRegistrationTlsName}-[A-Za-z0-9]{6}$`,
@@ -113,25 +139,18 @@ export class CustomerCoreRuntimeStack extends Stack {
     }
 
     const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/${name}`;
-    const scopedKeys = (keys: string[]) => ({
-      "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
-      Null: { "dynamodb:LeadingKeys": "false" },
-      StringEquals: regional,
-    });
+    const scopedKeys = (keys: string[]) => customerCoreKeyConditions(keys, regional);
     const sessions = `CUSTOMER#SESSION#${"?".repeat(43)}`;
     const flows = `CUSTOMER#FLOW#${"?".repeat(43)}`;
-    const user = "USER#????????-????-????-????-????????????";
+    const user = `USER#${uuid}`;
     const fence = "CONTROL#PRINCIPAL_ENROLLMENT";
     // The customer launcher and private Claim reader must share the scoped keys.
     allow(business, ["dynamodb:PutItem", "dynamodb:DeleteItem"], table(sessionTable), scopedKeys([flows]));
     allow(business, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
       table(sessionTable), scopedKeys([sessions]));
     allow(business, ["dynamodb:GetItem"], table(sessionTable), scopedKeys([user, fence]));
-    allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable), {
-      ...scopedKeys([fence]),
-      StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" },
-      StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
-    });
+    allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
+      customerCoreKeyConditions([fence], regional, "condition-check"));
     allow(business, ["dynamodb:UpdateItem"], table(sessionTable), {
       ...scopedKeys([user]),
       "ForAllValues:StringEquals": { "dynamodb:Attributes": ["pk", "epoch"] },
@@ -140,6 +159,13 @@ export class CustomerCoreRuntimeStack extends Stack {
       StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
     });
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
+    if (cookingEnabled) {
+      allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
+        customerCoreKeyConditions([user], regional, "condition-check"));
+      for (const { actions, keys, operation } of customerCoreCookingPermissions) {
+        allow(business, actions, table(customerCoreCookingTable), customerCoreKeyConditions(keys, regional, operation));
+      }
+    }
     // Refresh/revoke/TOTP operations use Cognito caller-provided tokens, not IAM.
     allow(business, ["cognito-idp:AdminGetUser"], Fn.join("", [
       `arn:aws:cognito-idp:${region}:${account}:userpool/`, pool,
@@ -152,6 +178,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_ENVIRONMENT: stage,
       FOODTECH_AUTH_TABLE: sessionTable,
       FOODTECH_TIER_TABLE: customerCoreTierTable,
+      ...(cookingEnabled ? { FOODTECH_CUSTOMER_CORE_COOKING_TABLE: customerCoreCookingTable } : {}),
       FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
       FOODTECH_COGNITO_DOMAIN: domain,
       FOODTECH_CUSTOMER_CLIENT_ID: customerId,

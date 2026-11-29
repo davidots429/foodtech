@@ -608,6 +608,8 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
 
+기존 개발용 조리작업 저장소를 연결하려면 기반 및 Core 합성에 `includeCustomerCoreCooking=true`를 함께 지정한다. 허용 범위는 조리작업·이벤트·안전·평가·재조리와 해당 비교·집계 기록이다. 조리 쓰기는 작업, 고객별 목록, 해당 집계 키를 사용하며 계정 상태 검사와 함께 트랜잭션으로 처리한다. 수집 원천 조회·연결, 원천 기반 제육볶음 최종 안전 확인, Combi 배치 및 AI 추천은 별도 런타임 검토가 필요하다. 이 옵션은 테이블을 생성하거나 서비스를 시작하지 않는다.
+
 `includeAiClaimWorkerEgress=true`는 수동 실행용 AI Claim Worker의 별도 사설 서브넷과 보안 그룹을 추가한다. Worker는 공인 IP 없이 `ClaimWorkerSubnetId`, `ClaimWorkerSecurityGroupId`와 검토된 Task revision을 사용한다. Worker 서브넷만의 기본 경로는 NAT이며 기존 Cognito NAT가 있으면 재사용한다. S3·DynamoDB Gateway Endpoint는 Worker 경로에도 연결하며 ECR·SQS·KMS·로그는 기존 사설 인터페이스 엔드포인트를 사용한다.
 
 Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 레지스트리의 예약 표식과 결과를 트랜잭션 내 조건부 `UpdateItem`으로 생성한다. 역할에는 레지스트리 `PutItem` 권한이 없다. 기존 예약 표식과 결과의 키 형식은 유지한다.

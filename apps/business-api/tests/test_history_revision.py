@@ -46,13 +46,21 @@ class HistoryRevisionTests(unittest.TestCase):
         calls = []; store = DynamoCookingStore.__new__(DynamoCookingStore)
         store.table = SimpleNamespace(name="cooking"); store.serializer = TypeSerializer()
         store.auth_table_name = "auth"
+        store.require_principal = True
         store.client = SimpleNamespace(transact_write_items=lambda **kwargs: calls.append(kwargs))
-        store.ensure_listed("SCOPE#USER#owner#JOB#one", meta())
+        store.ensure_listed("SCOPE#USER#owner#JOB#one", meta(), expected_epoch=7)
         ops = calls[0]["TransactItems"]
-        self.assertIn("deletion_lock_request", ops[0]["ConditionCheck"]["ConditionExpression"])
+        guard = ops[0]["ConditionCheck"]
+        self.assertIn("deletion_lock_request", guard["ConditionExpression"])
+        self.assertIn("#epoch = :expected", guard["ConditionExpression"])
+        self.assertEqual(guard["ExpressionAttributeValues"][":expected"], {"N": "7"})
         self.assertEqual(ops[1]["ConditionCheck"]["Key"]["sk"], {"S": "META"})
         self.assertIn("created_at = :created", ops[1]["ConditionCheck"]["ConditionExpression"])
         self.assertIn("Put", ops[2]); self.assertIn("Update", ops[3])
+        store.ensure_listed("SCOPE#USER#owner#JOB#one", meta())
+        detached = calls[1]["TransactItems"][0]["ConditionCheck"]
+        self.assertNotIn(":expected", detached["ExpressionAttributeValues"])
+        self.assertIn("#epoch >= :zero", detached["ConditionExpression"])
 
     def test_listing_conflict_does_not_hide_a_failed_lock(self):
         class Cancelled(Exception):

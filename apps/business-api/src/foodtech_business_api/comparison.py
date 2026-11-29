@@ -3,7 +3,6 @@
 import hashlib
 import json
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -31,13 +30,15 @@ def _usable(meta: dict, pointer: dict | None) -> bool:
 @router.post("/{candidate_job_id}/comparisons", status_code=201)
 async def compare(candidate_job_id: UUID, request: Request, body: ComparisonRequest) -> dict:
     session, store = await _context(request, write=True)
-    return await _calculate(session, store, str(candidate_job_id), str(body.baseline_job_id))
+    return await _calculate(session.subject, store, str(candidate_job_id), str(body.baseline_job_id),
+                            expected_epoch=session.epoch)
 
 
-async def _calculate(session, store, candidate_id: str, baseline_id: str) -> dict:
+async def _calculate(subject: str, store, candidate_id: str, baseline_id: str, *,
+                     expected_epoch: int | None) -> dict:
     if baseline_id == candidate_id:
         raise HTTPException(422, "서로 다른 두 조리작업을 선택해야 합니다.")
-    candidate_pk, baseline_pk = _pk(session.subject, candidate_id), _pk(session.subject, baseline_id)
+    candidate_pk, baseline_pk = _pk(subject, candidate_id), _pk(subject, baseline_id)
     candidate_meta, candidate_pointer = await _store_call(store, store.read, candidate_pk)
     baseline_meta, baseline_pointer = await _store_call(store, store.read, baseline_pk)
     if not candidate_meta or not baseline_meta:
@@ -101,12 +102,12 @@ async def _calculate(session, store, candidate_id: str, baseline_id: str) -> dic
     try:
         return await _store_call(store, store.save_comparison, baseline_pk, candidate_pk,
                                  baseline_meta, candidate_meta, baseline_pointer, candidate_pointer, record,
-                                 getattr(session, 'epoch', None))
+                                 expected_epoch)
     except Conflict as exc:
         raise HTTPException(409, "평가 또는 안전 상태가 변경되었습니다. 다시 비교해 주세요.") from exc
 
 
-async def refresh_dependents(store, job_pk: str) -> dict[str, int]:
+async def refresh_dependents(store, job_pk: str, *, expected_epoch: int | None = None) -> dict[str, int]:
     prefix = "SCOPE#USER#"
     if not job_pk.startswith(prefix) or "#JOB#" not in job_pk:
         raise ValueError("invalid comparison dependency job scope")
@@ -136,7 +137,7 @@ async def refresh_dependents(store, job_pk: str) -> dict[str, int]:
                 not _usable(candidate_meta, candidate_pointer):
             blocked += 1
             continue
-        await _calculate(SimpleNamespace(subject=subject), store, candidate_id, baseline_id)
+        await _calculate(subject, store, candidate_id, baseline_id, expected_epoch=expected_epoch)
         refreshed += 1
     return {"refreshed_group_count": refreshed, "blocked_group_count": blocked}
 
@@ -223,4 +224,5 @@ async def refresh_comparison(candidate_job_id: UUID, comparison_id: str, request
         baseline_id = UUID(record["baseline_job_id"])
     except (KeyError, ValueError, TypeError) as exc:
         raise HTTPException(409, "저장된 비교 조건을 다시 사용할 수 없습니다.") from exc
-    return await _calculate(session, store, str(candidate_job_id), str(baseline_id))
+    return await _calculate(session.subject, store, str(candidate_job_id), str(baseline_id),
+                            expected_epoch=session.epoch)

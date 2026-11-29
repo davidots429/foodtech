@@ -4,7 +4,6 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
@@ -101,7 +100,7 @@ def _reason(meta: dict, pointer: dict | None, assessment: dict | None,
     return None
 
 
-async def _calculate(session, store, body: AggregateRequest) -> dict:
+async def _calculate(subject: str, store, body: AggregateRequest, *, expected_epoch: int | None) -> dict:
     if body.period_start.tzinfo is None or body.period_end.tzinfo is None:
         raise HTTPException(422, "집계 기간에는 시간대가 필요합니다.")
     start = body.period_start.astimezone(timezone.utc)
@@ -123,7 +122,7 @@ async def _calculate(session, store, body: AggregateRequest) -> dict:
     references = []
     included = []
     for job_id in ids:
-        pk = _pk(session.subject, job_id)
+        pk = _pk(subject, job_id)
         meta, pointer = await _store_call(store, store.read, pk)
         if not meta:
             raise HTTPException(404, "선택한 조리작업을 찾을 수 없습니다.")
@@ -164,14 +163,14 @@ async def _calculate(session, store, body: AggregateRequest) -> dict:
               "quality_target_rate_percent": _percent(sum(bool(item["quality_target"]) for item in included), count),
               "representativeness_status": "NOT_EVALUATED",
               "recipe_improvement_status": "NOT_EVALUATED", "provenance": "SYNTHETIC"}
-    analysis_pk = f"SCOPE#USER#{session.subject}#AGGREGATE#{group_id}"
+    analysis_pk = f"SCOPE#USER#{subject}#AGGREGATE#{group_id}"
     try:
-        return await _store_call(store, store.save_aggregate, analysis_pk, snapshots, record, getattr(session, 'epoch', None))
+        return await _store_call(store, store.save_aggregate, analysis_pk, snapshots, record, expected_epoch)
     except Conflict as exc:
         raise HTTPException(409, "집계 중 평가 또는 안전 상태가 변경되었습니다. 다시 계산해 주세요.") from exc
 
 
-async def refresh_dependents(store, job_pk: str) -> int:
+async def refresh_dependents(store, job_pk: str, *, expected_epoch: int | None = None) -> int:
     """Recalculate saved groups that explicitly selected this job."""
     prefix = "SCOPE#USER#"
     if not job_pk.startswith(prefix) or "#JOB#" not in job_pk:
@@ -188,7 +187,7 @@ async def refresh_dependents(store, job_pk: str) -> int:
                 job_id not in selection["job_ids"]:
             raise ValueError("invalid aggregate dependency")
         body = _stored_request(selection)
-        result = await _calculate(SimpleNamespace(subject=subject), store, body)
+        result = await _calculate(subject, store, body, expected_epoch=expected_epoch)
         if result["group_id"] != group_id:
             raise ValueError("aggregate dependency selection changed")
     return len(dependencies)
@@ -197,7 +196,7 @@ async def refresh_dependents(store, job_pk: str) -> int:
 @router.post("", status_code=201)
 async def create_aggregate(request: Request, body: AggregateRequest) -> dict:
     session, store = await _context(request, write=True)
-    return await _calculate(session, store, body)
+    return await _calculate(session.subject, store, body, expected_epoch=session.epoch)
 
 
 def _valid_hash(value: str) -> bool:
@@ -331,5 +330,5 @@ async def refresh_aggregate(group_id: str, result_id: str, request: Request) -> 
     normalized = _selection(body)
     if normalized != selection:
         raise HTTPException(409, "집계 그룹 조건이 변경되었습니다.")
-    result = await _calculate(session, store, body)
+    result = await _calculate(session.subject, store, body, expected_epoch=session.epoch)
     return result

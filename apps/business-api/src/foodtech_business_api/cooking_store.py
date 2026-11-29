@@ -256,7 +256,7 @@ class CookingStore(Protocol):
     def list_jobs(self, subject: str, limit: int, cursor: str | None) -> dict: ...
     def history_revision(self, subject: str) -> int | None: ...
     def meal_history_revision(self, subject: str) -> int | None: ...
-    def ensure_listed(self, pk: str, meta: dict) -> None: ...
+    def ensure_listed(self, pk: str, meta: dict, *, expected_epoch: int | None = None) -> None: ...
     def bind_stream(self, pk: str, expected_version: int, meta: dict, stream_pk: str, expected_epoch: int = 0) -> None: ...
     def create_recook(self, parent_pk: str, expected_parent_version: int,
                       new_pk: str, meta: dict, expected_epoch: int = 0) -> None: ...
@@ -611,7 +611,7 @@ class MemoryCookingStore:
                               for item in page],
                     "next_cursor": page[-1]["sk"] if len(entries) > limit else None}
 
-    def ensure_listed(self, pk: str, meta: dict) -> None:
+    def ensure_listed(self, pk: str, meta: dict, *, expected_epoch: int | None = None) -> None:
         with self.lock:
             listing = _job_list_item(pk, meta)
             source = self.items.get((pk, "META"))
@@ -1428,11 +1428,11 @@ class DynamoCookingStore:
                                         if key not in {"pk", "sk"}}) for item in page.get("Items", [])],
                 "next_cursor": page.get("LastEvaluatedKey", {}).get("sk")}
 
-    def ensure_listed(self, pk: str, meta: dict) -> None:
+    def ensure_listed(self, pk: str, meta: dict, *, expected_epoch: int | None = None) -> None:
         listing = _job_list_item(pk, meta)
         try:
             self._history_transact([
-                self._derived_owner_guard(meta["owner_subject"], None),
+                self._derived_owner_guard(meta["owner_subject"], expected_epoch),
                 {"ConditionCheck": {"TableName": self.table.name,
                     "Key": self._item({"pk": pk, "sk": "META"}),
                     "ConditionExpression": "owner_subject = :owner AND job_id = :id AND created_at = :created",
@@ -1888,5 +1888,7 @@ def _store(table_name: str, auth_table_name: str = '') -> CookingStore:
     return DynamoCookingStore(table_name, auth_table_name) if table_name else MemoryCookingStore()
 
 
-def get_cooking_store() -> CookingStore:
-    return _store(os.getenv("FOODTECH_COOKING_TABLE", ""), os.getenv("FOODTECH_AUTH_TABLE", ""))
+def get_cooking_store(*, table_name: str | None = None) -> CookingStore:
+    if table_name is None:
+        table_name = os.getenv("FOODTECH_COOKING_TABLE", "")
+    return _store(table_name, os.getenv("FOODTECH_AUTH_TABLE", ""))

@@ -4,17 +4,43 @@ import os
 import re
 
 import uvicorn
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from .ai import CUSTOMER_AI_PREFIX, external_router
 from .auth import Settings
 from .auth_store import CUSTOMER_AUTH_TABLE, get_customer_store
+from .cooking_store import get_cooking_store
 from .customer_surface import CustomerSurface
 from .main import create_app
+
+COOKING_TABLE = "foodtech-cooking-jobs-dev"
+COOKING_STORE_SETTING = "FOODTECH_CUSTOMER_CORE_COOKING_TABLE"
+COOKING_OPERATIONS = frozenset({
+    "create_job", "list_jobs", "get_job", "list_events", "get_time_monitor", "register_job_in_list",
+    "transition", "record_tonkatsu_batch", "record_tonkatsu_initial_context", "record_jeyuk_feed",
+    "record_jeyuk_discharge", "safety_event", "core_check", "tonkatsu_reheat",
+    "complete_assessment", "list_assessments", "recook", "refresh_job_aggregates", "refresh_job_comparisons",
+    "compare", "list_comparison_results", "list_current_comparisons", "get_comparison", "get_current_comparison",
+    "comparison_status", "refresh_comparison", "create_aggregate", "list_groups_for_job", "get_aggregate",
+    "list_group_results", "get_current_aggregate", "aggregate_status", "refresh_aggregate",
+})
+
+
+def _cooking_store(request: Request):
+    if os.getenv(COOKING_STORE_SETTING) != COOKING_TABLE:
+        raise HTTPException(503, "배포 환경에는 공유 조리작업 저장소가 필요합니다.")
+    route = request.scope["route"]
+    if route.name not in COOKING_OPERATIONS:
+        raise HTTPException(503, "이 배포 환경에서 사용할 수 없는 조리 기능입니다.")
+    job_id = request.path_params.get("job_id")
+    if job_id is not None and not re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", job_id):
+        raise HTTPException(404, "조리작업을 찾을 수 없습니다.")
+    return get_cooking_store(table_name=COOKING_TABLE)
 
 
 business_app = create_app()
 business_app.state.customer_auth_store = get_customer_store
+business_app.state.customer_core_cooking_store = _cooking_store
 app = CustomerSurface(
     business_app,
     excluded_paths=tuple(CUSTOMER_AI_PREFIX + route.path for route in external_router.routes),
@@ -25,7 +51,8 @@ app = CustomerSurface(
 def main() -> None:
     if (os.getenv("FOODTECH_STAGE") != "dev"
             or os.getenv("FOODTECH_AUTH_TABLE") != CUSTOMER_AUTH_TABLE
-            or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"):
+            or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"
+            or os.getenv(COOKING_STORE_SETTING, "") not in ("", COOKING_TABLE)):
         raise SystemExit("Customer API requires the development shared session and principal settings.")
     try:
         settings = Settings.from_env()

@@ -1,6 +1,7 @@
 import importlib.util
 import os
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import time
@@ -10,8 +11,9 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from foodtech_business_api import ai, auth, serve_claim_business_api as claim, serve_customer_core_api as core
+from foodtech_business_api import ai, auth, cooking, serve_claim_business_api as claim, serve_customer_core_api as core
 from foodtech_business_api.auth_store import CUSTOMER_AUTH_TABLE, DynamoAuthStore, LoginFlow, Session, get_customer_store
+from foodtech_business_api.cooking_store import MemoryCookingStore
 from foodtech_business_api.external_status_events import ExternalStatus
 from foodtech_business_api.main import app as full_app
 from foodtech_business_api.serve_tonkatsu_business_api import app as tonkatsu_app
@@ -49,6 +51,7 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
                 {"FOODTECH_AUTH_TABLE": ""},
                 {"FOODTECH_AUTH_TABLE": "other-auth-sessions-dev"},
                 {"FOODTECH_PRINCIPAL_PROVISIONING_ENABLED": "false"},
+                {core.COOKING_STORE_SETTING: "wrong-cooking-table"},
                 {"FOODTECH_SECURE_COOKIES": "false"},
                 {"FOODTECH_CUSTOMER_CALLBACK": "http://customer.example.test/callback"},
                 {"FOODTECH_COGNITO_ISSUER": "https://identity.example.test/pool"},
@@ -127,6 +130,64 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
 
 
 class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_core_cooking_uses_only_opted_in_owned_storage(self):
+        session = AsyncMock(return_value=Session("customer", SUBJECT, None, "csrf", int(time.time()) + 300, 0))
+        route = "/api/customer/cooking-jobs"
+        self.enterContext(patch.dict(os.environ, SECURE_DEV | {"FOODTECH_COOKING_TABLE": "legacy-table"}, clear=True))
+        self.enterContext(patch.object(cooking, "_session", new=session))
+        store = self.enterContext(patch.object(core, "get_cooking_store", return_value=MemoryCookingStore()))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                     base_url="https://customer.example.test") as client:
+            self.assertEqual((await client.get(route)).status_code, 503)
+            store.assert_not_called()
+            os.environ[core.COOKING_STORE_SETTING] = core.COOKING_TABLE
+            self.assertEqual((await client.get(f"{route}/not-a-job")).status_code, 404)
+            self.assertEqual((await client.get(f"{route}/{EXECUTION}/collection-evidence")).status_code, 503)
+            self.assertEqual((await client.get(f"/api/customer/combi-meals/{EXECUTION}")).status_code, 503)
+            store.assert_not_called()
+
+            async def write(path, payload, status):
+                response = await client.post(path, headers={"X-CSRF-Token": "csrf"}, json=payload)
+                self.assertEqual(response.status_code, status, response.text)
+                return response.json()
+
+            job = await write(route, {"planned_portions": 2, "recipe_version": "recipe-v1", "thickness_cm": "1.20"}, 201)
+            path = f"{route}/{job['job_id']}"
+            lifted = datetime.now(timezone.utc) - timedelta(minutes=1)
+            placed = lifted - timedelta(minutes=5)
+            for event, times in [
+                ("PREHEAT_COMPLETED", {}),
+                ("COOKING_STARTED", {"actual_placed_at": placed.isoformat()}),
+                ("COOKING_COMPLETED", {"actual_lifted_at": lifted.isoformat()}),
+            ]:
+                job = await write(path + "/transitions", {"expected_version": job["version"], "event": event, **times}, 200)
+            probes = [{"item_id": item, "calibration_status": "OK",
+                       "samples": [{"at_second": second, "celsius": "76"} for second in range(61)]}
+                      for item in ["piece-1", "piece-2"]]
+            job = await write(path + "/safety/core-check", {"expected_version": job["version"], "probes": probes}, 200)
+            self.assertEqual(job["safety_status"], "PASSED")
+            assessment = await write(path + "/assessments", {
+                "expected_version": job["version"], "expected_current_version": 0, "kind": "INITIAL",
+                "scores": dict.fromkeys(cooking.SCORE_ITEMS, 4), "observations": dict.fromkeys(cooking.SCORE_ITEMS, "합성 시험"),
+                "scale_version": "tonkatsu-common-v1", "planned_portions": 2, "actual_portions": 2,
+                "actual_mass_kg": "0.4", "load_percent": "50", "load_band": "PARTIAL",
+            }, 201)
+            snapshot = (await client.get(path)).json()
+            self.assertEqual(snapshot["current_assessment"]["version"], assessment["version"])
+            self.assertTrue(snapshot["current_assessment"]["usable"])
+            self.assertEqual((await client.get(path + "/comparisons")).status_code, 200)
+            self.assertTrue((await client.get(path + "/events")).json())
+            self.assertEqual((await client.get(path + "/assessments")).json(), [assessment])
+            recook = await write(path + "/recook", {
+                "expected_version": snapshot["job"]["version"], "reason": "합성 재조리",
+            }, 201)
+            self.assertEqual(recook["source_job_id"], job["job_id"])
+            self.assertNotEqual(recook["job_id"], job["job_id"])
+            session.return_value = Session("customer", EXECUTION, None, "csrf", int(time.time()) + 300, 0)
+            self.assertEqual((await client.get(path)).status_code, 404)
+            self.assertTrue(store.call_args_list)
+            self.assertTrue(all(call.kwargs == {"table_name": core.COOKING_TABLE} for call in store.call_args_list))
+
     async def test_core_preserves_customer_auth_and_isolates_claim_and_admin_routes(self):
         with patch.dict(os.environ, SECURE_DEV, clear=True), \
                 patch.object(core.business_app.state, "customer_auth_store") as store:
