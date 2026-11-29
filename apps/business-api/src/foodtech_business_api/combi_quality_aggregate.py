@@ -1,4 +1,5 @@
 """Immutable, customer-selected synthetic meal quality snapshots."""
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
@@ -44,7 +45,18 @@ async def create_meal_aggregate(request: Request, body: MealAggregateRequest) ->
     return await create_meal_aggregate_for_subject(store, session.subject, session.epoch, body)
 
 
-async def create_meal_aggregate_for_subject(store, subject: str, epoch: int, body: MealAggregateRequest) -> dict:
+async def _read_stable_meal(store, subject: str, meal_id: UUID) -> dict:
+    first = await read_meal_for_subject(store, subject, meal_id)
+    view = await read_meal_for_subject(store, subject, meal_id)
+    if first != view:
+        raise HTTPException(409, '조회 중 식사 배치가 변경되었습니다. 다시 집계해 주세요.')
+    return view
+
+
+async def create_meal_aggregate_for_subject(
+    store, subject: str, epoch: int, body: MealAggregateRequest, *,
+    read_view: Callable[[UUID], Awaitable[dict]] | None = None,
+) -> dict:
     """Create a snapshot for an already-authorized subject; writes recheck account state."""
     if body.period_start.utcoffset() is None or body.period_end.utcoffset() is None:
         raise HTTPException(422, '집계 기간에는 시간대가 필요합니다.')
@@ -59,10 +71,9 @@ async def create_meal_aggregate_for_subject(store, subject: str, epoch: int, bod
                  'period_start': start.isoformat(), 'period_end': end.isoformat(), 'load_rule_version': RULE_VERSION}
     snapshots, references, included = [], [], []
     for meal_id in meal_ids:
-        first = await read_meal_for_subject(store, subject, UUID(meal_id))
-        view = await read_meal_for_subject(store, subject, UUID(meal_id))
-        if first != view:
-            raise HTTPException(409, '조회 중 식사 배치가 변경되었습니다. 다시 집계해 주세요.')
+        selected_id = UUID(meal_id)
+        view = await (read_view(selected_id) if read_view is not None
+                      else _read_stable_meal(store, subject, selected_id))
         meta = view['meal']
         try:
             version = int(meta['version'])
@@ -201,6 +212,20 @@ async def refresh_pending_for_subject(store, subject: str, epoch: int, meal_id: 
     initial_cursor = marker.get('cursor')
     if initial_cursor is not None and not _valid_hash(initial_cursor):
         raise HTTPException(409, '재집계 진행 위치를 확인할 수 없습니다.')
+    target_view: dict | None = None
+
+    async def read_view(selected_id: UUID) -> dict:
+        nonlocal target_view
+        if selected_id != meal_id:
+            return await _read_stable_meal(store, subject, selected_id)
+        # Every save still checks the captured META version and account epoch.
+        if target_view is None:
+            view = await _read_stable_meal(store, subject, meal_id)
+            if view['meal'].get('version') != version:
+                raise HTTPException(409, '재집계 대기 상태가 변경되었습니다. 다시 시도해 주세요.')
+            target_view = view
+        return target_view
+
     cursor, seen, refreshed = initial_cursor, set(), 0
     while True:
         page = await list_meal_dependencies_for_subject(store, subject, meal_id, limit=50, cursor=cursor)
@@ -213,7 +238,7 @@ async def refresh_pending_for_subject(store, subject: str, epoch: int, meal_id: 
                     'meal_ids', 'menu', 'equipment_size', 'recipe_version', 'load_band', 'period_start', 'period_end')})
             except (KeyError, TypeError, ValueError, ValidationError):
                 raise HTTPException(409, '배치의 집계 조건을 확인할 수 없습니다.') from None
-            result = await create_meal_aggregate_for_subject(store, subject, epoch, body)
+            result = await create_meal_aggregate_for_subject(store, subject, epoch, body, read_view=read_view)
             if result.get('group_id') != group['group_id']:
                 raise HTTPException(409, '배치의 집계 연결이 변경되었습니다.')
             refreshed += 1
