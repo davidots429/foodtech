@@ -8,10 +8,8 @@ import sys
 from datetime import datetime, timezone
 from uuid import UUID
 
-import boto3
-from botocore.config import Config
-
-from .registry import DynamoRegistry, RegistryConflict
+from .registry import RegistryConflict
+from .reservation_recovery_runtime import registry_factory
 
 
 def _validate_scope(subject, request_id):
@@ -110,34 +108,10 @@ def run_pass(*, inventory, registry_for, deletion_registry_table, subject, reque
 
 
 def configured_worker():
-    role_name = "foodtech-external-dispatch-recovery-task-dev"
-    if (os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_ENABLED") != "true"
-            or os.getenv("AWS_EXECUTION_ENV") != "AWS_ECS_FARGATE"):
+    if os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_ENABLED") != "true":
         raise ValueError("explicit ECS recovery configuration required")
-    role = re.fullmatch(rf"arn:aws:iam::([0-9]{{12}}):role/{role_name}",
-                        os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_ROLE_ARN", ""))
-    if role is None:
-        raise ValueError("reviewed external dispatch recovery role required")
-    account, region = role[1], "ap-southeast-2"
-    session = boto3.Session(region_name=region)
-    credentials = session.get_credentials()
-    if credentials is None or credentials.method != "container-role":
-        raise ValueError("ECS task credentials required")
-    config = Config(retries={"mode": "standard", "total_max_attempts": 2}, connect_timeout=5,
-                    read_timeout=15, proxies={}, ignore_configured_endpoint_urls=True,
-                    account_id_endpoint_mode="disabled")
-    identity = session.client("sts", config=config, endpoint_url=f"https://sts.{region}.amazonaws.com").get_caller_identity()
-    expected = rf"arn:aws:sts::{account}:assumed-role/{role_name}/[A-Za-z0-9+=,.@_-]{{2,64}}"
-    if identity.get("Account") != account or not re.fullmatch(expected, identity.get("Arn", "")):
-        raise ValueError("unexpected external dispatch recovery caller")
-    endpoint = f"https://dynamodb.{region}.amazonaws.com"
-    client = session.client("dynamodb", config=config, endpoint_url=endpoint)
-    resource = session.resource("dynamodb", config=config, endpoint_url=endpoint)
-
-    def factory(period):
-        return DynamoRegistry("foodtech-ai-execution-registry-dev", period, resource=resource,
-                              client=client, auth_table="foodtech-auth-sessions-dev")
-
+    factory = registry_factory(role_name="foodtech-external-dispatch-recovery-task-dev",
+                               role_arn=os.getenv("FOODTECH_EXTERNAL_DISPATCH_RECOVERY_ROLE_ARN", ""))
     return factory(datetime.now(timezone.utc).strftime("%Y-%m")), factory, "foodtech-deletion-registry-dev"
 
 
