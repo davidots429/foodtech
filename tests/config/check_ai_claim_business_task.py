@@ -81,8 +81,9 @@ def verify(template, account):
             else:
                 assert "StringEqualsIfExists" not in condition
             keys = condition["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
-            assert keys == (["SESSION#*"] if statement["Action"] == "dynamodb:DeleteItem" else
-                            ["SESSION#*", "USER#????????-????-????-????-????????????"])
+            session_key = "CUSTOMER#SESSION#" + "?" * 43
+            assert keys == ([session_key] if statement["Action"] == "dynamodb:DeleteItem" else
+                            [session_key, "USER#????????-????-????-????-????????????"])
         else:
             assert statement["Resource"]["Fn::Join"][1][-1] == {"Ref": "UserPoolId"}
     agent = policies[task["ExecutionRoleArn"]["Fn::GetAtt"][0]]

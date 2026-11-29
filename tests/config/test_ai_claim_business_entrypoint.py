@@ -61,7 +61,9 @@ class ClaimBusinessEntrypointTests(unittest.IsolatedAsyncioTestCase):
             "Enabled": True, "UserStatus": "CONFIRMED", "UserAttributes": [{"Name": "sub", "Value": SUBJECT}],
         }
         status = AsyncMock(return_value=ExternalStatus(execution_id=EXECUTION, state="PENDING"))
-        with patch.dict(os.environ, AUTH_ENV, clear=True), patch.object(auth, "get_store", return_value=store), \
+        with patch.dict(os.environ, AUTH_ENV, clear=True), \
+                patch.object(serve.app.state, "customer_auth_store", return_value=store), \
+                patch.object(auth, "get_store", return_value=store), \
                 patch.object(auth.boto3, "client", return_value=cognito) as cognito_client, \
                 patch.object(ai, "_external_execution_status", status):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serve.app),
@@ -98,7 +100,7 @@ class ClaimBusinessEntrypointTests(unittest.IsolatedAsyncioTestCase):
                 {"FOODTECH_COGNITO_ISSUER": AUTH_ENV["FOODTECH_COGNITO_ISSUER"] + "?redirect=1"},
             ):
                 with self.subTest(changes=changes), patch.dict(os.environ, AUTH_ENV | changes, clear=True), \
-                        patch.object(auth, "get_store") as get_store:
+                        patch.object(serve.app.state, "customer_auth_store") as get_store:
                     response = await client.get(STATUS_ROUTE, headers={"Cookie": "ft_session=customer-id"})
                     self.assertEqual(response.status_code, 503)
                     get_store.assert_not_called()

@@ -53,6 +53,7 @@ import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimIntakeTaskStack } from "./ai-claim-intake-task.js";
 import { CustomerWebRuntimeStack } from "./customer-web-runtime.js";
+import { CustomerCoreRuntimeStack } from "./customer-core-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
 import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
@@ -89,6 +90,11 @@ if (app.node.tryGetContext("provisionAiClaimPrivateFoundation") === "true") {
 }
 if (app.node.tryGetContext("provisionCustomerWebRuntime") === "true") {
   const runtime = new CustomerWebRuntimeStack(app, `FoodtechCustomerWebRuntime-${stage}`, { env }, stage);
+  Tags.of(runtime).add("Project", "foodtech");
+  Tags.of(runtime).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionCustomerCoreRuntime") === "true") {
+  const runtime = new CustomerCoreRuntimeStack(app, `FoodtechCustomerCoreRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
 }

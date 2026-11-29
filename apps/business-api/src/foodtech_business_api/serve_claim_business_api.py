@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 
 from .ai import CUSTOMER_AI_PREFIX, external_router
 from .auth import ClaimCustomerSessionSettings
+from .auth_store import get_customer_store
 
 
 INTAKE_ORIGIN = "https://intake.ai-claim.foodtech.internal:8443"
@@ -19,6 +20,7 @@ TLS_PATHS = (
 
 app = FastAPI(title="Foodtech External AI", docs_url=None, redoc_url=None, openapi_url=None)
 app.state.claim_customer_session_settings = ClaimCustomerSessionSettings.from_env
+app.state.customer_auth_store = get_customer_store
 app.include_router(external_router, prefix=CUSTOMER_AI_PREFIX)
 
 

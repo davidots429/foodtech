@@ -7,6 +7,8 @@ import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
+import { customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
+  customerCoreTierTable } from "./customer-core-runtime.js";
 
 export class AiClaimPrivateFoundationStack extends Stack {
   override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
@@ -21,6 +23,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       throw new Error("AI claim private foundation mode must be isolated or cognito-access");
     }
     const cognitoAccess = mode === "cognito-access";
+    const coreEnabled = this.node.tryGetContext("includeCustomerCoreApi") === "true";
+    if (coreEnabled && (!cognitoAccess || !includeCustomerProxy)) {
+      throw new Error("Customer Core requires the Cognito route and dedicated customer proxy");
+    }
     const workerEgress = this.node.tryGetContext("includeAiClaimWorkerEgress") === "true";
     const workerAwsOnly = this.node.tryGetContext("includeAiClaimWorkerAwsOnly") === "true";
     if (workerEgress && workerAwsOnly) {
@@ -37,6 +43,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const key = (name: string) => parameter(name,
       `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`, "Reviewed KMS key ARN");
     const envelope = key("ClaimEnvelopeKeyArn"), pseudonym = key("ClaimPseudonymKeyArn"), vault = key("CredentialVaultKeyArn");
+    const refreshKey = coreEnabled ? key("CustomerCoreAuthRefreshKeyArn") : undefined;
     const tls = (name: string, path: string) => parameter(name,
       `^arn:aws:secretsmanager:${region}:${account}:secret:${path}-[a-zA-Z0-9]{6}$`,
       "Reviewed complete Secrets Manager TLS ARN for this peer");
@@ -49,6 +56,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
         assert: Fn.conditionNot(Fn.conditionEquals(left, right)),
         assertDescription: "Claim envelope, pseudonym and credential Vault keys must differ",
       })),
+      ...(refreshKey ? [envelope, pseudonym, vault].map(other => ({
+        assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, other)),
+        assertDescription: "Customer refresh key must differ from Claim and Vault keys",
+      })) : []),
     ] });
     const isolated: ec2.SubnetConfiguration = { name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 };
     const vpc = new ec2.Vpc(this, "Vpc", {
@@ -103,6 +114,14 @@ export class AiClaimPrivateFoundationStack extends Stack {
       new CfnOutput(this, "BusinessSubnetId", { value: vpc.privateSubnets[0].subnetId });
     }
 
+    if (coreEnabled) {
+      const core = group("CustomerCore", "Private customer Core Business API");
+      connectEndpoints(core);
+      core.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+      core.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Cognito public HTTPS via the reviewed NAT route");
+      new CfnOutput(this, "CustomerCoreApiSecurityGroupId", { value: core.securityGroupId });
+    }
+
     if (workerEgress || workerAwsOnly) {
       const workerSubnet = workerEgress ? addClaimWorkerSubnet(this, vpc, cognitoAccess) : vpc.isolatedSubnets[0];
       const worker = group("ClaimWorker", "Dedicated external AI claim Worker");
@@ -140,6 +159,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (includeCustomerProxy) {
       streams.push(`arn:aws:logs:${region}:${account}:log-group:${customerWebLogGroupName}:log-stream:app/web/*`);
     }
+    if (coreEnabled) {
+      streams.push(`arn:aws:logs:${region}:${account}:log-group:${customerCoreLogGroup}:log-stream:app/core/*`);
+    }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
     ]);
@@ -150,6 +172,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["kms:GenerateMac"], [pseudonym]),
       allow(["kms:GenerateDataKey", "kms:Decrypt"], [envelope]),
       allow(["kms:Decrypt"], [vault]),
+      ...(refreshKey ? [new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions: ["kms:GenerateDataKey", "kms:Decrypt"],
+        resources: [refreshKey],
+        conditions: customerCoreRefreshConditions({ "aws:PrincipalAccount": account }),
+      })] : []),
     ]);
     endpoint("Sqs", ec2.InterfaceVpcEndpointAwsService.SQS, [
       allow(["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage"],
@@ -173,6 +200,17 @@ export class AiClaimPrivateFoundationStack extends Stack {
     ));
     dynamo.addToPolicy(allow(["dynamodb:GetItem"], [table("ai-credential-vault")]));
     dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
+    if (coreEnabled) {
+      dynamo.addToPolicy(new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions: ["dynamodb:GetItem"],
+        resources: [`arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`],
+        conditions: {
+          StringEquals: { "aws:PrincipalAccount": account },
+          "ForAllValues:StringLike": { "dynamodb:LeadingKeys": [customerCoreTierKey] },
+          Null: { "dynamodb:LeadingKeys": "false" },
+        },
+      }));
+    }
 
     const cluster = new ecs.CfnCluster(this, "Cluster", {
       clusterName: "foodtech-ai-claim-private-dev", clusterSettings: [{ name: "containerInsights", value: "disabled" }],
