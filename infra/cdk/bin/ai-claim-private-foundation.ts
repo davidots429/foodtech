@@ -2,6 +2,7 @@ import { CfnOutput, CfnParameter, CfnRule, Fn, Stack, StackProps, Token } from "
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
+import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
@@ -56,6 +57,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
         { name: "business", subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 27 },
       ] : [isolated],
     });
+    if (this.node.tryGetContext("includeCustomerWebIngress") === "true") {
+      addCustomerIngressSubnets(this, vpc);
+    }
     const privateSubnet = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
     const gatewaySubnets = [privateSubnet];
     if (cognitoAccess) gatewaySubnets.push({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS });

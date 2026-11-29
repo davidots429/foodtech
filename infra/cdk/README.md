@@ -580,6 +580,10 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 
 Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 인증 서비스와 같은 세션 저장소·사용자 Pool, 공용 Cognito HTTPS 접속 경로, 접수용 사설 DNS·mTLS 경로, 해당 네 개 API 경로만 전달하는 고객 프록시 설정을 검토해야 한다. 이 Task 정의에는 실행할 서비스·공개 경로가 포함되지 않는다.
 
+`includeCustomerWebIngress=true`는 AI Claim VPC에 서로 다른 두 가용 영역의 진입점 전용 /27 서브넷을 추가한다. 기존 인터넷 게이트웨이가 있으면 재사용한다. 기존 업무·접수·정리 서브넷의 라우팅은 별개이며, 진입용 옵션만으로 NAT를 만들지 않는다.
+
+`provisionCustomerWebIngress=true`는 해당 서브넷과 검토한 IPv4 CIDR, 고객 호스트 이름 및 발급된 Sydney ACM 인증서를 입력으로 받는다. 인터넷 방향은 HTTPS 443만 허용하고 지정 호스트만 사설 프록시 대상으로 전달한다. ALB 제한 시간과 대상 등록 해제 대기는 각각 120초이며 IP Target Group의 헬스 체크는 `/healthz`에서 204를 받는다. ALB·DNS·인증서·공개 범위 적용은 실제 배포 전 별도 검토한다. 전용 Task에 연결할 값은 `CustomerIngressSecurityGroupId`와 `CustomerIngressTargetGroupArn` 출력이다.
+
 `provisionAiClaimBusinessNetwork=true`는 전용 업무 API ECS Service와 프라이빗 Cloud Map 레코드를 정의한다. 기반 스택의 VPC·클러스터·업무 그룹, 기존 접수 스택의 `ClaimNamespaceId`, 고객 프록시 그룹, 검토된 Task revision을 연결한다. 서비스의 기본 수는 0이며 공인 IP가 없다. 프록시의 `FOODTECH_CLAIM_API_UPSTREAM`에는 `CustomerClaimApiUpstream` 출력인 `business.ai-claim.foodtech.internal:8080`을 전달한다. 프록시와 업무 그룹 사이의 8080만 추가한다.
 
 기반 스택의 기본 모드는 `isolated`다. `aiClaimPrivateFoundationMode=cognito-access`는 지정 Cognito Pool의 계정 상태를 실제로 확인해야 하는 개발 시험을 위해 별도의 업무용 사설 서브넷과 NAT를 추가한다. `BusinessSubnetId` 출력을 업무 서비스에 사용한다. 접수·정리 Task용 서브넷과 AWS 인터페이스 엔드포인트는 격리 영역에 둔다. S3와 DynamoDB Gateway Endpoint는 두 사설 경로에 연결한다. NAT 경로에서는 업무 그룹에만 IPv4 TCP 443 송신을 허용한다. 이 규칙은 DNS 이름을 제한하지 않으며 업무 역할의 Cognito 권한은 지정 Pool의 고객 상태 조회에 한정된다. 실제 적용 전 VPC·Namespace·두 그룹의 일치, 접근 경로 및 NAT 운영·정리 범위를 검토한다.
