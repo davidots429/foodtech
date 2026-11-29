@@ -439,9 +439,15 @@ class GatewayService:
             error_code = "OLLAMA_TIMEOUT"
         except Exception:
             error_code = "OLLAMA_UNEXPECTED_ERROR"
-        return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"),
-                                         response_text=response_text, error_code=error_code,
-                                         chat_auth_epoch=chat_auth_epoch)
+        try:
+            return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"),
+                                             response_text=response_text, error_code=error_code,
+                                             chat_auth_epoch=chat_auth_epoch)
+        except (RegistryConflict, ClientError, BotoCoreError):
+            if chat_auth_epoch is None:
+                raise
+            return ExecutionOutcome(execution_id, "INDETERMINATE",
+                                    error_code="CHAT_SETTLEMENT_RECONCILIATION_REQUIRED")
 
     async def execute_external(self, caller: Caller, execution_id: str,
                                prompt: str, *, expected_epoch: int | None = None,

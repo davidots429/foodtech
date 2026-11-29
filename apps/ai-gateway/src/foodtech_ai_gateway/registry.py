@@ -958,7 +958,10 @@ class DynamoRegistry:
             raise ValueError('unexpected combi settlement guard')
         provider = item["reserved_provider"]
         tenant_id = item["tenant_id"]
-        if self.budget(tenant_id, provider) is None:
+        if chat_auth_epoch is not None:
+            if provider != "ollama" or actual_cost_usd != 0:
+                raise RegistryConflict("customer local chat requires zero-cost Ollama settlement")
+        elif self.budget(tenant_id, provider) is None:
             raise RegistryConflict("limit record is missing")
         delta = actual_cost_usd - item["estimated_cost_usd"]
         overage = max(delta, Decimal("0"))
@@ -989,27 +992,30 @@ class DynamoRegistry:
                   "response_text": response_text, "error_code": error_code}
         changes.append(self.new_result_write(execution_id, result))
         accounting = []
-        for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
-                                  ("PROJECT", "GLOBAL")):
-            key = _key("LIMIT", self._limit_id(scope, identifier))
-            version = self._read_versions[key["pk"]]
-            condition = "#v = :v"
-            values: dict[str, Any] = {":one": 1, ":v": version}
-            if overage:
-                values[":zero"] = Decimal("0")
-                update = "SET remaining_usd = :zero, #v = #v + :one"
-                if scope == "TENANT":
-                    update += ", calls_remaining = :zero"
-            elif delta < 0:
-                values[":refund"] = -delta
-                update = "SET remaining_usd = remaining_usd + :refund, #v = #v + :one"
-            else:
-                update = "SET #v = #v + :one"
-            accounting.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
-                            "UpdateExpression": update,
-                            "ConditionExpression": condition,
-                            "ExpressionAttributeNames": {"#v": "version"},
-                            "ExpressionAttributeValues": self._av(values)}})
+        # Strict chat already consumed a call in reserve. There is no cost
+        # delta to refund or collect, so settlement must not touch shared limits.
+        if chat_auth_epoch is None:
+            for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
+                                      ("PROJECT", "GLOBAL")):
+                key = _key("LIMIT", self._limit_id(scope, identifier))
+                version = self._read_versions[key["pk"]]
+                condition = "#v = :v"
+                values: dict[str, Any] = {":one": 1, ":v": version}
+                if overage:
+                    values[":zero"] = Decimal("0")
+                    update = "SET remaining_usd = :zero, #v = #v + :one"
+                    if scope == "TENANT":
+                        update += ", calls_remaining = :zero"
+                elif delta < 0:
+                    values[":refund"] = -delta
+                    update = "SET remaining_usd = remaining_usd + :refund, #v = #v + :one"
+                else:
+                    update = "SET #v = #v + :one"
+                accounting.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
+                                "UpdateExpression": update,
+                                "ConditionExpression": condition,
+                                "ExpressionAttributeNames": {"#v": "version"},
+                                "ExpressionAttributeValues": self._av(values)}})
         marker = {"TableName": self.table_name,
                   "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"})}
         if require_unclaimed_dispatch:
