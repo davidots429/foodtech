@@ -122,6 +122,13 @@ Gateway의 실행 정산은 레지스트리의 `ACTIVE#` 진행 표식을 같은
 
 2026-11-22 리전 조건을 포함한 기존 배포 역할 재검증에서는 네 사례 모두 조직 정책 허용으로 평가됐다. 필요한 활성 표식의 트랜잭션 삭제는 역할 정책에서 `implicitDeny`였고 다른 파티션·키 없음·단건 삭제도 거부됐다. 필요한 역할 정책 변경은 미배포 상태이므로 배포 후 권한 및 실제 Task 정산을 검증해야 한다.
 
+## 수동 탈퇴 고객 채팅 예약 복구
+`provisionWithdrawalChatRecoveryTask=true`와 `withdrawalChatRecoveryImage`로 `FoodtechWithdrawalChatRecoveryTask-dev`를 합성한다. 이미지 값은 `foodtech/ai-gateway`의 리뷰된 불변 digest를 지정한다. 복구 이미지는 `CHATEXEC#` 및 `CHATACTIVE#` 전용 키를 지원해야 한다. 스택은 Task 정의와 역할, 7일 로그만 등록한다.
+
+`TargetSubject`와 `TargetExecutionId`는 배포 시 검토한 합성 대상 하나를 선택하는 NoEcho 파라미터다. 검토한 값은 스택 입력과 IAM의 조건에 들어가므로 템플릿의 기본값이나 로그에 기록하지 않는다. Task 정의에서 복구는 꺼져 있다. 합성 실행을 별도 승인한 뒤 정확한 Task revision으로 수동 실행하면서 `FOODTECH_WITHDRAWAL_CHAT_RECOVERY_ENABLED=true`와 같은 접두사의 `SUBJECT`, `EXECUTION_ID`, `REQUEST_ID`, `LOCKED_EPOCH`를 한 번만 전달한다. 실행 한도 기본값은 60초다. 비공개 실행 경로에서 리전 STS, DynamoDB, ECR·이미지 계층, 로그에 도달하는지 확인한다.
+
+애플리케이션 역할의 읽기는 합성 대상 전용 파티션의 지정 속성에 한정한다. 트랜잭션 안에서 만료 실행 상태를 갱신하고 전용 활성 표식을 제거하며, 인증 사용자와 삭제 Registry는 조건 검사에만 사용한다. IAM의 `LeadingKeys`는 파티션 키 범위를 제한하고 애플리케이션은 정렬 키, 요청과 인증 epoch를 추가로 검증한다. 실제 역할로 허용된 프로젝션과 거부 경로를 시험하고, 결과가 미확정이면 대상의 상태를 먼저 확인한다.
+
 ## 만료 신원 제거 작업자의 비활성 배포 초안
 
 `provisionWithdrawalIdentitySchedule=true`는 별도 `FoodtechWithdrawalIdentitySchedule-<stage>` 스택에 신원 제거 전용 Fargate Task와 **DISABLED** EventBridge 예약 규칙을 합성한다. `ImageUri`는 ECR의 `@sha256` 고정 이미지이고 Task 진입점은 `python -m foodtech_business_api.withdrawal_identity_worker`다. 비루트 사용자·읽기 전용 루트 파일시스템·프라이빗 서브넷·공인 IP 미할당을 사용한다. 재집계와 Task family·group·로그·실패 지표를 분리하며 기존 재집계 스택의 합성 템플릿은 변경하지 않는다.
@@ -625,11 +632,3 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 외부 IPv4 TCP 443 송신 후보는 Worker 그룹에만 추가한다. 이 네트워크 규칙은 공급자 도메인을 제한하지 않는다. 실제 적용 전 외부 시험의 공급자 계정·데이터·실행 횟수, HTTPS 송신 범위와 NAT 비용·정리를 함께 검토한다. 이 옵션은 ECS Service, 예약 또는 자동 실행을 생성하지 않는다.
 
 `includeAiClaimWorkerAwsOnly=true`는 기존 격리 서브넷과 Worker 전용 보안 그룹을 출력한다. Worker의 TCP 443 송신은 AWS 인터페이스 엔드포인트 그룹과 S3·DynamoDB Prefix List로 제한하고, 그 서브넷에는 인터넷 기본 경로를 추가하지 않는다. 외부 모델 호출 없이 만료 Claim 정리와 SQS 수신·확인을 시험할 때 사용한다. 두 Worker 네트워크 옵션 중 하나를 선택한다.
-
-### 수동 탈퇴 고객 채팅 예약 복구
-
-`provisionWithdrawalChatRecoveryTask=true`와 `withdrawalChatRecoveryImage`로 `FoodtechWithdrawalChatRecoveryTask-dev`를 합성한다. 이미지 값은 `foodtech/ai-gateway`의 리뷰된 불변 digest를 지정한다. 복구 이미지는 `CHATEXEC#` 및 `CHATACTIVE#` 전용 키를 지원해야 한다. 스택은 Task 정의와 역할, 7일 로그만 등록한다.
-
-`TargetSubject`와 `TargetExecutionId`는 배포 시 검토한 합성 대상 하나를 선택하는 NoEcho 파라미터다. 검토한 값은 스택 입력과 IAM의 조건에 들어가므로 템플릿의 기본값이나 로그에 기록하지 않는다. Task 정의에서 복구는 꺼져 있다. 합성 실행을 별도 승인한 뒤 정확한 Task revision으로 수동 실행하면서 `FOODTECH_WITHDRAWAL_CHAT_RECOVERY_ENABLED=true`와 같은 접두사의 `SUBJECT`, `EXECUTION_ID`, `REQUEST_ID`, `LOCKED_EPOCH`를 한 번만 전달한다. 실행 한도 기본값은 60초다. 비공개 실행 경로에서 리전 STS, DynamoDB, ECR·이미지 계층, 로그에 도달하는지 확인한다.
-
-애플리케이션 역할의 읽기는 합성 대상 전용 파티션의 지정 속성에 한정한다. 트랜잭션 안에서 만료 실행 상태를 갱신하고 전용 활성 표식을 제거하며, 인증 사용자와 삭제 Registry는 조건 검사에만 사용한다. IAM의 `LeadingKeys`는 파티션 키 범위를 제한하고 애플리케이션은 정렬 키, 요청과 인증 epoch를 추가로 검증한다. 실제 역할로 허용된 프로젝션과 거부 경로를 시험하고, 결과가 미확정이면 대상의 상태를 먼저 확인한다.
