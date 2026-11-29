@@ -575,3 +575,7 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 `provisionAiClaimBusinessPublishing=true`는 전용 `FoodtechAiClaimBusinessPublishing-dev`의 불변 ECR 저장소 `foodtech/business-api`와 main 전용 게시 역할을 정의한다. 수동 게시의 기본 모드는 공개 OIDC 확인이며 실제 게시 모드는 검토한 main 전체 SHA, 전용 역할 및 저장소 설정을 대조한다. AWS 자격증명을 얻기 전에 네트워크 없는 컨테이너에서 고객 외부 AI 라우트와 미설정 시 시작 차단을 검사한다.
 
 업무 API 이미지는 `FOODTECH_SERVICE=claim-business-api`에서 8080으로 시작한다. 외부 Gateway 모드와 `https://intake.ai-claim.foodtech.internal:8443` origin을 요구하고, 입력된 서버 인증서와 클라이언트 인증서·키를 런타임 파일로 변환한다. Task 정의에는 검토한 이미지 digest·Secret 버전·업무 및 실행 역할을 연결해야 한다. 게시 스택은 Task나 접수용 VPC를 생성하지 않는다.
+
+`provisionAiClaimBusinessTask=true`는 외부 AI 견적·확정·상태·SSE 전용 업무 API Task와 두 역할을 합성한다. 기존 공유 세션과 Cognito 고객 권한을 요청마다 확인한다. 고객 로그인과 갱신 경로는 기존 인증 서비스가 담당한다. Task 역할은 세션·사용자 단건 읽기, 무효 세션 삭제, 지정 Pool의 고객 계정 확인만 허용한다. 별도 실행 역할은 고정 ECR 저장소, 전용 로그 스트림과 버전이 지정된 클라이언트 TLS 번들을 지원한다. 접수 서버의 Secret에는 접근하지 않는다.
+
+Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 인증 서비스와 같은 세션 저장소·사용자 Pool, 공용 Cognito HTTPS 접속 경로, 접수용 사설 DNS·mTLS 경로, 해당 네 개 API 경로만 전달하는 고객 프록시 설정을 검토해야 한다. 이 Task 정의에는 실행할 서비스·공개 경로가 포함되지 않는다.

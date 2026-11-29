@@ -356,6 +356,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimWorkerTask-dev --strict --no-lookups -c provisionAiClaimWorkerTask=true --output /tmp/foodtech-ai-claim-worker-cdk > /dev/null
           python3 ../../tests/config/check_ai_claim_worker_task.py /tmp/foodtech-ai-claim-worker-cdk/FoodtechAiClaimWorkerTask-dev.template.json 123456789012
+      - name: Check private Business API task and role boundaries
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimBusinessTask-dev --strict --no-lookups -c provisionAiClaimBusinessTask=true --output /tmp/foodtech-claim-business-task-cdk > /dev/null
+          python3 ../../tests/config/check_ai_claim_business_task.py /tmp/foodtech-claim-business-task-cdk/FoodtechAiClaimBusinessTask-dev.template.json 123456789012
       - name: Check scoped private image publication
         working-directory: infra/cdk
         run: |

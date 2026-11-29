@@ -59,6 +59,7 @@ from foodtech_business_api import ai as business_ai  # noqa: E402
 from foodtech_business_api import auth as business_auth  # noqa: E402
 from foodtech_business_api import credentials as business_credentials  # noqa: E402
 from foodtech_business_api.main import app as business_app  # noqa: E402
+from foodtech_business_api.serve_claim_business_api import app as claim_business_app  # noqa: E402
 from foodtech_credential_registration.main import app as registration_app  # noqa: E402
 from foodtech_credential_registration.registration import (  # noqa: E402
     CredentialRegistrar, TenantPseudonymizer, TransferKey,
@@ -389,6 +390,13 @@ def cleanup_aws(resource, period: str, created: dict[str, str]) -> None:
             registry_table.delete_item(Key={"pk": f"{kind}#{identifier}", "sk": sort})
 
 
+async def queued_business_proxy(scope, receive, send):
+    path = scope.get("path", "")
+    claim_path = path.startswith(("/api/customer/ai/external/", "/api/customer/ai/executions/"))
+    target = claim_business_app if claim_path else business_app
+    await target(scope, receive, send)
+
+
 async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
     period = datetime.now(timezone.utc).strftime("%Y-%m")
     resource = None
@@ -502,7 +510,7 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
                                               cert=gateway_cert, key=gateway_key, ca=ca))
             servers.append(await start_server(registration_app, registration_listener,
                                               cert=registration_cert, key=registration_key, ca=ca))
-            servers.append(await start_server(business_app, business_listener))
+            servers.append(await start_server(queued_business_proxy if queued else business_app, business_listener))
             with (Path(temp.name) / "vite.log").open("wb") as log:
                 vite = subprocess.Popen(
                     ["npm", "run", "dev", "--workspace=@foodtech/customer-web", "--",

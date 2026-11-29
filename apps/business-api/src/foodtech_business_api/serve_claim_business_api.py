@@ -3,6 +3,9 @@
 import os
 
 import uvicorn
+from fastapi import FastAPI
+
+from .ai import CUSTOMER_AI_PREFIX, external_router
 
 
 INTAKE_ORIGIN = "https://intake.ai-claim.foodtech.internal:8443"
@@ -13,12 +16,21 @@ TLS_PATHS = (
 )
 
 
+app = FastAPI(title="Foodtech External AI", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(external_router, prefix=CUSTOMER_AI_PREFIX)
+
+
+@app.get("/healthz", include_in_schema=False)
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 def main() -> None:
     if (os.getenv("FOODTECH_EXTERNAL_GATEWAY_ENABLED") != "true"
             or os.getenv("FOODTECH_EXTERNAL_GATEWAY_URL") != INTAKE_ORIGIN
             or not all(os.path.isfile(os.getenv(name, "")) for name in TLS_PATHS)):
         raise SystemExit("Private AI claim intake transport must be configured.")
-    uvicorn.run("foodtech_business_api.main:app", host="0.0.0.0", port=8080, proxy_headers=False)
+    uvicorn.run("foodtech_business_api.serve_claim_business_api:app", host="0.0.0.0", port=8080, proxy_headers=False, access_log=False)
 
 
 if __name__ == "__main__":

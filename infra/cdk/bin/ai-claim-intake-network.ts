@@ -7,6 +7,7 @@ import { Construct } from "constructs";
 const namespaceName = "ai-claim.foodtech.internal";
 const serviceName = "foodtech-ai-claim-intake-dev";
 const servicePort = 8443;
+export const claimIntakeOrigin = `https://intake.${namespaceName}:${servicePort}`;
 
 export class AiClaimIntakeNetworkStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
@@ -97,7 +98,7 @@ export class AiClaimIntakeNetworkStack extends Stack {
     });
     service.addResourceDependency(businessEgress);
     service.addResourceDependency(endpointIngress);
-    new CfnOutput(this, "IntakeOrigin", { value: `https://intake.${namespaceName}:${servicePort}` });
+    new CfnOutput(this, "IntakeOrigin", { value: claimIntakeOrigin });
     new CfnOutput(this, "IntakeSecurityGroupId", { value: intakeGroup.attrGroupId });
     new CfnOutput(this, "IntakeServiceArn", { value: service.ref });
     this.templateOptions.description = "Private development connectivity to the external AI claim intake";
