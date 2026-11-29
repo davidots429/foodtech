@@ -626,7 +626,6 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 
 `includeAiClaimWorkerAwsOnly=true`는 기존 격리 서브넷과 Worker 전용 보안 그룹을 출력한다. Worker의 TCP 443 송신은 AWS 인터페이스 엔드포인트 그룹과 S3·DynamoDB Prefix List로 제한하고, 그 서브넷에는 인터넷 기본 경로를 추가하지 않는다. 외부 모델 호출 없이 만료 Claim 정리와 SQS 수신·확인을 시험할 때 사용한다. 두 Worker 네트워크 옵션 중 하나를 선택한다.
 
-
 ### 수동 탈퇴 고객 채팅 예약 복구
 
 `provisionWithdrawalChatRecoveryTask=true`와 `withdrawalChatRecoveryImage`로 `FoodtechWithdrawalChatRecoveryTask-dev`를 합성한다. 이미지 값은 `foodtech/ai-gateway`의 리뷰된 불변 digest를 지정한다. 복구 이미지는 `CHATEXEC#` 및 `CHATACTIVE#` 전용 키를 지원해야 한다. 스택은 Task 정의와 역할, 7일 로그만 등록한다.

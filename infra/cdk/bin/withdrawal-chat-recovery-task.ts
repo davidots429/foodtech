@@ -31,7 +31,7 @@ export class WithdrawalChatRecoveryTaskStack extends Stack {
       "One reviewed customer chat execution for the IAM scope");
     const key = (name: string) => new CfnParameter(this, name, { type: "String",
       allowedPattern: `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
-      description: "Reviewed existing regional DynamoDB customer-managed storage key" }).valueAsString;
+      description: "Reviewed existing regional DynamoDB storage key" }).valueAsString;
     const managedStorageKey = key("ManagedTableStorageKeyArn");
     const deletionStorageKey = key("DeletionRegistryStorageKeyArn");
     const authTable = "foodtech-auth-sessions-dev";
@@ -127,6 +127,7 @@ export class WithdrawalChatRecoveryTaskStack extends Stack {
         "Review the exact synthetic execution, owner, request and locked epoch before each manual launch",
         "Keep the task disabled in its definition and verify ambiguous results before retry"],
     });
+    this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
     this.templateOptions.description = "Manual exact-target withdrawal recovery for one expired customer chat reservation";
     new CfnOutput(this, "TaskDefinitionArn", { value: task.ref });
   }
