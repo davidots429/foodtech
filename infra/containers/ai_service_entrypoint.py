@@ -29,6 +29,7 @@ def service_settings():
         ),
         "ai-claim-worker": ("foodtech_ai_gateway.run_claim_worker", {}),
         "ai-claim-sweeper": ("foodtech_ai_gateway.run_claim_sweeper", {}),
+        "customer-core-business-api": ("foodtech_business_api.serve_customer_core_api", {}),
         "tonkatsu-gateway": (
             "foodtech_ai_gateway.serve_tonkatsu",
             tonkatsu_tls_paths("SERVER_CERT", "SERVER_KEY", "BROKER_CA", "BROKER_CERT"),

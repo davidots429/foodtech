@@ -2,30 +2,10 @@
 import os
 
 import uvicorn
-from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import Settings
+from .customer_surface import CustomerSurface
 from .main import app as business_app
-
-
-class CustomerSurface:
-    def __init__(self, downstream: ASGIApp) -> None:
-        self.downstream = downstream
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "lifespan":
-            await self.downstream(scope, receive, send)
-            return
-        if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 1008})
-            return
-        path = scope.get("path", "")
-        if path.startswith(("/api/customer/", "/api/auth/customer/")):
-            await self.downstream(scope, receive, send)
-            return
-        response = JSONResponse({"detail": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
-        await response(scope, receive, send)
 
 
 app = CustomerSurface(business_app)
