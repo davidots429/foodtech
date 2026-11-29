@@ -32,10 +32,19 @@ from foodtech_contracts.tonkatsu_execution_binding import BINDING_SCHEMA, parse_
 from foodtech_contracts.combi_history_witness import history_integer
 
 
+# The local inference deadline is 90 seconds. Recovery allows time for
+# reservation delivery and settlement before competing for the execution.
+CHAT_RECOVERY_SECONDS = 300
+
+
 def _key(kind: str, identifier: str) -> dict[str, str]:
     if not identifier or len(identifier) > 256:
         raise ValueError("record identifier must contain 1-256 characters")
     return {"pk": f"{kind}#{identifier}", "sk": "META"}
+
+
+def _chat_marker(tenant_id: str) -> dict[str, str]:
+    return {"pk": f"ACTIVE#{tenant_id}", "sk": "CHAT#ACTIVE"}
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -559,6 +568,75 @@ class DynamoRegistry:
             check['ExpressionAttributeNames'] = names
         return {'ConditionCheck': check}
 
+    def recover_customer_chat(self, tenant_id: str, auth_epoch: int) -> bool:
+        """Release this authenticated customer's expired local reservation."""
+        if not isinstance(tenant_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tenant_id):
+            raise RegistryConflict("customer chat owner is invalid")
+        if type(auth_epoch) is not int or not 0 <= auth_epoch < 2**63:
+            raise RegistryConflict("customer chat epoch is invalid")
+        auth_guard = self._active_tenant_guard(tenant_id, expected_epoch=auth_epoch)
+        pointer = self.table.get_item(Key=_chat_marker(tenant_id), ConsistentRead=True).get("Item")
+        if pointer is None:
+            return True
+        execution_id = pointer.get("chat_execution_id")
+        old_epoch = pointer.get("chat_auth_epoch")
+        recover_after = pointer.get("chat_recover_after")
+        if (not isinstance(execution_id, str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", execution_id)
+                or type(old_epoch) not in (int, Decimal) or not 0 <= old_epoch < 2**63 or old_epoch != int(old_epoch)
+                or type(recover_after) not in (int, Decimal) or not 0 < recover_after < 2**63
+                or recover_after != int(recover_after)):
+            raise RegistryConflict("customer chat marker is invalid")
+        now = int(datetime.now(timezone.utc).timestamp())
+        if recover_after > now:
+            return False
+        row = self._get("EXEC", execution_id)
+        if (not row or row.get("state") != "RESERVED" or row.get("reserved_provider") != "ollama"
+                or row.get("tenant_id") != tenant_id
+                or type(row.get("chat_auth_epoch")) not in (int, Decimal) or row["chat_auth_epoch"] != old_epoch
+                or row.get("feature") != Feature.GENERAL_GUIDE.value or row.get("model_id") != "llama3.1:8b"
+                or row.get("estimated_cost_usd") != 0 or row.get("credential_id") is not None
+                or "external_dispatch_protocol" in row):
+            raise RegistryConflict("customer chat reservation does not match its marker")
+        execution_key = _key("EXEC", execution_id)
+        update = {"Update": {"TableName": self.table_name, "Key": self._av(execution_key),
+            "UpdateExpression": ("SET #s = :final, #v = #v + :one, actual_cost_usd = :actual, "
+                                 "settlement_status = :settlement, result_suppressed = :suppressed"),
+            "ConditionExpression": ("#s = :reserved AND #v = :v AND tenant_id = :tenant "
+                                    "AND chat_auth_epoch = :chat_epoch AND reserved_provider = :provider "
+                                    "AND feature = :feature AND model_id = :model AND estimated_cost_usd = :actual "
+                                    "AND (attribute_not_exists(credential_id) OR attribute_type(credential_id, :null_type)) "
+                                    "AND attribute_not_exists(external_dispatch_protocol)"),
+            "ExpressionAttributeNames": {"#s": "state", "#v": "version"},
+            "ExpressionAttributeValues": self._av({":reserved": "RESERVED", ":final": "FAILED", ":one": 1,
+                ":v": self._read_versions[execution_key["pk"]], ":tenant": tenant_id,
+                ":chat_epoch": old_epoch, ":provider": "ollama", ":actual": Decimal("0"),
+                ":feature": Feature.GENERAL_GUIDE.value, ":model": "llama3.1:8b", ":null_type": "NULL",
+                ":settlement": "SETTLED", ":suppressed": True}),
+            "ReturnValuesOnConditionCheckFailure": "NONE"}}
+        deletes = self._chat_reservation_deletes(tenant_id, execution_id, old_epoch)
+        marker = deletes[1]["Delete"]
+        marker["ConditionExpression"] += " AND chat_recover_after = :deadline AND chat_recover_after <= :now"
+        marker["ExpressionAttributeValues"].update(self._av({":deadline": recover_after, ":now": now}))
+        actions = [update, *deletes, auth_guard]
+        try:
+            self.client.transact_write_items(TransactItems=actions,
+                ClientRequestToken=_transaction_token(self.table_name, "recover-chat", execution_id, actions))
+        except self.client.exceptions.TransactionCanceledException as error:
+            raise RegistryConflict("customer chat reservation changed during recovery") from error
+        return True
+
+    def _chat_reservation_deletes(self, tenant_id: str, execution_id: str, epoch: int) -> list[dict]:
+        return [
+            {"Delete": {"TableName": self.table_name,
+                        "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"}),
+                        "ConditionExpression": "attribute_exists(pk)",
+                        "ReturnValuesOnConditionCheckFailure": "NONE"}},
+            {"Delete": {"TableName": self.table_name, "Key": self._av(_chat_marker(tenant_id)),
+                        "ConditionExpression": "chat_execution_id = :execution AND chat_auth_epoch = :chat_epoch",
+                        "ExpressionAttributeValues": self._av({":execution": execution_id, ":chat_epoch": epoch}),
+                        "ReturnValuesOnConditionCheckFailure": "NONE"}},
+        ]
+
     def active_execution_keys(self, tenant_id: str, limit: int = 100, cursor: str | None = None) -> dict:
         if not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 128 or \
                 type(limit) is not int or not 1 <= limit <= 100 or \
@@ -733,6 +811,13 @@ class DynamoRegistry:
         else:
             items.append({"Put": {"TableName": self.table_name, "Item": self._av(marker),
                                   "ConditionExpression": "attribute_not_exists(pk)"}})
+        if chat_auth_epoch is not None:
+            items.append({"Put": {"TableName": self.table_name,
+                "Item": self._av({**_chat_marker(execution.tenant_id), "chat_execution_id": execution.execution_id,
+                    "chat_auth_epoch": chat_auth_epoch,
+                    "chat_recover_after": int(datetime.now(timezone.utc).timestamp()) + CHAT_RECOVERY_SECONDS}),
+                "ConditionExpression": "attribute_not_exists(pk)",
+                "ReturnValuesOnConditionCheckFailure": "NONE"}})
         checked: set[str] = set()
         for kind, identifier in (("MODEL", execution.model_id),
                                  ("CREDENTIAL", execution.credential_id),
@@ -1022,7 +1107,10 @@ class DynamoRegistry:
             execution_update["Update"]["ConditionExpression"] += " AND attribute_not_exists(external_dispatch_authorized)"
             marker.update(ConditionExpression="attribute_exists(pk) AND attribute_not_exists(external_dispatch_authorized)",
                           ReturnValuesOnConditionCheckFailure="NONE")
-        accounting.append({"Delete": marker})
+        if chat_auth_epoch is not None:
+            accounting.extend(self._chat_reservation_deletes(tenant_id, execution_id, chat_auth_epoch))
+        else:
+            accounting.append({"Delete": marker})
         if _withdrawal_lock is not None:
             update = execution_update["Update"]
             update["ConditionExpression"] += " AND external_dispatch_protocol = :protocol AND external_dispatch_period = :period"

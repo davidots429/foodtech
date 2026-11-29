@@ -124,7 +124,8 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 1)
         self.assertEqual(self.calls, [("llama3.1:8b", MESSAGES)])
         settlement = self.atomic.calls[-1]
-        self.assertEqual(len(settlement), 4)
+        self.assertEqual(len(settlement), 5)
+        self.assertNotIn(("ACTIVE#customer-1", "CHAT#ACTIVE"), self.atomic.table.items)
         self.assertFalse(any("LIMIT#" in str(action) for action in settlement))
 
     async def test_ambiguous_settlement_does_not_retry_or_return_an_unconfirmed_result(self):

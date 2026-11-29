@@ -94,9 +94,20 @@ class AtomicClient:
             if "Delete" in action:
                 spec = action["Delete"]
                 key = self._decode(spec["Key"])
+                condition = spec.get("ConditionExpression", "")
+                item = self.table.items.get((key["pk"], key["sk"]))
                 if "external_dispatch_authorized" in spec.get("ConditionExpression", ""):
-                    item = self.table.items.get((key["pk"], key["sk"]))
                     if not item or "external_dispatch_authorized" in item:
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                if condition == "attribute_exists(pk)" and not item:
+                    raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                if "chat_execution_id = :execution" in condition:
+                    values = self._decode(spec["ExpressionAttributeValues"])
+                    if (not item or item.get("chat_execution_id") != values[":execution"]
+                            or item.get("chat_auth_epoch") != values[":chat_epoch"]
+                            or (":deadline" in values and (
+                                item.get("chat_recover_after") != values[":deadline"]
+                                or item["chat_recover_after"] > values[":now"]))):
                         raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 deletes.append(key)
                 continue
@@ -222,7 +233,7 @@ class AtomicClient:
                 item["state"] = values.get(":final", "RESERVED")
                 if ":retry" in values:
                     item["retry_count"] = values[":retry"]
-                elif ":provider" in values:
+                elif ":provider" in values and ":actual" not in values:
                     item["reserved_provider"] = values[":provider"]
                     if ":yes" in values:
                         item["external_dispatch_authorized"] = values[":yes"]
@@ -234,6 +245,7 @@ class AtomicClient:
                     item["settlement_status"] = values[":settlement"]
                     if ":overage" in values:
                         item["unreconciled_usd"] = values[":overage"]
+                    if ":suppressed" in values:
                         item["result_suppressed"] = values[":suppressed"]
             elif key["pk"].startswith("QUOTE#"):
                 item["state"] = values[":used"]
