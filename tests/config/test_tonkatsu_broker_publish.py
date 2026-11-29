@@ -132,6 +132,44 @@ class TonkatsuBrokerPublisherTests(unittest.TestCase):
             if "run" in step:
                 subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
 
+    def test_customer_web_publisher_uses_only_its_reviewed_target(self):
+        env = {**self.env, "PUBLISH_ROLE_ARN": "arn:aws:iam::123456789012:role/foodtech-customer-web-publish-dev"}
+        repository = {key: value.replace("tonkatsu-broker-dev", "customer-web-dev") if isinstance(value, str) else value
+                      for key, value in self.repository.items()}
+        candidate = publish.manifest(env, "sha256:" + "a" * 64, service="customer-web")
+        self.assertEqual(candidate["workload"], "customer-web")
+        self.assertIn("/foodtech/customer-web-dev@sha256:", candidate["image_uri"])
+        self.assertEqual(publish.verify_repository(env, {"repositories": [repository]}, service="customer-web"),
+                         {"repository_verified": True})
+        for candidate_env, candidate_repo in (
+            (self.env, repository),
+            (env, self.repository),
+            ({**env, "EXPECTED_SOURCE_SHA": "b" * 40}, repository),
+            ({**env, "GITHUB_REF": "refs/heads/feature"}, repository),
+        ):
+            with self.assertRaises(ValueError):
+                publish.verify_repository(candidate_env, {"repositories": [candidate_repo]}, service="customer-web")
+
+        path = ".github/workflows/publish-customer-web-image.yml"
+        self.assertEqual(publish.workflow("customer-web"), f"{publish.common.REPOSITORY}/{path}@refs/heads/main")
+        workflow = yaml.load((ROOT / path).read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["operation"]["default"], "inspect")
+        job, = workflow["jobs"].values()
+        steps = job["steps"]
+        build, = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("docker/build-push-")]
+        smoke, = [index for index, step in enumerate(steps) if "customer_web_proxy_smoke.py" in step.get("run", "")]
+        auth, = [index for index, step in enumerate(steps) if step.get("uses", "").startswith("aws-actions/")]
+        self.assertLess(build, smoke)
+        self.assertLess(smoke, auth)
+        self.assertEqual(steps[build]["with"]["file"], "infra/containers/customer-web.Dockerfile")
+        self.assertEqual(steps[build]["with"]["push"], "false")
+        for step in steps:
+            if "aws " in step.get("run", "") or step.get("uses", "").startswith(("aws-actions/", "docker/")):
+                self.assertEqual(step["if"], "inputs.operation == 'publish'")
+            if "run" in step:
+                subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
     def test_ollama_build_does_not_authenticate_to_aws_or_upload_model_layers(self):
         source = (ROOT / ".github/workflows/publish-tonkatsu-ollama-image.yml").read_text()
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
