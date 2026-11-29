@@ -336,6 +336,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimIntakeTls-dev --strict --no-lookups -c provisionAiClaimIntakeTls=true --output /tmp/foodtech-ai-claim-intake-tls > /dev/null
           python3 ../../tests/config/check_ai_claim_intake_tls.py /tmp/foodtech-ai-claim-intake-tls/FoodtechAiClaimIntakeTls-dev.template.json 123456789012
+      - name: Check isolated credential registration and paired TLS stores
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCredentialRegistrationRuntime-dev FoodtechCredentialRegistrationTls-dev --strict --no-lookups -c provisionCredentialRegistrationRuntime=true -c provisionCredentialRegistrationTls=true --output /tmp/foodtech-credential-registration-runtime > /dev/null
+          python3 ../../tests/config/check_credential_registration_runtime.py /tmp/foodtech-credential-registration-runtime/FoodtechCredentialRegistrationRuntime-dev.template.json /tmp/foodtech-credential-registration-runtime/FoodtechCredentialRegistrationTls-dev.template.json 123456789012
       - name: Check isolated AWS endpoints for AI claim intake
         working-directory: infra/cdk
         run: |
@@ -368,7 +373,8 @@ jobs:
           core_flags=(-c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true)
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups "${core_flags[@]}" --output /tmp/foodtech-core-baseline > /dev/null
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerWebRuntime-dev --strict --no-lookups "${core_flags[@]}" -c includeCustomerCoreApi=true -c provisionCustomerCoreRuntime=true -c provisionCustomerWebRuntime=true --output /tmp/foodtech-core-runtime > /dev/null
-          python3 ../../tests/config/check_customer_core_runtime.py /tmp/foodtech-core-runtime /tmp/foodtech-core-baseline "$CDK_DEFAULT_ACCOUNT"
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups "${core_flags[@]}" -c includeCustomerCoreApi=true -c provisionCustomerCoreRuntime=true -c includePrivateCredentialRegistration=true --output /tmp/foodtech-core-registration > /dev/null
+          python3 ../../tests/config/check_customer_core_runtime.py /tmp/foodtech-core-runtime /tmp/foodtech-core-baseline "$CDK_DEFAULT_ACCOUNT" /tmp/foodtech-core-registration
       - name: Check separately routed AI Claim Worker egress
         working-directory: infra/cdk
         run: |
@@ -554,6 +560,7 @@ jobs:
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_tonkatsu_trial_tls*.py' -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_ai_claim_intake_tls*.py' -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config -p test_credential_registration_tls.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_ai_claim_business_entrypoint.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_trial_preflight.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_worker_policy_update.py -v

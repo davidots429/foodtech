@@ -5,6 +5,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as discovery from "aws-cdk-lib/aws-servicediscovery";
 import { Construct } from "constructs";
 import { claimNamespaceName } from "./ai-claim-intake-network.js";
+import { customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
 const serviceName = "foodtech-customer-core-api-dev";
 const dnsLabel = "core";
@@ -53,6 +54,18 @@ export class CustomerCoreRuntimeStack extends Stack {
     const refreshKey = input("AuthRefreshKeyArn",
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
+    const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    const registration = registrationEnabled ? {
+      secret: input("CustomerCoreRegistrationTlsMaterialArn",
+        `^arn:aws:secretsmanager:${region}:${account}:secret:${customerCoreRegistrationTlsName}-[A-Za-z0-9]{6}$`,
+        "Complete ARN of the separate Core registration client TLS bundle"),
+      key: input("CustomerCoreRegistrationTlsKeyArn",
+        `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
+        "Dedicated KMS key protecting Core registration TLS"),
+      version: input("CustomerCoreRegistrationTlsVersionId",
+        "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+        "Exact reviewed immutable version of the Core registration TLS bundle"),
+    } : undefined;
     const vpc = parameter("VpcId", "AWS::EC2::VPC::Id", "VPC from the reviewed AI claim foundation");
     const subnet = parameter("BusinessSubnetId", "AWS::EC2::Subnet::Id", "Private subnet with the reviewed Cognito route");
     const core = parameter("CustomerCoreApiSecurityGroupId", "AWS::EC2::SecurityGroup::Id",
@@ -65,6 +78,8 @@ export class CustomerCoreRuntimeStack extends Stack {
         assertDescription: "Core subnet must belong to the reviewed VPC" },
       { assert: Fn.conditionNot(Fn.conditionEquals(customerId, adminId)),
         assertDescription: "Customer and administrator App Clients must differ" },
+      ...(registration ? [{ assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, registration.key)),
+        assertDescription: "Core session refresh and registration TLS keys must differ" }] : []),
     ] });
 
     const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com").withConditions({
@@ -85,6 +100,17 @@ export class CustomerCoreRuntimeStack extends Stack {
     allow(execution, ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
       `arn:aws:ecr:${region}:${account}:repository/${businessRepository}`);
     allow(execution, ["logs:CreateLogStream", "logs:PutLogEvents"], logStreamArn);
+    if (registration) {
+      allow(execution, ["secretsmanager:GetSecretValue"], registration.secret, {
+        StringEquals: { ...regional, "secretsmanager:VersionId": registration.version },
+      });
+      allow(execution, ["kms:Decrypt"], registration.key, { StringEquals: {
+        ...regional,
+        "kms:ViaService": `secretsmanager.${region}.amazonaws.com`,
+        "kms:EncryptionContext:SecretARN": registration.secret,
+        "kms:EncryptionContext:SecretVersionId": registration.version,
+      } });
+    }
 
     const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/${name}`;
     const scopedKeys = (keys: string[]) => ({
@@ -138,17 +164,30 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_PRINCIPAL_PROVISIONING_ENABLED: "true",
       FOODTECH_SECURE_COOKIES: "true",
       PYTHONDONTWRITEBYTECODE: "1",
+      ...(registration ? { FOODTECH_PRIVATE_REGISTRATION_ENABLED: "true" } : {}),
+    };
+    const registrationTlsFields = {
+      FOODTECH_REGISTRATION_PINNED_SERVER_CERT_PEM: "server_cert_pem",
+      FOODTECH_REGISTRATION_CORE_CLIENT_CERT_PEM: "client_cert_pem",
+      FOODTECH_REGISTRATION_CORE_CLIENT_KEY_PEM: "client_key_pem",
     };
     const task = new ecs.CfnTaskDefinition(this, "CoreTask", {
       family: serviceName, cpu: "256", memory: "512",
       requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc",
       runtimePlatform: { operatingSystemFamily: "LINUX", cpuArchitecture: "X86_64" },
       taskRoleArn: business.roleArn, executionRoleArn: execution.roleArn,
+      ...(registration ? { volumes: [{ name: "tls" }] } : {}),
       containerDefinitions: [{
         name: "core", image, essential: true, user: "10001:10001",
         readonlyRootFilesystem: true, privileged: false, stopTimeout: 30,
         linuxParameters: { capabilities: { drop: ["ALL"] } },
         environment: Object.entries(variables).map(([name, value]) => ({ name, value })),
+        ...(registration ? {
+          mountPoints: [{ sourceVolume: "tls", containerPath: "/run/foodtech-tls", readOnly: false }],
+          secrets: Object.entries(registrationTlsFields).map(([name, field]) => ({
+            name, valueFrom: Fn.join("", [registration.secret, `:${field}::`, registration.version]),
+          })),
+        } : {}),
         portMappings: [{ containerPort: port, protocol: "tcp" }],
         healthCheck: {
           command: ["CMD", "python", "-c",
