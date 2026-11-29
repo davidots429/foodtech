@@ -780,3 +780,24 @@ BFF clientAuth 인증서의 SAN URI는 `urn:foodtech:service:business-api`, Gate
 `DeletionCompletionStore`는 기존 Registry의 요청 버전과 삭제 상태, 별도 `COMPLETION_PROOF#<request>` 파티션의 전체 계정 검증 결과를 조건으로 확인한다. 같은 요청·Registry 버전·운영 저장소 증거를 가리키는 `IDENTITY_PURGE` 파기 결과와 고정한 감사 ID·비가역 영수증·완료 시각이 일치하면 하나의 DynamoDB 트랜잭션으로 Tombstone의 완료 상태와 `OUTBOX#DELETION_AUDIT`의 발행 대기 건을 기록한다. 대기 건에는 감사 증적에 필요한 메타데이터만 저장한다.
 
 전체 검증 결과의 생성 주체는 저장소 목록의 완전성, 작성 중지, 독립 잔존 조회, Vault·Capsule과 키 삭제를 증명해야 한다. 기존 저장소별 `VERIFYING` 상태는 완료 조건에 포함되지 않는다. 검증 결과를 만들 별도 작업자와 권한은 실제 적용 전에 연결한다. `DeletionAuditOutbox.deliver`는 저장된 대기 건만 동일 영수증으로 발행하고, 승인된 발행 결과를 확인하면 대기 건의 본문을 제거한다. 단일 건 전달 호출의 실행 권한과 예약·재시도 운영은 실제 사용 전에 구분한다.
+
+## 개발용 관리자 API 실행
+
+공통 AI 서비스 이미지의 `FOODTECH_PACKAGE=foodtech-business-api` 빌드에서
+`FOODTECH_SERVICE=admin-business-api`를 지정하면 관리자 전용 API가 시작된다.
+관리자 웹에서 호출하는 비밀번호·TOTP 인증, 세션 조회·갱신·로그아웃, 시연 티어
+대기 조회·심사만 허용한다. 고객 API와 공개 가입은 고객 진입점을 사용한다.
+
+`FOODTECH_STAGE=dev`, `FOODTECH_ENVIRONMENT=dev`,
+`FOODTECH_PRINCIPAL_PROVISIONING_ENABLED=true`,
+`FOODTECH_AUTH_TABLE=foodtech-auth-sessions-dev`,
+`FOODTECH_TIER_TABLE=foodtech-tier-requests-dev`와 시드니의
+`FOODTECH_AUTH_REFRESH_KEY_ARN`이 필요하다. `FOODTECH_COGNITO_ISSUER`는
+시드니 Pool의 issuer, `FOODTECH_COGNITO_DOMAIN`과 `FOODTECH_ADMIN_WEB`은
+각각 Cognito 로그아웃과 관리자 웹의 HTTPS origin이다. `FOODTECH_ADMIN_CLIENT_ID`와
+`FOODTECH_CUSTOMER_CLIENT_ID`는 서로 다른 App Client ID여야 하며 고객 ID는 구분
+검사에만 사용한다.
+
+세션과 일회성 로그인은 `ADMIN#SESSION#` 및 `ADMIN#FLOW#` 키를 사용하고 계정
+상태는 공유 인증 표에서 확인한다. 실제 시연 연결에는 전용 실행 역할과 관리자
+HTTPS 프록시 구성이 필요하다.

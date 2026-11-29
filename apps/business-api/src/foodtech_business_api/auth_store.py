@@ -13,8 +13,8 @@ from botocore.exceptions import ClientError
 
 
 CUSTOMER_AUTH_TABLE = "foodtech-auth-sessions-dev"
-# Customer-only IAM policies expect the 43-character IDs from token_urlsafe(32).
-_CUSTOMER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+# Private auth IAM policies expect the 43-character IDs from token_urlsafe(32).
+_PRIVATE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def _check_lease(lease: str, now: int, lease_until: int) -> None:
@@ -190,23 +190,28 @@ class MemoryStore:
 
 
 class DynamoAuthStore:
-    def __init__(self, table_name: str, *, customer_namespace: bool = False) -> None:
+    def __init__(self, table_name: str, *, customer_namespace: bool = False,
+                 admin_namespace: bool = False) -> None:
         import boto3
 
+        if customer_namespace and admin_namespace:
+            raise ValueError("only one private auth namespace is allowed")
         self.table = boto3.resource("dynamodb", region_name="ap-southeast-2").Table(table_name)
-        self._namespace = "CUSTOMER#" if customer_namespace else ""
+        self._namespace = "CUSTOMER#" if customer_namespace else "ADMIN#" if admin_namespace else ""
+        self._flow_surface = "customer" if customer_namespace else "admin_totp" if admin_namespace else None
+        self._session_surfaces = {"customer", "withdrawal"} if customer_namespace else {"admin"} if admin_namespace else None
 
     def _key(self, kind: str, identifier: str) -> dict[str, str] | None:
         if self._namespace and (
-            not isinstance(identifier, str) or _CUSTOMER_TOKEN.fullmatch(identifier) is None
+            not isinstance(identifier, str) or _PRIVATE_TOKEN.fullmatch(identifier) is None
         ):
             return None
         return {"pk": f"{self._namespace}{kind}#{identifier}"}
 
     def save_flow(self, flow_id: str, flow: LoginFlow) -> None:
         key = self._key("FLOW", flow_id)
-        if key is None or (self._namespace and flow.surface != "customer"):
-            raise ValueError("customer flow required")
+        if key is None or (self._flow_surface is not None and flow.surface != self._flow_surface):
+            raise ValueError("invalid flow for auth namespace")
         self.table.put_item(Item={**key, **asdict(flow)},
                             ConditionExpression=Attr("pk").not_exists())
 
@@ -221,8 +226,8 @@ class DynamoAuthStore:
 
     def save_session(self, session_id: str, session: Session) -> None:
         key = self._key("SESSION", session_id)
-        if key is None or (self._namespace and session.surface not in {"customer", "withdrawal"}):
-            raise ValueError("customer session required")
+        if key is None or (self._session_surfaces is not None and session.surface not in self._session_surfaces):
+            raise ValueError("invalid session for auth namespace")
         self.table.put_item(Item={**key, **asdict(session)},
                             ConditionExpression=Attr("pk").not_exists())
 
@@ -344,3 +349,8 @@ def get_store() -> AuthStore:
 @lru_cache(maxsize=1)
 def get_customer_store() -> AuthStore:
     return DynamoAuthStore(CUSTOMER_AUTH_TABLE, customer_namespace=True)
+
+
+@lru_cache(maxsize=1)
+def get_admin_store() -> AuthStore:
+    return DynamoAuthStore(CUSTOMER_AUTH_TABLE, admin_namespace=True)

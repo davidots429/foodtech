@@ -676,7 +676,7 @@ jobs:
           case '${{ matrix.package }}' in
             foodtech-ai-gateway) modules=(foodtech_ai_gateway.serve foodtech_ai_gateway.serve_tonkatsu) ;;
             foodtech-credential-registration) modules=(foodtech_credential_registration.serve) ;;
-            foodtech-business-api) modules=(foodtech_business_api.serve_tonkatsu_broker foodtech_business_api.tonkatsu_broker_app) ;;
+            foodtech-business-api) modules=(foodtech_business_api.serve_tonkatsu_broker foodtech_business_api.tonkatsu_broker_app foodtech_business_api.serve_admin_business_api) ;;
           esac
           docker run --rm --network none --entrypoint python foodtech-ci/${{ matrix.package }}:test \
             -c 'import importlib, sys; [importlib.import_module(name) for name in sys.argv[1:]]' "${modules[@]}"
