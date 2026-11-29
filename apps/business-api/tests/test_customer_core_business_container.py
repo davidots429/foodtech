@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+from boto3.dynamodb.conditions import Key
 
 from foodtech_business_api import ai, auth, cooking, serve_claim_business_api as claim, serve_customer_core_api as core
 from foodtech_business_api.auth_store import CUSTOMER_AUTH_TABLE, DynamoAuthStore, LoginFlow, Session, get_customer_store
@@ -224,6 +225,86 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("local_chat_enabled", (await legacy.get("/api/customer/me")).json())
                 self.assertEqual((await legacy.post("/api/customer/ai/chat", json=request, headers=csrf)).json(),
                                  {"state": "legacy"})
+
+    async def test_combi_meal_listing_is_paginated_and_scoped_before_reopening(self):
+        env = SECURE_DEV | {core.COOKING_STORE_SETTING: core.COOKING_TABLE, "FOODTECH_COOKING_TABLE": "legacy-table"}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        now = int(time.time())
+        sessions = {token * 43: Session("customer", subject, None, "csrf", now + 300, 4)
+                    for token, subject in (("A", SUBJECT), ("B", EXECUTION))}
+        authentication = Mock()
+        authentication.read_session.side_effect = sessions.get
+        auth_states = {SUBJECT: {"epoch": 4}, EXECUTION: {"epoch": 4}}
+        authentication.principal_record.side_effect = auth_states.get
+        self.enterContext(patch.object(core.business_app.state, "customer_auth_store", return_value=authentication))
+        self.enterContext(patch.object(auth, "_checked_cognito_access", new_callable=AsyncMock, return_value=True))
+
+        async def call_mock(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        self.enterContext(patch.object(auth.asyncio, "to_thread", new=call_mock))
+        cooking_store = Mock(wraps=MemoryCookingStore())
+        self.enterContext(patch.object(core, "get_cooking_store", return_value=cooking_store))
+        path = "/api/customer/combi-meals"
+        create = {"equipment_size": "MEDIUM_FIXED_RACK_10", "rack_count": 1, "pan_count": 10, "dry_rice_kg": "20",
+                  "drained_rice_kg": "24", "added_water_kg": "20", "pan_tare_kg": "10", "rack_tare_kg": "0"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                     base_url="https://customer.example.test") as client:
+            self.assertEqual((await client.get(path)).status_code, 401)
+            client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
+            self.assertEqual((await client.get(path)).status_code, 503)
+            cooking_store.list_meal_refs.assert_not_called()
+            os.environ[core.COMBI_FILE_SETTING] = "true"
+            meal_ids = []
+            for token in ("A", "A", "B"):
+                client.cookies.set(auth.SESSION_COOKIE, token * 43)
+                created = await client.post(path, headers={"X-CSRF-Token": "csrf"}, json=create)
+                self.assertEqual(created.status_code, 201, created.text)
+                meal_ids.append(created.json()["meal"]["meal_batch_id"])
+            expected = sorted(meal_ids[:2])
+            client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
+            for limit in (0, 51):
+                self.assertEqual((await client.get(path, params={"limit": limit})).status_code, 422)
+            self.assertEqual((await client.get(path, params={"cursor": "MEAL#bad"})).status_code, 400)
+            cooking_store.list_meal_refs.assert_not_called()
+            first = await client.get(path, params={"limit": 1, "subject": EXECUTION})
+            self.assertEqual(first.headers["cache-control"], "no-store")
+            self.assertEqual(first.json(), {"items": [{"meal_batch_id": expected[0]}], "next_cursor": expected[0]})
+            second = await client.get(path, params={"limit": 1, "cursor": first.json()["next_cursor"]})
+            self.assertEqual(second.json(), {"items": [{"meal_batch_id": expected[1]}], "next_cursor": None})
+            cooking_store.read_meal.assert_not_called()
+            reopened = await client.get(f"{path}/{second.json()['items'][0]['meal_batch_id']}")
+            self.assertEqual(reopened.json()["meal"]["meal_batch_id"], expected[1])
+            self.assertEqual((await client.get(f"{path}/{meal_ids[2]}")).status_code, 404)
+            client.cookies.set(auth.SESSION_COOKIE, "B" * 43)
+            self.assertEqual((await client.get(path)).json()["items"], [{"meal_batch_id": meal_ids[2]}])
+            auth_states[EXECUTION]["epoch"] += 1
+            self.assertEqual((await client.get(path)).status_code, 401)
+
+        with patch.object(cooking, "_session", new=AsyncMock(return_value=sessions["A" * 43])), \
+                patch.object(cooking, "get_cooking_store", return_value=cooking_store):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app),
+                                         base_url="https://customer.example.test") as legacy:
+                response = await legacy.get(path)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertEqual(response.json()["items"], [{"meal_batch_id": id} for id in expected])
+
+    def test_dynamo_combi_meal_list_query_accesses_only_the_owner_ref_projection(self):
+        client, database = Mock(), Mock()
+        store = DynamoCookingStore(core.COOKING_TABLE, CUSTOMER_AUTH_TABLE,
+                                   dynamodb_resource=database, dynamodb_client=client)
+        table = database.Table.return_value
+        partition = f"SCOPE#USER#{SUBJECT}#COMBI_MEALS"
+        item_key = {"pk": partition, "sk": f"MEAL#{EXECUTION}"}
+        table.query.return_value = {"Items": [{**item_key, "meal_batch_id": EXECUTION}], "LastEvaluatedKey": item_key}
+        page = store.list_meal_refs(SUBJECT, 3, f"MEAL#{SUBJECT}")
+        self.assertEqual(page, {"items": [{"meal_batch_id": EXECUTION}], "next_cursor": f"MEAL#{EXECUTION}"})
+        table.query.assert_called_once_with(
+            KeyConditionExpression=Key("pk").eq(partition) & Key("sk").begins_with("MEAL#"),
+            ConsistentRead=True, Limit=3, Select="SPECIFIC_ATTRIBUTES", ProjectionExpression="pk, sk, meal_batch_id",
+            ExclusiveStartKey={"pk": partition, "sk": f"MEAL#{SUBJECT}"},
+        )
+        table.scan.assert_not_called()
 
     async def test_combi_file_requires_opt_in_and_checks_the_authenticated_owner(self):
         env = SECURE_DEV | {core.COOKING_STORE_SETTING: core.COOKING_TABLE, "FOODTECH_DATA_TABLE": "unused"}

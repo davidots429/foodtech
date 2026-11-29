@@ -993,7 +993,8 @@ class DynamoCookingStore:
         _meal_page_args(subject, limit, cursor)
         pk = f'SCOPE#USER#{subject}#COMBI_MEALS'
         args = {'KeyConditionExpression': Key('pk').eq(pk) & Key('sk').begins_with('MEAL#'),
-                'ConsistentRead': True, 'Limit': limit}
+                'ConsistentRead': True, 'Limit': limit, 'Select': 'SPECIFIC_ATTRIBUTES',
+                'ProjectionExpression': 'pk, sk, meal_batch_id'}
         if cursor is not None:
             args['ExclusiveStartKey'] = {'pk': pk, 'sk': cursor}
         page = self.table.query(**args)

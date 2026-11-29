@@ -18,7 +18,7 @@ COOKING_TABLE = "foodtech-cooking-jobs-dev"
 COOKING_STORE_SETTING = "FOODTECH_CUSTOMER_CORE_COOKING_TABLE"
 COMBI_FILE_SETTING = "FOODTECH_CUSTOMER_CORE_COMBI_FILE_ENABLED"
 COMBI_FILE_OPERATIONS = frozenset({
-    "create_meal", "get_meal", "record_rice_preparation", "import_combi_source", "get_combi_source_windows",
+    "create_meal", "get_meal", "list_meals", "record_rice_preparation", "import_combi_source", "get_combi_source_windows",
 })
 COOKING_OPERATIONS = frozenset({
     "create_job", "list_jobs", "get_job", "list_events", "get_time_monitor", "register_job_in_list",

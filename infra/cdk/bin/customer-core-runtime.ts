@@ -37,6 +37,7 @@ const mealListingKey = `${customer}#COMBI_MEALS`;
 export const customerCoreCombiFilePermissions = [
   { actions: ["dynamodb:GetItem"], keys: [mealKey, mealSourceKey, mealLiveKey], operation: "read" as const },
   { actions: ["dynamodb:Query"], keys: [mealKey, mealLiveKey], operation: "read" as const },
+  { actions: ["dynamodb:Query"], keys: [mealListingKey], operation: "list-meal-refs" as const },
   { actions: ["dynamodb:PutItem"], keys: [mealKey, mealSourceKey, mealListingKey], operation: "mutation" as const },
   { actions: ["dynamodb:UpdateItem"], keys: [mealListingKey], operation: "mutation" as const },
   // A file must match any previously recorded live stream. Only the import checks its final state.
@@ -44,14 +45,19 @@ export const customerCoreCombiFilePermissions = [
 ];
 
 export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>,
-  operation: "read" | "mutation" | "condition-check" = "read") {
+  operation: "read" | "mutation" | "condition-check" | "list-meal-refs" = "read") {
+  const listMealRefs = operation === "list-meal-refs";
   // DynamoDB already confines ConditionCheckItem to transactions and does not
   // evaluate EnclosingOperation for that permission.
   return {
     "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
-    Null: { "dynamodb:LeadingKeys": "false" },
-    StringEquals: { ...equals, ...(operation === "mutation" ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}) },
-    ...(operation !== "read" ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
+    Null: { "dynamodb:LeadingKeys": "false", ...(listMealRefs ? { "dynamodb:Attributes": "false" } : {}) },
+    StringEquals: { ...equals,
+      ...(operation === "mutation" ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}),
+      ...(listMealRefs ? { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" } : {}),
+    },
+    ...(listMealRefs ? { "ForAllValues:StringEquals": { "dynamodb:Attributes": ["pk", "sk", "meal_batch_id"] } } : {}),
+    ...(["mutation", "condition-check"].includes(operation) ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
   };
 }
 

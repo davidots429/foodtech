@@ -15,12 +15,16 @@ if __name__ == "__main__":
     table = f"arn:aws:dynamodb:{region}:{account}:table/foodtech-cooking-jobs-dev"
 
     def grants(principal):
+        listing = condition([meals], {**principal, "dynamodb:Select": "SPECIFIC_ATTRIBUTES"}, "read")
+        listing["Null"]["dynamodb:Attributes"] = "false"
+        listing["ForAllValues:StringEquals"] = {"dynamodb:Attributes": ["pk", "sk", "meal_batch_id"]}
         return [
             {"Action": f"dynamodb:{action}", "Resource": table, "Effect": "Allow",
-             "Condition": condition(keys, principal, operation)}
+             "Condition": listing if operation == "list-meal-refs" else condition(keys, principal, operation)}
             for action, keys, operation in (
                 ("GetItem", [meal, source, live], "read"),
                 ("Query", [meal, live], "read"),
+                ("Query", [meals], "list-meal-refs"),
                 ("PutItem", [meal, source, meals], "mutation"),
                 ("UpdateItem", [meals], "mutation"),
                 ("ConditionCheckItem", [live], "condition-check"),
