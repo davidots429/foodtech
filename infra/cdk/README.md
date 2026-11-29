@@ -598,4 +598,6 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 `includeAiClaimWorkerEgress=true`는 수동 실행용 AI Claim Worker의 별도 사설 서브넷과 보안 그룹을 추가한다. Worker는 공인 IP 없이 `ClaimWorkerSubnetId`, `ClaimWorkerSecurityGroupId`와 검토된 Task revision을 사용한다. Worker 서브넷만의 기본 경로는 NAT이며 기존 Cognito NAT가 있으면 재사용한다. S3·DynamoDB Gateway Endpoint는 Worker 경로에도 연결하며 ECR·SQS·KMS·로그는 기존 사설 인터페이스 엔드포인트를 사용한다.
 
+Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 레지스트리의 예약 표식과 결과를 트랜잭션 내 조건부 `UpdateItem`으로 생성한다. 역할에는 레지스트리 `PutItem` 권한이 없다. 기존 예약 표식과 결과의 키 형식은 유지한다.
+
 외부 IPv4 TCP 443 송신 후보는 Worker 그룹에만 추가한다. 이 네트워크 규칙은 공급자 도메인을 제한하지 않는다. 실제 적용 전 외부 시험의 공급자 계정·데이터·실행 횟수, HTTPS 송신 범위와 NAT 비용·정리를 함께 검토한다. 이 옵션은 ECS Service, 예약 또는 자동 실행을 생성하지 않는다.

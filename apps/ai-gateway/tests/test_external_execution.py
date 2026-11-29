@@ -82,6 +82,43 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
                          Decimal("0.99"))
         self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
 
+    async def test_worker_creates_marker_and_result_without_put_item(self):
+        self.registry._claim_worker = True
+        self.registry.client.calls.clear()
+        result = await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual(result.state, "SUCCEEDED")
+        self.assertEqual(self.registry.execution_result("run-1")["response_text"], "synthetic provider response")
+        self.assertNotIn(("ACTIVE#tenant-a", "EXEC#run-1"), self.registry.resource.table.items)
+        writes = [action for transaction in self.registry.client.calls for action in transaction]
+        self.assertTrue(all("Put" not in action for action in writes))
+        creations = [action["Update"] for action in writes if "Update" in action
+                     and action["Update"]["ConditionExpression"] == "attribute_not_exists(pk)"]
+        self.assertEqual([action["Key"]["sk"]["S"] for action in creations], ["EXEC#run-1", "RESULT"])
+        self.assertTrue(all(action["ReturnValuesOnConditionCheckFailure"] == "NONE" for action in creations))
+
+    async def test_worker_reservation_does_not_replace_an_existing_marker(self):
+        self.registry._claim_worker = True
+        marker = ("ACTIVE#tenant-a", "EXEC#run-1")
+        original = {"pk": marker[0], "sk": marker[1], "external_dispatch_authorized": True}
+        self.registry.resource.table.items[marker] = original.copy()
+        await self.service.execute_external(self.caller, "run-1", "synthetic prompt")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(self.registry.resource.table.items[marker], original)
+        self.assertEqual(self.registry.execution_state("run-1"), "PENDING")
+        self.assertEqual(self.registry.budget("tenant-a", "openai").calls_remaining, 1)
+
+    def test_worker_settlement_does_not_replace_an_existing_result(self):
+        self.registry._claim_worker = True
+        self.assertTrue(self.service.prepare(self.caller, "run-1").allowed)
+        existing = {"pk": "EXEC#run-1", "sk": "RESULT", "response_text": "existing result"}
+        self.registry.resource.table.items[("EXEC#run-1", "RESULT")] = existing.copy()
+        with self.assertRaises(RegistryConflict):
+            self.registry.finish("run-1", succeeded=True, actual_cost_usd=Decimal("0.01"),
+                                 response_text="new result")
+        self.assertEqual(self.registry.resource.table.items[("EXEC#run-1", "RESULT")], existing)
+        self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
+
     async def test_expiry_after_dispatch_authorization_preserves_reservation_without_call(self):
         with patch('foodtech_ai_gateway.service.time', side_effect=[1000, 1000, 1001]):
             result = await self.service.execute_external(self.caller, 'run-1', 'synthetic prompt', expires_at=1001)

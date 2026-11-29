@@ -141,6 +141,14 @@ class AtomicClient:
             if spec.get("ConditionExpression") == "attribute_not_exists(pk)":
                 if (key["pk"], key["sk"]) in self.table.items:
                     raise TransactionCanceledException()
+                if "Update" in action:
+                    values = self._decode(spec["ExpressionAttributeValues"])
+                    assignments = spec["UpdateExpression"].removeprefix("SET ").split(", ")
+                    fields = {}
+                    for assignment in assignments:
+                        name, placeholder = assignment.split(" = ")
+                        fields[spec["ExpressionAttributeNames"][name]] = values[placeholder]
+                    puts.append({**key, **fields})
                 continue
             values = self._decode(spec["ExpressionAttributeValues"])
             item = self.table.items.get((key["pk"], key["sk"]))

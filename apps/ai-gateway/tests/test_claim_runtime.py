@@ -87,6 +87,7 @@ class ClaimRuntimeTests(unittest.TestCase):
             worker.return_value.process.assert_called_once_with(message)
             arguments = worker.call_args.kwargs
             self.assertIs(arguments["queue"].store.registry, arguments["service"].registry)
+            self.assertTrue(arguments["service"].registry._claim_worker)
             self.assertIs(arguments["service"].vault.kms_client, kms)
         sqs.receive_message.assert_called_once()
         self.assertEqual(sqs.receive_message.call_args.kwargs["MaxNumberOfMessages"], 1)
