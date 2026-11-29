@@ -526,11 +526,24 @@ async def refresh_session(surface: str, request: Request) -> Response:
         if identity.get("sub") != session.subject or access.get("sub") != session.subject or \
                 (surface == "admin" and "foodtech-admin" not in access.get("cognito:groups", [])):
             raise ValueError("invalid refreshed principal")
-        principal = await asyncio.to_thread(store.principal, session.subject)
-        if int(principal.get("epoch", 0)) != session.epoch or principal.get("suspended") or \
-                "deletion_lock_request" in principal or \
-                (surface == "admin" and principal.get("admin_blocked")) or \
-                not await _checked_cognito_access(settings, session.subject, surface):
+        isolated_admin = isinstance(settings, AdminSessionSettings)
+        if isolated_admin:
+            from .account_withdrawal import WithdrawalConflict, _integer
+            access_confirmed = await _checked_cognito_access(settings, session.subject, surface)
+            principal = await asyncio.to_thread(store.principal_record, session.subject)
+            try:
+                epoch = _integer(principal.get("epoch")) if principal is not None else None
+            except WithdrawalConflict:
+                epoch = None
+        else:
+            principal = await asyncio.to_thread(store.principal, session.subject)
+            epoch = int(principal.get("epoch", 0))
+        if (principal is None or epoch != session.epoch or principal.get("suspended")
+                or (isolated_admin and principal.get("suspended", False) is not False)
+                or "deletion_lock_request" in principal
+                or (surface == "admin" and principal.get("admin_blocked"))
+                or not (access_confirmed if isolated_admin
+                        else await _checked_cognito_access(settings, session.subject, surface))):
             await asyncio.to_thread(store.delete_session, session_id)
             raise HTTPException(401, "세션 권한이 회수되었습니다.")
         replacement = tokens.get("RefreshToken")

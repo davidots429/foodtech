@@ -172,3 +172,41 @@ class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
             })
             revoke.assert_called_once_with("admin123", "refresh-token")
             self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
+
+    async def test_malformed_login_body_never_returns_submitted_values(self):
+        fixture_value = "sensitive-test-input"
+        for path in ("/api/auth/admin/password", "/api/auth/admin/totp"):
+            with self.subTest(path=path):
+                response = await self.client.post(path, json=[{"input": fixture_value}])
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertNotIn(fixture_value, response.text)
+                self.assertEqual(response.json(), {"detail": "요청 형식이 올바르지 않습니다."})
+
+    async def test_principal_removal_during_refresh_denies_and_deletes_session(self):
+        subject = "demo-admin"
+        session_id = "refresh-test-session"
+        now = int(time.time())
+        self.store.save_session(session_id, Session(
+            "admin", subject, None, "test-csrf", now + 600, 0,
+            access_token="old-access", refresh_ciphertext=b"ciphertext",
+            refresh_deadline=now + 600, access_expires=now + 30,
+        ))
+        self.client.cookies.set(auth.SESSION_COOKIE, session_id)
+        cipher = Mock()
+        cipher.open.return_value = bytearray(b"old-refresh-token")
+
+        def refresh_and_remove_principal(*_args):
+            self.store.principals.pop(subject)
+            return {"IdToken": "id", "AccessToken": "new-access", "RefreshToken": "new-refresh-token"}
+
+        claims = [{"sub": subject}, {"sub": subject, "cognito:groups": ["foodtech-admin"]}]
+        with (patch.object(auth, "_refresh_cipher", return_value=cipher),
+              patch.object(auth, "_cognito_refresh", side_effect=refresh_and_remove_principal),
+              patch.object(auth, "_claims", side_effect=claims),
+              patch.object(auth, "_cognito_revoke") as revoke):
+            response = await self.client.post("/api/admin/session/refresh", headers={"X-CSRF-Token": "test-csrf"})
+        self.assertEqual(response.status_code, 401)
+        self.assertIsNone(self.store.read_session(session_id))
+        cipher.seal.assert_not_called()
+        revoke.assert_called_once_with("admin123", "new-refresh-token")

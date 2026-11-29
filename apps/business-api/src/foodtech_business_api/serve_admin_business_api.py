@@ -5,6 +5,7 @@ import re
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette._utils import get_route_path
 from starlette.routing import compile_path
@@ -29,6 +30,12 @@ app.state.admin_session_settings = AdminSessionSettings.from_env
 app.state.admin_auth_store = get_admin_store
 app.include_router(auth_router)
 app.include_router(tier_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_admin_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    return JSONResponse({"detail": "요청 형식이 올바르지 않습니다."}, status_code=422,
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.middleware("http")
