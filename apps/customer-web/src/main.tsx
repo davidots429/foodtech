@@ -10,7 +10,10 @@ import { TierConversion } from "./TierConversion";
 import { AccountWithdrawal } from "./AccountWithdrawal";
 import "./style.css";
 
-type Session = { email: string | null; surface: "customer"; csrf: string; refresh_available: boolean; expires_in: number; tier: "FREE" | "DEMO_PAID" };
+type Session = {
+  email: string | null; surface: "customer"; csrf: string; refresh_available: boolean; expires_in: number;
+  tier: "FREE" | "DEMO_PAID"; combi_source_mode?: "FILE_ONLY" | "DISABLED";
+};
 type Example = { source: "SYNTHETIC"; readOnly: true; title: string; message: string };
 const notice = "실제 과금이 발생하지 않으며 사업자 진위 조회를 수행하지 않는 비영리 시연 기능입니다.";
 
@@ -110,7 +113,7 @@ function App() {
         <p className="small">조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다.</p></section>
       <LocalChat csrf={session.csrf} />
       <CookingWorkspace csrf={session.csrf} />
-      <CombiMeal csrf={session.csrf} />
+      {session.combi_source_mode !== "DISABLED" && <CombiMeal csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
       <CredentialEnrollment csrf={session.csrf} onRegistered={setCredentialId} />
       <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}
         onCredentialIdChange={setCredentialId} />

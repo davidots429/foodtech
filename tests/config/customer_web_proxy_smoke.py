@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import socket
 import subprocess
@@ -172,6 +173,23 @@ def verify(port, customer, claim):
                  f"{CLAIM}/external/quotes/invalid/confirm", f"{CLAIM}/executions/{EXECUTION}/private"):
         assert request(port, "GET", path)[0] == 404, path
     headers = {"Cookie": COOKIE, "X-CSRF-Token": "synthetic-csrf", "X-Forwarded-For": "192.0.2.44"}
+    import_path = f"/api/customer/combi-meals/{EXECUTION}/source-observations"
+    observation = json.dumps({"provenance": "SYNTHETIC", "fixture": "v" * 1200})
+    import_body = json.dumps({"expected_version": 1, "device_id": "synthetic", "records": [observation] * 1000}).encode()
+    assert 1_048_576 < len(import_body) < 2_500_000
+    url = import_path + "?fixture=synthetic"
+    assert request(port, "POST", url, headers=headers | {"Content-Type": "application/json"}, body=import_body)[::2] == (
+        200, b"customer",
+    )
+    assert customer.request == (url, COOKIE, "synthetic-csrf", None, import_body)
+    for path, length in (
+        (import_path, 5 * 1024 * 1024 + 1),
+        (import_path + "/", len(import_body)),
+        (import_path.replace(EXECUTION, EXECUTION.upper()), len(import_body)),
+        (import_path.replace("source-observations", "source-live"), len(import_body)),
+        (f"{CLAIM}/external/preview", len(import_body)),
+    ):
+        assert request(port, "POST", path, headers={"Content-Length": str(length)})[0] == 413, path
     for path in (f"{CLAIM}/external/preview", f"{CLAIM}/external/quotes/{EXECUTION}/confirm"):
         assert request(port, "POST", path, headers=headers, body=b"{}")[::2] == (200, b"claim")
         assert claim.request == (path, COOKIE, "synthetic-csrf", None, b"{}")
@@ -207,7 +225,7 @@ def main():
     with backend("customer") as customer, backend("claim") as claim, proxy(options, customer, claim) as (port, process):
         wait_for_ready(port, process)
         verify(port, customer, claim)
-    print("Customer proxy verified: static UI, session redirect, four claim routes, unbuffered SSE, and private path isolation")
+    print("Customer proxy verified: static UI, session redirect, bounded Combi import, four claim routes, unbuffered SSE, and private path isolation")
 
 
 if __name__ == "__main__":
