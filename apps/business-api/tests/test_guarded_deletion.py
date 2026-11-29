@@ -41,6 +41,8 @@ class GuardedDeletionTests(unittest.TestCase):
         self.assertEqual(len(request["TransactItems"]), 4)
         auth, vault, capsule, registry = request["TransactItems"]
         self.assertEqual(auth["Update"]["TableName"], "auth")
+        self.assertIn("deletion_lock_request = :request", auth["Update"]["UpdateExpression"])
+        self.assertIn("ADD #epoch :one", auth["Update"]["UpdateExpression"])
         self.assertEqual(vault["Update"]["TableName"], "vault")
         self.assertEqual(capsule["Update"]["TableName"], "capsule")
         self.assertEqual(registry["Put"]["TableName"], "registry")

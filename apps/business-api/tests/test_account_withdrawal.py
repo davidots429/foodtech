@@ -1,6 +1,7 @@
 import copy
 import unittest
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import uuid4
 
 import boto3
@@ -123,6 +124,68 @@ class WithdrawalTests(unittest.TestCase):
         self.assertEqual(write['ExpressionAttributeValues'][':observed_epoch'], 4)
         for field in ('suspended', 'withdrawal_status', 'withdrawal_request_id', 'withdrawal_deadline'):
             self.assertIn(field, write['ExpressionAttributeNames'].values())
+
+    def test_customer_scope_requires_epoch_and_cannot_expire_or_touch_deletion_lock(self):
+        table = Mock()
+        table.get_item.return_value = {'Item': self.pending()}
+        store = DynamoWithdrawalStore(table=table, customer_scope=True)
+        args = dict(subject=self.subject, request_id=self.request, now=self.now + 1)
+        for action, epoch in (('cancel', None), ('expire', 5)):
+            with self.assertRaises(WithdrawalConflict):
+                store.transition(**args, action=action, expected_epoch=epoch)
+        table.get_item.assert_not_called()
+
+        table.get_item.return_value['Item']['deletion_lock_request'] = self.request
+        with self.assertRaises(WithdrawalConflict):
+            store.transition(**args, action='cancel', expected_epoch=5)
+        table.update_item.assert_not_called()
+
+        table.get_item.return_value = {'Item': self.pending()}
+        canceled = store.transition(**args, action='cancel', expected_epoch=5)
+        write = table.update_item.call_args.kwargs
+        self.assertEqual(write['ReturnValues'], 'NONE')
+        self.assertIn('#epoch = :observed_epoch', write['ConditionExpression'])
+        self.assertEqual(write['ExpressionAttributeValues'][':observed_epoch'], 5)
+        self.assertNotIn('deletion_lock_request', write['ConditionExpression'])
+        self.assertNotIn('deletion_lock_request', write['ExpressionAttributeNames'].values())
+        self.assertEqual((canceled['epoch'], canceled['withdrawal_status']), (6, 'CANCELED'))
+        self.assertIs(canceled['admin_blocked'], True)
+
+    def test_customer_request_returns_deadline_and_never_requests_unrelated_attributes(self):
+        table = Mock()
+        table.get_item.return_value = {'Item': dict(self.active)}
+        store = DynamoWithdrawalStore(table=table, customer_scope=True)
+        pending = store.transition(subject=self.subject, request_id=self.request,
+                                   now=self.now, action='request', expected_epoch=4)
+        self.assertEqual(pending['withdrawal_deadline'], self.now + GRACE_SECONDS)
+        self.assertEqual(pending['epoch'], 5)
+        request = table.update_item.call_args.kwargs
+        self.assertEqual(request['ReturnValues'], 'NONE')
+        self.assertNotIn('admin_blocked', request['ExpressionAttributeNames'].values())
+        self.assertEqual(table.get_item.call_args.kwargs, {'Key': {'pk': self.active['pk']}, 'ConsistentRead': True})
+
+    def test_customer_cancel_rejects_lock_writer_epoch_advance_after_read(self):
+        class ConditionFailed(Exception):
+            pass
+
+        table = Mock()
+        table.meta.client.exceptions.ConditionalCheckFailedException = ConditionFailed
+        record = self.pending()
+        table.get_item.return_value = {'Item': dict(record)}
+
+        def racing_update(**request):
+            record.update(epoch=record['epoch'] + 1, deletion_lock_request=self.request)
+            if record['epoch'] != request['ExpressionAttributeValues'][':observed_epoch']:
+                raise ConditionFailed
+            self.fail('cancel can overwrite a newer deletion epoch')
+
+        table.update_item.side_effect = racing_update
+        with self.assertRaisesRegex(WithdrawalConflict, 'account changed'):
+            DynamoWithdrawalStore(table=table, customer_scope=True).transition(
+                subject=self.subject, request_id=self.request, now=self.now + 1,
+                action='cancel', expected_epoch=5)
+        self.assertEqual(record['withdrawal_status'], 'PENDING')
+        self.assertIs(record['suspended'], True)
 
 
 if __name__ == '__main__':

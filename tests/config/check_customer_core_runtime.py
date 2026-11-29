@@ -370,9 +370,46 @@ def read(directory, stack):
     return json.loads((Path(directory) / f"Foodtech{stack}-dev.template.json").read_text())
 
 
+def verify_withdrawal(base, enabled, account):
+    assert base["Parameters"] == enabled["Parameters"] and base["Outputs"] == enabled["Outputs"]
+    original, revised = base["Resources"], enabled["Resources"]
+    assert set(original) == set(revised)
+    policy_id, = [key for key in original if key.startswith("BusinessRoleDefaultPolicy")]
+    assert {key for key in original if original[key] != revised[key]} == {policy_id, "CoreTask"}
+    before = original[policy_id]["Properties"]["PolicyDocument"]["Statement"]
+    after = revised[policy_id]["Properties"]["PolicyDocument"]["Statement"]
+    added, = [entry for entry in after if entry not in before]
+    assert [entry for entry in after if entry != added] == before
+    assert added == {
+        "Action": "dynamodb:UpdateItem", "Effect": "Allow",
+        "Resource": f"arn:aws:dynamodb:ap-southeast-2:{account}:table/{AUTH_TABLE}",
+        "Condition": {
+            "StringEquals": {"aws:RequestedRegion": "ap-southeast-2"},
+            "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [USER_KEY]},
+            "ForAllValues:StringEquals": {"dynamodb:Attributes": [
+                "pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id",
+                "withdrawal_requested_at", "withdrawal_deadline", "withdrawal_epoch",
+            ]},
+            "Null": {
+                "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false", "dynamodb:EnclosingOperation": "true",
+            },
+            "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"},
+        },
+    }
+    before_env = original["CoreTask"]["Properties"]["ContainerDefinitions"][0]["Environment"]
+    after_env = revised["CoreTask"]["Properties"]["ContainerDefinitions"][0]["Environment"]
+    flag = {"Name": "FOODTECH_ACCOUNT_WITHDRAWAL_ENABLED", "Value": "true"}
+    assert flag not in before_env and flag in after_env
+    after_env.remove(flag)
+    assert original["CoreTask"] == revised["CoreTask"]
+
+
 if __name__ == "__main__" and sys.argv[1] == "--access-only":
     source, promotion = sys.argv[2:]
     verify_access_only(read(source, "CustomerCoreRuntime"), read(promotion, "CustomerCoreRuntime"))
+elif __name__ == "__main__" and sys.argv[1] == "--withdrawal":
+    base, enabled, account = sys.argv[2:]
+    verify_withdrawal(read(base, "CustomerCoreRuntime"), read(enabled, "CustomerCoreRuntime"), account)
 elif __name__ == "__main__":
     synth, baseline, account, *registration = sys.argv[1:]
 

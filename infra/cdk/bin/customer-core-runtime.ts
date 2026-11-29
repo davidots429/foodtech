@@ -129,6 +129,11 @@ export class CustomerCoreRuntimeStack extends Stack {
       throw new Error("Customer Core runtime mode must be service or access-only");
     }
     const accessOnly = mode === "access-only";
+    const withdrawalMode = this.node.tryGetContext("includeCustomerCoreWithdrawal") ?? "false";
+    if (withdrawalMode !== "false" && withdrawalMode !== "true") {
+      throw new Error("Customer Core withdrawal mode must be true or false");
+    }
+    const withdrawalEnabled = withdrawalMode === "true";
     const chatEnabled = this.node.tryGetContext("includeCustomerLocalChat") === "true";
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     if (accessOnly && (chatEnabled || registrationEnabled)) {
@@ -243,6 +248,19 @@ export class CustomerCoreRuntimeStack extends Stack {
       StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" },
       StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
     });
+    if (withdrawalEnabled) {
+      allow(business, ["dynamodb:UpdateItem"], table(sessionTable), {
+        ...scopedKeys([user]),
+        "ForAllValues:StringEquals": { "dynamodb:Attributes": [
+          "pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id",
+          "withdrawal_requested_at", "withdrawal_deadline", "withdrawal_epoch",
+        ] },
+        Null: {
+          "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false", "dynamodb:EnclosingOperation": "true",
+        },
+        StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+      });
+    }
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
     allow(business, ["dynamodb:UpdateItem"], table(customerCoreTierTable), customerCoreTierSubmissionConditions(regional));
     if (cookingEnabled) {
@@ -299,6 +317,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_PRINCIPAL_PROVISIONING_ENABLED: "true",
       FOODTECH_SECURE_COOKIES: "true",
       PYTHONDONTWRITEBYTECODE: "1",
+      ...(withdrawalEnabled ? { FOODTECH_ACCOUNT_WITHDRAWAL_ENABLED: "true" } : {}),
       ...(registration ? { FOODTECH_PRIVATE_REGISTRATION_ENABLED: "true" } : {}),
       ...(chat ? { FOODTECH_CUSTOMER_CHAT_ENABLED: "true", FOODTECH_CUSTOMER_CHAT_URL: customerChatGatewayOrigin } : {}),
     };
