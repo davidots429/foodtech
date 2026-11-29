@@ -1,6 +1,7 @@
 """Shared, expiring login flows and server-owned sessions."""
 
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
@@ -9,6 +10,11 @@ from typing import Protocol
 
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
+
+
+CUSTOMER_AUTH_TABLE = "foodtech-auth-sessions-dev"
+# Customer-only IAM policies expect the 43-character IDs from token_urlsafe(32).
+_CUSTOMER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def _check_lease(lease: str, now: int, lease_until: int) -> None:
@@ -184,29 +190,47 @@ class MemoryStore:
 
 
 class DynamoAuthStore:
-    def __init__(self, table_name: str) -> None:
+    def __init__(self, table_name: str, *, customer_namespace: bool = False) -> None:
         import boto3
 
         self.table = boto3.resource("dynamodb", region_name="ap-southeast-2").Table(table_name)
+        self._namespace = "CUSTOMER#" if customer_namespace else ""
+
+    def _key(self, kind: str, identifier: str) -> dict[str, str] | None:
+        if self._namespace and (
+            not isinstance(identifier, str) or _CUSTOMER_TOKEN.fullmatch(identifier) is None
+        ):
+            return None
+        return {"pk": f"{self._namespace}{kind}#{identifier}"}
 
     def save_flow(self, flow_id: str, flow: LoginFlow) -> None:
-        self.table.put_item(Item={"pk": f"FLOW#{flow_id}", **asdict(flow)},
+        key = self._key("FLOW", flow_id)
+        if key is None or (self._namespace and flow.surface != "customer"):
+            raise ValueError("customer flow required")
+        self.table.put_item(Item={**key, **asdict(flow)},
                             ConditionExpression=Attr("pk").not_exists())
 
     def take_flow(self, flow_id: str) -> LoginFlow | None:
-        item = self.table.delete_item(Key={"pk": f"FLOW#{flow_id}"},
-                                      ReturnValues="ALL_OLD").get("Attributes")
+        key = self._key("FLOW", flow_id)
+        if key is None:
+            return None
+        item = self.table.delete_item(Key=key, ReturnValues="ALL_OLD").get("Attributes")
         return LoginFlow(**{key: item[key] for key in ("surface", "state", "verifier", "expires")},
                          purpose=item.get('purpose', 'login'), started_at=int(item.get('started_at', 0))) \
             if item and int(item["expires"]) > time.time() else None
 
     def save_session(self, session_id: str, session: Session) -> None:
-        self.table.put_item(Item={"pk": f"SESSION#{session_id}", **asdict(session)},
+        key = self._key("SESSION", session_id)
+        if key is None or (self._namespace and session.surface not in {"customer", "withdrawal"}):
+            raise ValueError("customer session required")
+        self.table.put_item(Item={**key, **asdict(session)},
                             ConditionExpression=Attr("pk").not_exists())
 
     def read_session(self, session_id: str) -> Session | None:
-        item = self.table.get_item(Key={"pk": f"SESSION#{session_id}"},
-                                   ConsistentRead=True).get("Item")
+        key = self._key("SESSION", session_id)
+        if key is None:
+            return None
+        item = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
         return self._session(item) \
             if item and int(item["expires"]) > time.time() else None
 
@@ -220,16 +244,24 @@ class DynamoAuthStore:
             access_expires=int(item["access_expires"]) if item.get("access_expires") is not None else None)
 
     def delete_session(self, session_id: str) -> None:
-        self.table.delete_item(Key={"pk": f"SESSION#{session_id}"})
+        key = self._key("SESSION", session_id)
+        if key is not None:
+            self.table.delete_item(Key=key)
 
     def take_session(self, session_id: str) -> Session | None:
-        item = self.table.delete_item(Key={"pk": f"SESSION#{session_id}"}, ReturnValues="ALL_OLD").get("Attributes")
+        key = self._key("SESSION", session_id)
+        if key is None:
+            return None
+        item = self.table.delete_item(Key=key, ReturnValues="ALL_OLD").get("Attributes")
         return self._session(item) if item else None
 
     def claim_refresh(self, session_id: str, lease: str, now: int, lease_until: int) -> Session | None:
+        key = self._key("SESSION", session_id)
+        if key is None:
+            return None
         _check_lease(lease, now, lease_until)
         try:
-            item = self.table.update_item(Key={"pk": f"SESSION#{session_id}"},
+            item = self.table.update_item(Key=key,
                 UpdateExpression="SET refresh_lock = :lease, refresh_lock_until = :until",
                 ConditionExpression=Attr("pk").exists() & Attr("expires").gt(now) &
                     Attr("refresh_deadline").gt(now) & Attr("refresh_ciphertext").attribute_type("B") &
@@ -243,9 +275,12 @@ class DynamoAuthStore:
 
     def finish_refresh(self, session_id: str, lease: str, expected_version: int, now: int,
                        access_token: str, ciphertext: bytes, expires: int) -> bool:
+        key = self._key("SESSION", session_id)
+        if key is None:
+            return False
         _check_refresh_result(lease, expected_version, now, access_token, ciphertext, expires)
         try:
-            self.table.update_item(Key={"pk": f"SESSION#{session_id}"},
+            self.table.update_item(Key=key,
                 UpdateExpression="SET access_token = :access, refresh_ciphertext = :cipher, "
                                  "refresh_version = :next, refresh_lock_until = :zero, access_expires = :expires REMOVE refresh_lock",
                 ConditionExpression=Attr("pk").exists() & Attr("expires").gt(now) & Attr("refresh_lock").eq(lease) &
@@ -304,3 +339,8 @@ def _store(table_name: str) -> AuthStore:
 
 def get_store() -> AuthStore:
     return _store(os.getenv("FOODTECH_AUTH_TABLE", ""))
+
+
+@lru_cache(maxsize=1)
+def get_customer_store() -> AuthStore:
+    return DynamoAuthStore(CUSTOMER_AUTH_TABLE, customer_namespace=True)

@@ -12,7 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from . import auth
 from .account_withdrawal import WithdrawalConflict, _pending, _integer
-from .auth_store import Session, get_store
+from .auth_store import Session
 from .principal_enrollment import PrincipalEnrollmentConflict
 
 router = APIRouter(prefix='/api/customer/withdrawal')
@@ -53,9 +53,9 @@ async def options():
 
 
 @router.get('/login')
-async def recovery_login():
+async def recovery_login(request: Request):
     _enabled()
-    return await auth._flow('customer', auth.Settings.from_env(), purpose='withdrawal')
+    return await auth._flow('customer', auth.Settings.from_env(), request=request, purpose='withdrawal')
 
 
 async def recovery_callback(request, settings, flow, identity, access):
@@ -71,7 +71,7 @@ async def recovery_callback(request, settings, flow, identity, access):
     subject = identity['sub']
     if not await auth._checked_cognito_access(settings, subject, 'customer'):
         raise HTTPException(403, '현재 계정 권한을 확인할 수 없습니다.')
-    store = get_store()
+    store = auth.auth_store_for(request)
     principal = await asyncio.to_thread(store.principal, subject)
     _recoverable(principal, now=now)
     try:
@@ -95,7 +95,7 @@ async def recovery_callback(request, settings, flow, identity, access):
 
 async def _recovery_session(request):
     _enabled()
-    store = get_store()
+    store = auth.auth_store_for(request)
     session_id = request.cookies.get(auth.SESSION_COOKIE, '')
     session = await asyncio.to_thread(store.read_session, session_id) if session_id else None
     if not session or session.surface != 'withdrawal':
@@ -122,7 +122,7 @@ async def request_withdrawal(request: Request, body: WithdrawalRequest):
     auth._csrf(request, session)
     if not body.confirmed:
         raise HTTPException(422, '탈퇴 안내를 확인해야 합니다.')
-    store = get_store()
+    store = auth.auth_store_for(request)
     try:
         await asyncio.to_thread(store.enrollment_fence)
     except (PrincipalEnrollmentConflict, WithdrawalConflict, BotoCoreError, ClientError):

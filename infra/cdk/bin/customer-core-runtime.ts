@@ -1,0 +1,191 @@
+import { CfnOutput, CfnParameter, CfnRule, Fn, RemovalPolicy, Stack, StackProps, Token } from "aws-cdk-lib";
+import * as ecs from "aws-cdk-lib/aws-ecs";
+import * as iam from "aws-cdk-lib/aws-iam";
+import * as logs from "aws-cdk-lib/aws-logs";
+import * as discovery from "aws-cdk-lib/aws-servicediscovery";
+import { Construct } from "constructs";
+import { claimNamespaceName } from "./ai-claim-intake-network.js";
+
+const serviceName = "foodtech-customer-core-api-dev";
+const dnsLabel = "core";
+const port = 8080;
+export const customerCoreLogGroup = "/foodtech/dev/customer-core-api";
+export const customerCoreTierTable = "foodtech-tier-requests-dev";
+export const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
+const sessionTable = "foodtech-auth-sessions-dev";
+const refreshContextEquals = {
+  "kms:EncryptionContext:purpose": "COGNITO_REFRESH_TOKEN",
+  "kms:EncryptionContext:environment": "dev",
+  "kms:EncryptionContext:schema_version": "1",
+  "kms:EncryptionContext:surface": "customer",
+};
+const refreshContextLike = { "kms:EncryptionContext:session_hash": "?".repeat(64) };
+
+export function customerCoreRefreshConditions(stringEquals: Record<string, string>) {
+  return {
+    StringEquals: { ...stringEquals, ...refreshContextEquals },
+    StringLike: refreshContextLike,
+  };
+}
+
+export class CustomerCoreRuntimeStack extends Stack {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+    super(scope, id, props);
+    const { account, region } = this;
+    if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
+      throw new Error("Customer Core runtime requires dev and an explicit regional account");
+    }
+    const parameter = (name: string, type: string, description: string, allowedPattern?: string) =>
+      new CfnParameter(this, name, { type, description, allowedPattern }).valueAsString;
+    const input = (name: string, pattern: string, description: string) => parameter(name, "String", description, pattern);
+    const businessRepository = "foodtech/business-api";
+    const image = input("CoreImageUri",
+      `^${account}[.]dkr[.]ecr[.]${region}[.]amazonaws[.]com/${businessRepository}@sha256:[a-f0-9]{64}$`,
+      "Business API image digest reviewed for the customer-core-business-api launcher");
+    const pool = input("UserPoolId", `^${region}_[A-Za-z0-9]+$`, "Reviewed shared Cognito user pool");
+    const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+    const origin = `https://${label}(?:[.]${label})+`;
+    const domain = input("CognitoDomain", `^${origin}$`, "Registered Cognito managed login HTTPS origin");
+    const customerId = input("CustomerClientId", "^[A-Za-z0-9]{1,128}$", "Registered customer App Client ID");
+    const adminId = input("AdminClientId", "^[A-Za-z0-9]{1,128}$", "Separate App Client required by shared BFF settings");
+    const customerWeb = input("CustomerWeb", `^${origin}$`, "Customer web origin");
+    const adminWeb = input("AdminWeb", `^${origin}$`, "Admin web origin for shared BFF settings");
+    const refreshKey = input("AuthRefreshKeyArn",
+      `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
+      "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
+    const vpc = parameter("VpcId", "AWS::EC2::VPC::Id", "VPC from the reviewed AI claim foundation");
+    const subnet = parameter("BusinessSubnetId", "AWS::EC2::Subnet::Id", "Private subnet with the reviewed Cognito route");
+    const core = parameter("CustomerCoreApiSecurityGroupId", "AWS::EC2::SecurityGroup::Id",
+      "Dedicated Core group from the foundation");
+    const namespace = input("ClaimNamespaceId", "^ns-[a-z0-9]+$", "Existing private namespace in the reviewed VPC");
+    const cluster = input("ClusterArn", `^arn:aws:ecs:${region}:${account}:cluster/foodtech-ai-claim-private-dev$`,
+      "Existing private ECS cluster from the reviewed foundation");
+    new CfnRule(this, "CoreRuntimeInputs", { assertions: [
+      { assert: Fn.conditionEachMemberIn(Fn.valueOfAll("AWS::EC2::Subnet::Id", "VpcId"), [vpc]),
+        assertDescription: "Core subnet must belong to the reviewed VPC" },
+      { assert: Fn.conditionNot(Fn.conditionEquals(customerId, adminId)),
+        assertDescription: "Customer and administrator App Clients must differ" },
+    ] });
+
+    const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com").withConditions({
+      StringEquals: { "aws:SourceAccount": account },
+      ArnLike: { "aws:SourceArn": `arn:aws:ecs:${region}:${account}:*` },
+    });
+    const execution = new iam.Role(this, "ExecutionRole", { assumedBy: taskPrincipal() });
+    const business = new iam.Role(this, "BusinessRole", { assumedBy: taskPrincipal() });
+    const regional = { "aws:RequestedRegion": region };
+    const allow = (role: iam.Role, actions: string[], resource: string,
+      conditions: Record<string, object> = { StringEquals: regional }) =>
+      role.addToPolicy(new iam.PolicyStatement({ actions, resources: [resource], conditions }));
+    const group = new logs.LogGroup(this, "Logs", {
+      logGroupName: customerCoreLogGroup, retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const logStreamArn = `arn:aws:logs:${region}:${account}:log-group:${customerCoreLogGroup}:log-stream:app/core/*`;
+    allow(execution, ["ecr:GetAuthorizationToken"], "*");
+    allow(execution, ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+      `arn:aws:ecr:${region}:${account}:repository/${businessRepository}`);
+    allow(execution, ["logs:CreateLogStream", "logs:PutLogEvents"], logStreamArn);
+
+    const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/${name}`;
+    const scopedKeys = (keys: string[]) => ({
+      "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
+      Null: { "dynamodb:LeadingKeys": "false" },
+      StringEquals: regional,
+    });
+    const sessions = `CUSTOMER#SESSION#${"?".repeat(43)}`;
+    const flows = `CUSTOMER#FLOW#${"?".repeat(43)}`;
+    const user = "USER#????????-????-????-????-????????????";
+    const fence = "CONTROL#PRINCIPAL_ENROLLMENT";
+    // The customer launcher and private Claim reader must share the scoped keys.
+    allow(business, ["dynamodb:PutItem", "dynamodb:DeleteItem"], table(sessionTable), scopedKeys([flows]));
+    allow(business, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+      table(sessionTable), scopedKeys([sessions]));
+    allow(business, ["dynamodb:GetItem"], table(sessionTable), scopedKeys([user, fence]));
+    allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable), {
+      ...scopedKeys([fence]),
+      StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" },
+      StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+    });
+    allow(business, ["dynamodb:UpdateItem"], table(sessionTable), {
+      ...scopedKeys([user]),
+      "ForAllValues:StringEquals": { "dynamodb:Attributes": ["pk", "epoch"] },
+      Null: { "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false" },
+      StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" },
+      StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+    });
+    allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
+    // Refresh/revoke/TOTP operations use Cognito caller-provided tokens, not IAM.
+    allow(business, ["cognito-idp:AdminGetUser"], Fn.join("", [
+      `arn:aws:cognito-idp:${region}:${account}:userpool/`, pool,
+    ]));
+    allow(business, ["kms:GenerateDataKey", "kms:Decrypt"], refreshKey, customerCoreRefreshConditions(regional));
+
+    const variables = {
+      FOODTECH_SERVICE: "customer-core-business-api",
+      FOODTECH_STAGE: stage,
+      FOODTECH_ENVIRONMENT: stage,
+      FOODTECH_AUTH_TABLE: sessionTable,
+      FOODTECH_TIER_TABLE: customerCoreTierTable,
+      FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
+      FOODTECH_COGNITO_DOMAIN: domain,
+      FOODTECH_CUSTOMER_CLIENT_ID: customerId,
+      FOODTECH_ADMIN_CLIENT_ID: adminId,
+      FOODTECH_CUSTOMER_CALLBACK: Fn.join("", [customerWeb, "/api/auth/customer/callback"]),
+      FOODTECH_ADMIN_CALLBACK: Fn.join("", [adminWeb, "/api/auth/admin/callback"]),
+      FOODTECH_CUSTOMER_WEB: customerWeb,
+      FOODTECH_ADMIN_WEB: adminWeb,
+      FOODTECH_AUTH_REFRESH_KEY_ARN: refreshKey,
+      FOODTECH_PRINCIPAL_PROVISIONING_ENABLED: "true",
+      FOODTECH_SECURE_COOKIES: "true",
+      PYTHONDONTWRITEBYTECODE: "1",
+    };
+    const task = new ecs.CfnTaskDefinition(this, "CoreTask", {
+      family: serviceName, cpu: "256", memory: "512",
+      requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc",
+      runtimePlatform: { operatingSystemFamily: "LINUX", cpuArchitecture: "X86_64" },
+      taskRoleArn: business.roleArn, executionRoleArn: execution.roleArn,
+      containerDefinitions: [{
+        name: "core", image, essential: true, user: "10001:10001",
+        readonlyRootFilesystem: true, privileged: false, stopTimeout: 30,
+        linuxParameters: { capabilities: { drop: ["ALL"] } },
+        environment: Object.entries(variables).map(([name, value]) => ({ name, value })),
+        portMappings: [{ containerPort: port, protocol: "tcp" }],
+        healthCheck: {
+          command: ["CMD", "python", "-c",
+            "from http.client import HTTPConnection; client = HTTPConnection('127.0.0.1', 8080, timeout=3); client.request('GET', '/healthz'); raise SystemExit(client.getresponse().status != 200)"],
+          interval: 15, timeout: 5, retries: 3, startPeriod: 30,
+        },
+        logConfiguration: { logDriver: "awslogs", options: {
+          "awslogs-group": group.logGroupName, "awslogs-region": region, "awslogs-stream-prefix": "app",
+        } },
+      }],
+    });
+
+    // CustomerWebRuntime owns the proxy-to-Core rules. The foundation group starts with no ingress.
+    const records = new discovery.CfnService(this, "CoreRecords", {
+      name: dnsLabel, namespaceId: namespace,
+      dnsConfig: { routingPolicy: "MULTIVALUE", dnsRecords: [{ type: "A", ttl: 10 }] },
+      healthCheckCustomConfig: { failureThreshold: 1 },
+    });
+    const service = new ecs.CfnService(this, "CoreService", {
+      serviceName, cluster, taskDefinition: task.ref, desiredCount: 0,
+      launchType: "FARGATE", platformVersion: "1.4.0",
+      deploymentController: { type: "ECS" },
+      deploymentConfiguration: {
+        minimumHealthyPercent: 0, maximumPercent: 100,
+        deploymentCircuitBreaker: { enable: true, rollback: true },
+      },
+      networkConfiguration: { awsvpcConfiguration: {
+        assignPublicIp: "DISABLED", subnets: [subnet], securityGroups: [core],
+      } },
+      serviceRegistries: [{ registryArn: records.attrArn }],
+      enableExecuteCommand: false,
+    });
+    new CfnOutput(this, "CustomerCoreApiHostname", { value: `${dnsLabel}.${claimNamespaceName}` });
+    new CfnOutput(this, "CustomerCoreApiPort", { value: String(port) });
+    new CfnOutput(this, "CoreTaskDefinitionArn", { value: task.ref });
+    new CfnOutput(this, "CoreServiceArn", { value: service.ref });
+    this.templateOptions.description = "Stopped private customer Core API for development authentication and customer home";
+    this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
+  }
+}

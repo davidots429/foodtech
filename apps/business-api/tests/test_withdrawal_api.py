@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 
-from foodtech_business_api import auth, withdrawal_api
+from foodtech_business_api import auth
 from foodtech_business_api.auth_store import MemoryStore, Session
 from foodtech_business_api.main import app
 from foodtech_business_api.principal_enrollment import PrincipalEnrollmentConflict
@@ -25,7 +25,6 @@ class WithdrawalApiTests(unittest.IsolatedAsyncioTestCase):
                                                    'FOODTECH_PRINCIPAL_PROVISIONING_ENABLED': 'true'})
         self.environment.start()
         self.patches = [patch.object(auth, 'get_store', return_value=self.store),
-                        patch.object(withdrawal_api, 'get_store', return_value=self.store),
                         patch.object(auth, '_cognito_access', return_value=True)]
         for context in self.patches:
             context.start()

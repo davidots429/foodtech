@@ -58,7 +58,7 @@ export class AiClaimBusinessTaskStack extends Stack {
     } });
 
     const sessionTable = `arn:aws:dynamodb:${region}:${account}:table/foodtech-auth-sessions-dev`;
-    const session = "SESSION#*";
+    const session = `CUSTOMER#SESSION#${"?".repeat(43)}`;
     const allowItems = (action: "dynamodb:GetItem" | "dynamodb:DeleteItem", keys: string[]) => business.addToPolicy(new iam.PolicyStatement({
       actions: [action], resources: [sessionTable], conditions: {
         ...regional,

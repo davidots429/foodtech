@@ -17,7 +17,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from .auth_store import LoginFlow, Session, get_store
+from .auth_store import CUSTOMER_AUTH_TABLE, AuthStore, LoginFlow, Session, get_store
 from .tier_store import get_tier_store
 
 router = APIRouter(prefix="/api")
@@ -84,9 +84,15 @@ class ClaimCustomerSessionSettings:
             issuer,
         ):
             raise HTTPException(503, "고객 Cognito 설정이 올바르지 않습니다.")
-        if os.getenv("FOODTECH_AUTH_TABLE") != "foodtech-auth-sessions-dev":
+        if os.getenv("FOODTECH_AUTH_TABLE") != CUSTOMER_AUTH_TABLE:
             raise HTTPException(503, "공유 인증 저장소 설정이 올바르지 않습니다.")
         return cls(issuer)
+
+
+def auth_store_for(request: Request) -> AuthStore:
+    app_state = getattr(request.scope.get("app"), "state", None)
+    customer_store = getattr(app_state, "customer_auth_store", None)
+    return customer_store() if customer_store is not None else get_store()
 
 
 def _cookie(response: Response, name: str, value: str, max_age: int, secure: bool) -> None:
@@ -154,7 +160,8 @@ async def _login_principal(settings, store, subject, surface):
         raise HTTPException(503, '계정 상태 저장소를 확인하지 못했습니다.') from None
 
 
-async def _flow(surface: str, settings: Settings, *, signup: bool = False, purpose: str = 'login') -> RedirectResponse:
+async def _flow(surface: str, settings: Settings, *, request: Request, signup: bool = False,
+                purpose: str = 'login') -> RedirectResponse:
     if purpose not in {'login', 'withdrawal'} or (purpose == 'withdrawal' and (surface != 'customer' or signup)):
         raise HTTPException(400, '로그인 목적이 올바르지 않습니다.')
     client_id, callback, _ = settings.client(surface)
@@ -163,7 +170,7 @@ async def _flow(surface: str, settings: Settings, *, signup: bool = False, purpo
     flow_id = secrets.token_urlsafe(32)
     state = secrets.token_urlsafe(32)
     started_at = int(time.time())
-    await asyncio.to_thread(get_store().save_flow, flow_id,
+    await asyncio.to_thread(auth_store_for(request).save_flow, flow_id,
                             LoginFlow(surface, state, verifier, started_at + FLOW_SECONDS, purpose, started_at))
     params = {
         "response_type": "code", "client_id": client_id, "redirect_uri": callback,
@@ -185,13 +192,13 @@ async def _flow(surface: str, settings: Settings, *, signup: bool = False, purpo
 
 
 @router.get("/auth/{surface}/login")
-async def login(surface: str) -> RedirectResponse:
-    return await _flow(surface, Settings.from_env())
+async def login(surface: str, request: Request) -> RedirectResponse:
+    return await _flow(surface, Settings.from_env(), request=request)
 
 
 @router.get("/auth/customer/signup")
-async def signup() -> RedirectResponse:
-    return await _flow("customer", Settings.from_env(), signup=True)
+async def signup(request: Request) -> RedirectResponse:
+    return await _flow("customer", Settings.from_env(), request=request, signup=True)
 
 
 def _claims(token: str, settings: Settings, client_id: str, use: str) -> dict:
@@ -273,7 +280,10 @@ async def callback(surface: str, request: Request, code: str = "", state: str = 
     settings = Settings.from_env()
     client_id, callback_url, web = settings.client(surface)
     flow_id = request.cookies.get(FLOW_COOKIE, "")
-    flow = await asyncio.to_thread(get_store().take_flow, flow_id) if flow_id else None
+    if not flow_id:
+        raise HTTPException(400, "로그인 요청이 만료되었거나 일치하지 않습니다.")
+    store = auth_store_for(request)
+    flow = await asyncio.to_thread(store.take_flow, flow_id)
     if not flow or flow.surface != surface or not code or not secrets.compare_digest(flow.state, state):
         raise HTTPException(400, "로그인 요청이 만료되었거나 일치하지 않습니다.")
     try:
@@ -296,7 +306,6 @@ async def callback(surface: str, request: Request, code: str = "", state: str = 
         return await recovery_callback(request, settings, flow, identity, access)
     if flow.purpose != 'login':
         raise HTTPException(400, '로그인 목적이 올바르지 않습니다.')
-    store = get_store()
     principal = await _login_principal(settings, store, identity['sub'], surface)
     old_session_id = request.cookies.get(SESSION_COOKIE, "")
     if old_session_id:
@@ -409,7 +418,7 @@ async def _session(request: Request, surface: str, *, allow_expired_access: bool
     if not session_id:
         raise HTTPException(401, "로그인이 필요합니다.")
     settings = claim_settings() if claim_settings is not None else None
-    store = get_store()
+    store = auth_store_for(request)
     session = await asyncio.to_thread(store.read_session, session_id)
     if not session or session.surface != surface:
         raise HTTPException(401, "로그인이 필요합니다.")
@@ -452,7 +461,7 @@ async def refresh_session(surface: str, request: Request) -> Response:
     client_id, _, _ = settings.client(surface)
     session_id = request.cookies.get(SESSION_COOKIE, "")
     lease = secrets.token_urlsafe(32)
-    store = get_store()
+    store = auth_store_for(request)
     now = int(time.time())
     claimed = await asyncio.to_thread(store.claim_refresh, session_id, lease, now, now + 30)
     if not claimed:
@@ -597,7 +606,7 @@ async def logout(surface: str, request: Request) -> Response:
     session = await _session(request, surface, allow_expired_access=True)
     _csrf(request, session)
     session_id = request.cookies.get(SESSION_COOKIE, "")
-    removed = await asyncio.to_thread(get_store().take_session, session_id)
+    removed = await asyncio.to_thread(auth_store_for(request).take_session, session_id)
     settings = Settings.from_env()
     client_id, _, web = settings.client(surface)
     revoked = None

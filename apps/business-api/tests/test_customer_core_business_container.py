@@ -1,18 +1,24 @@
 import importlib.util
 import os
+from dataclasses import asdict
 from pathlib import Path
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from foodtech_business_api import auth, serve_customer_core_api as core
+from foodtech_business_api import ai, auth, serve_claim_business_api as claim, serve_customer_core_api as core
+from foodtech_business_api.auth_store import CUSTOMER_AUTH_TABLE, DynamoAuthStore, LoginFlow, Session, get_customer_store
+from foodtech_business_api.external_status_events import ExternalStatus
 from foodtech_business_api.main import app as full_app
 from foodtech_business_api.serve_tonkatsu_business_api import app as tonkatsu_app
 
 
 ROOT = Path(__file__).resolve().parents[3]
 EXECUTION = "509b8265-192c-4978-8464-2ca02fb56a4c"
+SUBJECT = "e87e2fef-845f-4835-ac0b-d941ede66f08"
 CLAIM_ROUTES = (
     ("POST", "/api/customer/ai/external/preview"),
     ("POST", f"/api/customer/ai/external/quotes/{EXECUTION}/confirm"),
@@ -69,10 +75,35 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
             make_directory.assert_not_called()
             self.assertEqual(execute.call_args.args[1], ["python", "-m", "foodtech_business_api.serve_customer_core_api"])
 
+    def test_customer_refresh_uses_only_the_namespaced_session_key(self):
+        resource = Mock()
+        table = resource.Table.return_value
+        table.update_item.return_value = {"Attributes": asdict(Session(
+            "customer", SUBJECT, None, "csrf", 200, 0, refresh_ciphertext=b"cipher",
+        ))}
+        with patch("boto3.resource", return_value=resource):
+            store = DynamoAuthStore(CUSTOMER_AUTH_TABLE, customer_namespace=True)
+            lease = "synthetic-refresh-lease"
+            for malformed in ("short", "A" * 44, "A" * 42 + "#"):
+                with self.subTest(identifier=malformed):
+                    self.assertIsNone(store.take_flow(malformed))
+                    self.assertIsNone(store.read_session(malformed))
+                    self.assertIsNone(store.take_session(malformed))
+                    store.delete_session(malformed)
+                    self.assertIsNone(store.claim_refresh(malformed, lease, 100, 130))
+                    self.assertFalse(store.finish_refresh(malformed, lease, 0, 101, "access", b"replacement", 160))
+            self.assertEqual(table.mock_calls, [])
+            identifier = "a" * 40 + "_-A"
+            self.assertIsNotNone(store.claim_refresh(identifier, lease, 100, 130))
+            self.assertTrue(store.finish_refresh(identifier, lease, 0, 101, "access", b"replacement", 160))
+        self.assertEqual([call.kwargs["Key"] for call in table.update_item.call_args_list],
+                         [{"pk": f"CUSTOMER#SESSION#{identifier}"}] * 2)
+
 
 class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_core_preserves_customer_auth_and_isolates_claim_and_admin_routes(self):
-        with patch.dict(os.environ, SECURE_DEV, clear=True), patch.object(auth, "get_store") as store:
+        with patch.dict(os.environ, SECURE_DEV, clear=True), \
+                patch.object(core.business_app.state, "customer_auth_store") as store:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
                                          base_url="https://customer.example.test") as client:
                 self.assertEqual((await client.get("/healthz")).json(), {"status": "ok"})
@@ -91,6 +122,71 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
                                          base_url="https://customer.example.test") as mounted:
                 self.assertEqual((await mounted.get("/api/customer/api/admin/me")).status_code, 404)
                 self.assertEqual((await mounted.get("/api/customer" + CLAIM_ROUTES[2][1])).status_code, 404)
+
+    async def test_core_login_session_is_shared_with_claim_without_legacy_fallback(self):
+        rows = {f"USER#{SUBJECT}": {"epoch": 0}}
+        resource = Mock()
+        table = resource.Table.return_value
+        table.put_item.side_effect = lambda Item, **kwargs: rows.update({Item["pk"]: Item}) or {}
+        table.get_item.side_effect = lambda Key, **kwargs: {"Item": rows.get(Key["pk"])}
+        table.delete_item.side_effect = lambda Key, **kwargs: {"Attributes": rows.pop(Key["pk"], None)}
+        expires = int(time.time()) + 60
+        status = AsyncMock(return_value=ExternalStatus(execution_id=EXECUTION, state="PENDING"))
+        get_customer_store.cache_clear()
+        self.addCleanup(get_customer_store.cache_clear)
+        with patch.dict(os.environ, SECURE_DEV, clear=True), patch("boto3.resource", return_value=resource), \
+                patch.object(auth, "_cognito_access", return_value=True), \
+                patch.object(auth, "_exchange", new=AsyncMock(return_value={"id_token": "id", "access_token": "access"})), \
+                patch.object(auth, "_claims", return_value={"sub": SUBJECT, "exp": expires}), \
+                patch.object(ai, "_external_execution_status", new=status):
+            legacy = DynamoAuthStore(CUSTOMER_AUTH_TABLE)
+            legacy_customer_id = "c" * 42 + "A"
+            legacy_admin_id = "a" * 42 + "A"
+            legacy.save_session(legacy_customer_id, Session("customer", SUBJECT, None, "csrf", expires, 0))
+            legacy.save_session(legacy_admin_id, Session("admin", SUBJECT, None, "csrf", expires, 0))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                         base_url="https://customer.example.test") as customer, \
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=claim.app),
+                                      base_url="https://customer.example.test") as external:
+                calls_before = len(table.mock_calls)
+                malformed_session = {"Cookie": f"{auth.SESSION_COOKIE}=short"}
+                response = await customer.get("/api/customer/me", headers=malformed_session)
+                self.assertEqual(response.status_code, 401)
+                response = await external.get(CLAIM_ROUTES[2][1], headers=malformed_session)
+                self.assertEqual(response.status_code, 401)
+                response = await customer.get("/api/auth/customer/callback",
+                    params={"code": "synthetic", "state": "synthetic"}, headers={"Cookie": f"{auth.FLOW_COOKIE}=short"})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(len(table.mock_calls), calls_before)
+
+                response = await customer.get("/api/auth/customer/login")
+                flow_id = customer.cookies[auth.FLOW_COOKIE]
+                self.assertIn(f"CUSTOMER#FLOW#{flow_id}", rows)
+                legacy.save_flow(flow_id, LoginFlow("admin", "state", "verifier", expires))
+                state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+                response = await customer.get("/api/auth/customer/callback", params={"code": "synthetic", "state": state},
+                    headers={"Cookie": f"{auth.FLOW_COOKIE}={flow_id}; {auth.SESSION_COOKIE}=short"})
+                self.assertEqual(response.status_code, 303)
+                table.delete_item.assert_called_once_with(Key={"pk": f"CUSTOMER#FLOW#{flow_id}"}, ReturnValues="ALL_OLD")
+                self.assertNotIn(f"CUSTOMER#FLOW#{flow_id}", rows)
+                self.assertEqual(rows[f"FLOW#{flow_id}"]["surface"], "admin")
+                session_id = customer.cookies[auth.SESSION_COOKIE]
+                self.assertIn(f"CUSTOMER#SESSION#{session_id}", rows)
+                self.assertIsNone(legacy.read_session(session_id))
+                for old in (legacy_customer_id, legacy_admin_id):
+                    self.assertEqual((await external.get(CLAIM_ROUTES[2][1],
+                        headers={"Cookie": f"{auth.SESSION_COOKIE}={old}"})).status_code, 401)
+                    table.get_item.assert_called_with(Key={"pk": f"CUSTOMER#SESSION#{old}"}, ConsistentRead=True)
+                response = await external.get(CLAIM_ROUTES[2][1],
+                    headers={"Cookie": f"{auth.SESSION_COOKIE}={session_id}"})
+                self.assertEqual((response.status_code, response.json()["state"]), (200, "PENDING"))
+                status.assert_awaited_once_with(EXECUTION, SUBJECT)
+                response = await customer.post("/api/customer/logout",
+                    headers={"X-CSRF-Token": rows[f"CUSTOMER#SESSION#{session_id}"]["csrf"]})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(f"CUSTOMER#SESSION#{session_id}", rows)
+                self.assertIn(f"SESSION#{legacy_admin_id}", rows)
+                self.assertIn(f"SESSION#{legacy_customer_id}", rows)
 
     async def test_existing_full_and_tonkatsu_surfaces_keep_claim_dispatch(self):
         for app in (full_app, tonkatsu_app):

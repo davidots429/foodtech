@@ -15,7 +15,7 @@ import uvicorn
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from foodtech_business_api import auth, withdrawal_api
+from foodtech_business_api import auth
 from foodtech_business_api.auth_store import MemoryStore, Session
 from foodtech_business_api.main import app
 
@@ -79,7 +79,6 @@ def main():
 
     app.mount('/', StaticFiles(directory=dist, html=True))
     with patch.dict(os.environ, environment), patch.object(auth, 'get_store', return_value=store), \
-            patch.object(withdrawal_api, 'get_store', return_value=store), \
             patch.object(auth, '_cognito_access', return_value=True), \
             patch.object(auth, '_flow', side_effect=fixture_flow), \
             patch.object(auth, '_exchange', side_effect=fixture_exchange), \
