@@ -1,5 +1,5 @@
 import { CombiCandidateLoad } from "./CombiCandidateLoad";
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./cookingApi";
 import { CombiQuality } from "./CombiQuality";
 import { CombiWindows } from "./CombiWindows";
@@ -12,6 +12,7 @@ type FanObservation = { status: string; target_level: number; deviation_seconds:
 type ClimateObservation = { status: string; target_percent: string; deviation_seconds: number; missing_seconds: number };
 type ProbeSummary = { probe_id: string; product_id: string; rack_id: string; shelf: number; pan_id: string;
   status: string; full_interval_min_celsius: string | null; longest_75c_hold_seconds: number | null };
+type MealPage = { items: { meal_batch_id: string }[]; next_cursor: string | null };
 type Meal = {
   meal: { meal_batch_id: string; status: string; equipment_size: string; version: number;
     rice_recipe_version?: string; mackerel_recipe_version?: string;
@@ -80,6 +81,11 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
   const [mackerelRecipe, setMackerelRecipe] = useState("");
   const [meal, setMeal] = useState<Meal | null>(null);
   const [lookup, setLookup] = useState("");
+  const [mealRefs, setMealRefs] = useState<string[]>([]);
+  const [nextMealCursor, setNextMealCursor] = useState<string | null>(null);
+  const [loadingMeals, setLoadingMeals] = useState(true);
+  const [mealListError, setMealListError] = useState("");
+  const listingRequest = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [observedAt, setObservedAt] = useState("");
@@ -95,6 +101,35 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
   const [reheatReason, setReheatReason] = useState("");
   const requestActive = useRef(false);
 
+  const loadMealList = useCallback(async (cursor?: string) => {
+    if (listingRequest.current) return;
+    const controller = new AbortController();
+    listingRequest.current = controller;
+    setLoadingMeals(true);
+    setMealListError("");
+    try {
+      const path = "/api/customer/combi-meals?limit=20" + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
+      const page = await api<MealPage>(path, undefined, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      setMealRefs(current => Array.from(new Set([...current, ...page.items.map(item => item.meal_batch_id)])));
+      setNextMealCursor(page.next_cursor);
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        setMealListError(cause instanceof Error ? cause.message : "식사 배치 목록을 불러오지 못했습니다.");
+      }
+    } finally {
+      if (listingRequest.current === controller) {
+        listingRequest.current = null;
+        setLoadingMeals(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMealList();
+    return () => { listingRequest.current?.abort(); listingRequest.current = null; };
+  }, [loadMealList]);
+
   async function create() {
     if (requestActive.current) return;
     requestActive.current = true;
@@ -107,6 +142,8 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
         ...(riceRecipe.trim() ? { rice_recipe_version: riceRecipe.trim() } : {}),
         ...(mackerelRecipe.trim() ? { mackerel_recipe_version: mackerelRecipe.trim() } : {}),
       });
+      const id = result.meal.meal_batch_id;
+      setMealRefs(current => current.includes(id) ? current : [id, ...current]);
       setMeal(result); setLookup(result.meal.meal_batch_id); setSourceFile(null); setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare("");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "배치를 생성하지 못했습니다."); }
     finally { requestActive.current = false; setBusy(false); }
@@ -158,14 +195,16 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
     const link = document.createElement("a"); link.href = url; link.download = "combi-meal-fixture.json";
     link.click(); URL.revokeObjectURL(url);
   }
-  async function open() {
+  async function open(id = lookup.trim()) {
     if (requestActive.current) return;
     requestActive.current = true;
     setBusy(true); setError("");
     try {
-      const opened = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(lookup.trim())}`);
+      const opened = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(id)}`);
       setMeal(current => current?.meal.meal_batch_id === opened.meal.meal_batch_id &&
         current.meal.version > opened.meal.version ? current : opened);
+      setLookup(opened.meal.meal_batch_id);
+      if (meal?.meal.meal_batch_id !== opened.meal.meal_batch_id) setSourceFile(null);
       setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare("");
     }
     catch (cause) { setError(cause instanceof Error ? cause.message : "배치를 찾지 못했습니다."); }
@@ -327,7 +366,21 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
     </div>
     <button type="button" onClick={create} disabled={busy}>합성 배치 생성</button>
     <div className="field-row"><label>식사 배치 ID<input value={lookup} onChange={event => setLookup(event.target.value)} /></label>
-      <button type="button" className="secondary" onClick={open} disabled={busy || !lookup.trim()}>배치 불러오기</button></div>
+      <button type="button" className="secondary" onClick={() => void open()} disabled={busy || !lookup.trim()}>배치 불러오기</button></div>
+    <div className="binding-box" aria-label="내 식사 배치">
+      <h4>내 식사 배치</h4>
+      {mealRefs.length > 0 && <ul>{mealRefs.map(id => <li key={id}>
+        <button type="button" className="text-button" disabled={busy} aria-current={meal?.meal.meal_batch_id === id}
+          onClick={() => void open(id)}>{id}</button>
+      </li>)}</ul>}
+      {loadingMeals ? <p role="status">식사 배치 목록을 불러오는 중입니다.</p> : mealListError ? <>
+        <p role="alert" className="error">{mealListError}</p>
+        <button type="button" className="secondary" onClick={() => void loadMealList(nextMealCursor ?? undefined)}>목록 다시 시도</button>
+      </> : <>
+        {mealRefs.length === 0 && <p>등록된 식사 배치가 없습니다.</p>}
+        {nextMealCursor && <button type="button" className="secondary" onClick={() => void loadMealList(nextMealCursor)}>배치 더 보기</button>}
+      </>}
+    </div>
     {error && <p role="alert" className="error">{error}</p>}
     {meal && <div className="card" aria-live="polite"><p>식사 배치 <code>{meal.meal.meal_batch_id}</code> · {mealLabels[meal.meal.status] ?? meal.meal.status}</p>
       <p>레시피 버전: 밥 {meal.meal.rice_recipe_version ?? "미기록"} · 고등어 {meal.meal.mackerel_recipe_version ?? "미기록"}</p>
@@ -345,7 +398,7 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
         : meal.meal.status === "PREPARING_RICE" && <div><p>별도 Mock에서 위 식사·작업 ID로 생성한 JSONL 원표본을 조리 시작 전에 연결할 수 있습니다.{!fileOnly && " 판정은 이후 단계에서 수행합니다."}</p>
           <label>합성 장비 ID<input value={sourceDevice} maxLength={80} onChange={event => setSourceDevice(event.target.value)} /></label>
           <button type="button" className="secondary" disabled={busy || !sourceDevice} onClick={downloadMockFixture}>이 배치용 Mock fixture 받기</button>
-          <label>Mock 원표본 JSONL<input type="file" accept=".jsonl,.ndjson,application/x-ndjson" onChange={event => setSourceFile(event.target.files?.[0] ?? null)} /></label>
+          <label>Mock 원표본 JSONL<input key={meal.meal.meal_batch_id} type="file" accept=".jsonl,.ndjson,application/x-ndjson" onChange={event => setSourceFile(event.target.files?.[0] ?? null)} /></label>
           <button type="button" disabled={busy || !sourceFile || !sourceDevice} onClick={importSource}>합성 원천 자료 연결</button></div>}
       {meal.meal.source && <CombiWindows key={`combi-windows-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} />}
       {!fileOnly && <>

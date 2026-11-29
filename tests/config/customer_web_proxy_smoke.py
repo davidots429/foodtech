@@ -169,6 +169,9 @@ def verify(port, customer, claim):
     assert request(port, "GET", "/api/customer/me")[::2] == (200, b"customer")
     assert request(port, "GET", "/api/customer/example", headers={"Cookie": COOKIE})[::2] == (200, b"customer")
     assert customer.request == ("/api/customer/example", COOKIE, None, None, b"")
+    meals = f"/api/customer/combi-meals?limit=20&cursor={EXECUTION}"
+    assert request(port, "GET", meals, headers={"Cookie": COOKIE})[::2] == (200, b"customer")
+    assert customer.request == (meals, COOKIE, None, None, b"")
     preparation = f"/api/customer/combi-meals/{EXECUTION}/rice-preparation"
     response = request(port, "POST", preparation,
                        headers={"Cookie": COOKIE, "X-CSRF-Token": "synthetic-csrf"}, body=b"{}")

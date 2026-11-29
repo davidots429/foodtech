@@ -3,6 +3,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone
 import hashlib
+import re
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -645,6 +646,19 @@ def _display_climate_legacy(step: dict) -> dict:
     return {**step, "monitored_process_assessment": {**assessment, "recorded_status": status,
             "status": "INSUFFICIENT_DATA", "reason_codes": sorted(set(assessment.get("reason_codes") or []) |
                                                                     {"CLIMATE_SETTING_UNVERIFIED"})}}
+
+
+@router.get("")
+async def list_meals(request: Request, response: Response, limit: int = Query(20, ge=1, le=50),
+                     cursor: str | None = None) -> dict:
+    if cursor is not None and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", cursor) is None:
+        raise HTTPException(400, "식사 배치 목록 커서가 올바르지 않습니다.")
+    session, store = await _context(request)
+    page = await _store_call(store, store.list_meal_refs, session.subject, limit,
+                             f"MEAL#{cursor}" if cursor is not None else None)
+    next_cursor = page["next_cursor"]
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": page["items"], "next_cursor": next_cursor.removeprefix("MEAL#") if next_cursor else None}
 
 
 @router.get("/{meal_id}")
