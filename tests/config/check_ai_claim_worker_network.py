@@ -50,22 +50,7 @@ def verify(template, reuse_nat):
         assert resources["ClaimWorkerNatInternetRoute"]["Properties"]["GatewayId"] == {"Ref": gateway}
         assert attachment in resources["ClaimWorkerNatInternetRoute"]["DependsOn"]
 
-    group = template["Outputs"]["ClaimWorkerSecurityGroupId"]["Value"]
-    endpoints = template["Outputs"]["EndpointSecurityGroupId"]["Value"]
-    inline = resources[group["Fn::GetAtt"][0]]["Properties"]
-    assert "SecurityGroupIngress" not in inline
-    standalone = [r["Properties"] for r in select("AWS::EC2::SecurityGroupEgress").values()
-                  if r["Properties"]["GroupId"] == group]
-    assert len(standalone) == 4
-    assert all(rule["IpProtocol"] == "tcp" and rule["FromPort"] == rule["ToPort"] == 443 for rule in standalone)
-    assert [rule["CidrIp"] for rule in standalone if "CidrIp" in rule] == ["0.0.0.0/0"]
-    assert [rule["DestinationSecurityGroupId"] for rule in standalone if "DestinationSecurityGroupId" in rule] == [endpoints]
-    assert {rule["DestinationPrefixListId"]["Ref"] for rule in standalone if "DestinationPrefixListId" in rule} == {
-        "S3PrefixListId", "DynamoDbPrefixListId",
-    }
-    accepted, = [r["Properties"] for r in select("AWS::EC2::SecurityGroupIngress").values()
-                 if r["Properties"].get("SourceSecurityGroupId") == group]
-    assert accepted["GroupId"] == endpoints and accepted["FromPort"] == accepted["ToPort"] == 443
+    verify_security_group(template, public_https=True)
     for endpoint in select("AWS::EC2::VPCEndpoint").values():
         props = endpoint["Properties"]
         if props["VpcEndpointType"] == "Gateway":
@@ -75,7 +60,56 @@ def verify(template, reuse_nat):
     assert not select("AWS::ECS::Service") and not select("AWS::ECS::TaskDefinition") and not select("AWS::IAM::Role")
 
 
+def verify_security_group(template, *, public_https):
+    resources = template["Resources"]
+    group = template["Outputs"]["ClaimWorkerSecurityGroupId"]["Value"]
+    endpoints = template["Outputs"]["EndpointSecurityGroupId"]["Value"]
+    inline = resources[group["Fn::GetAtt"][0]]["Properties"]
+    assert "SecurityGroupIngress" not in inline
+    assert inline["SecurityGroupEgress"] == [{
+        "IpProtocol": "icmp", "FromPort": 252, "ToPort": 86, "CidrIp": "255.255.255.255/32",
+        "Description": "Suppress default wildcard egress",
+    }]
+    standalone = [r["Properties"] for r in resources.values()
+                  if r["Type"] == "AWS::EC2::SecurityGroupEgress" and r["Properties"]["GroupId"] == group]
+    assert len(standalone) == (4 if public_https else 3)
+    assert all(rule["IpProtocol"] == "tcp" and rule["FromPort"] == rule["ToPort"] == 443 for rule in standalone)
+    assert [rule["CidrIp"] for rule in standalone if "CidrIp" in rule] == (["0.0.0.0/0"] if public_https else [])
+    assert not any("CidrIpv6" in rule for rule in standalone)
+    assert [rule["DestinationSecurityGroupId"] for rule in standalone if "DestinationSecurityGroupId" in rule] == [endpoints]
+    assert {rule["DestinationPrefixListId"]["Ref"] for rule in standalone if "DestinationPrefixListId" in rule} == {
+        "S3PrefixListId", "DynamoDbPrefixListId",
+    }
+    accepted, = [r["Properties"] for r in resources.values() if r["Type"] == "AWS::EC2::SecurityGroupIngress"
+                 and r["Properties"].get("SourceSecurityGroupId") == group]
+    assert accepted["GroupId"] == endpoints and accepted["FromPort"] == accepted["ToPort"] == 443
+
+
+def verify_aws_only(template, *, cognito_access):
+    verify_security_group(template, public_https=False)
+    outputs = template["Outputs"]
+    subnet = outputs["ClaimWorkerSubnetId"]["Value"]
+    assert subnet == outputs["IntakeSubnetId"]["Value"]
+    values = list(template["Resources"].values())
+    route_table, = [r["Properties"]["RouteTableId"] for r in values
+                    if r["Type"] == "AWS::EC2::SubnetRouteTableAssociation" and r["Properties"]["SubnetId"] == subnet]
+    assert not any(r["Type"] == "AWS::EC2::Route" and r["Properties"]["RouteTableId"] == route_table for r in values)
+    assert not template["Resources"][subnet["Ref"]]["Properties"].get("MapPublicIpOnLaunch", False)
+    gateway_endpoints = [r["Properties"] for r in values
+                         if r["Type"] == "AWS::EC2::VPCEndpoint" and r["Properties"]["VpcEndpointType"] == "Gateway"]
+    assert len(gateway_endpoints) == 2 and all(route_table in r["RouteTableIds"] for r in gateway_endpoints)
+    assert sum(r["Type"] == "AWS::EC2::NatGateway" for r in values) == int(cognito_access)
+    assert sum(r["Type"] == "AWS::EC2::EIP" for r in values) == int(cognito_access)
+    assert sum(r["Type"] == "AWS::EC2::InternetGateway" for r in values) == int(cognito_access)
+    assert all(r["Type"] not in {"AWS::ECS::Service", "AWS::ECS::TaskDefinition", "AWS::IAM::Role"} for r in values)
+
+
 if __name__ == "__main__":
-    isolated, cognito = [json.loads(Path(path).read_text()) for path in sys.argv[1:]]
+    assert len(sys.argv) in (3, 5)
+    isolated, cognito = [json.loads(Path(path).read_text()) for path in sys.argv[1:3]]
     verify(isolated, reuse_nat=False)
     verify(cognito, reuse_nat=True)
+    if len(sys.argv) == 5:
+        aws_only_isolated, aws_only_cognito = [json.loads(Path(path).read_text()) for path in sys.argv[3:]]
+        verify_aws_only(aws_only_isolated, cognito_access=False)
+        verify_aws_only(aws_only_cognito, cognito_access=True)
