@@ -597,6 +597,8 @@ async def me(surface: str, request: Request) -> Response:
     if surface == "customer" and hasattr(request.app.state, "customer_local_chat"):
         capabilities["local_chat_enabled"] = request.app.state.customer_local_chat is not None
         capabilities["cooking_chat_enabled"] = False
+    if surface == "admin" and getattr(request.app.state, "admin_model_trial_store", None) is not None:
+        capabilities["model_trial_enabled"] = True
     response = JSONResponse({"email": session.email, "surface": session.surface, "csrf": session.csrf,
             "tier": tier, "refresh_available": bool(session.refresh_ciphertext),
             "expires_in": max(0, int((session.access_expires or session.expires) - time.time())), **capabilities})

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { loadSession, useSessionRefresh } from "./useSessionRefresh";
 import { TierReview } from "./TierReview";
+import { ModelTrial } from "./ModelTrial";
 import "./style.css";
 
-type Session = { email: string | null; surface: "admin"; csrf: string; refresh_available: boolean; expires_in: number };
+type Session = { email: string | null; surface: "admin"; csrf: string; refresh_available: boolean; expires_in: number;
+  model_trial_enabled?: boolean };
 
 function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -97,6 +99,7 @@ function App() {
     {loading ? <p>로그인 상태를 확인하는 중입니다.</p> : session ? <section>
       <h2>관리자 인증됨</h2><p>{session.email ?? "관리자"}</p>
       <button disabled={signingOut} onClick={logout}>로그아웃</button><TierReview key={session.csrf} csrf={session.csrf} onSessionEnded={endSession} />
+      {session.model_trial_enabled && <ModelTrial key={`model-trial-${session.csrf}`} csrf={session.csrf} onSessionEnded={endSession} />}
     </section> : <section><h2>관리자 로그인</h2><p>관리자 권한은 공개 가입으로 부여되지 않습니다.</p>
       <form onSubmit={authenticate}>
         {challenge ? <><label htmlFor="totp">인증 앱의 6자리 코드</label><input id="totp" value={code} onChange={e => setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={6} required /></>

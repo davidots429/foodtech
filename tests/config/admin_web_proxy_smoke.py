@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "FOODTECH_ADMIN_API_UPSTREAM"
 COOKIE = "ft_session=synthetic; Path=/api; Secure; HttpOnly; SameSite=Lax"
 DECISION = "/api/admin/tier-requests/subject-fixture/6b5426e9-2d83-4925-8e3c-a1c70d92dc9b/decision"
+MODEL_TRIAL = "/api/admin/model-reviews/trial"
 ROUTES = (
     ("POST", "/api/auth/admin/password"),
     ("POST", "/api/auth/admin/totp"),
@@ -23,6 +24,7 @@ ROUTES = (
     ("GET", "/api/admin/session/refresh-context"),
     ("POST", "/api/admin/session/refresh"),
     ("POST", "/api/admin/logout"),
+    ("POST", MODEL_TRIAL),
     ("GET", "/api/admin/tier-requests/pending"),
     ("POST", DECISION),
 )
@@ -106,6 +108,7 @@ def verify(port, upstream):
 
     headers = {"Cookie": "ft_session=synthetic", "Origin": "https://admin.example.test",
                "X-CSRF-Token": "fixture", "Content-Type": "application/json",
+               "Idempotency-Key": "4bea0b64-ea50-44ab-9a2b-2dbf6a7a3f04",
                **dict.fromkeys(FORWARDED, "192.0.2.44")}
     for method, path in ROUTES:
         body = b"{}" if method == "POST" else None
@@ -114,7 +117,7 @@ def verify(port, upstream):
         assert response_headers["Cache-Control"] == "no-store" and response_headers["Set-Cookie"] == COOKIE
         forwarded_method, forwarded_path, forwarded_headers, forwarded_body = upstream.requests[-1]
         assert (forwarded_method, forwarded_path, forwarded_body) == (method, path, body or b"")
-        assert all(forwarded_headers[name] == headers[name] for name in ("Cookie", "Origin", "X-CSRF-Token"))
+        assert all(forwarded_headers[name] == headers[name] for name in ("Cookie", "Origin", "X-CSRF-Token", "Idempotency-Key"))
         assert all(forwarded_headers[name] is None for name in FORWARDED)
     assert len(upstream.requests) == len(ROUTES)
 
@@ -128,6 +131,8 @@ def verify(port, upstream):
         ("GET", "/api/customer/%2e%2e/admin/me"), ("GET", "/api/admin/me?x=1"),
         ("POST", DECISION.replace("subject-fixture", "%73ubject-fixture")),
         ("POST", DECISION.replace("6b5426e9", "not-uuid")),
+        ("GET", MODEL_TRIAL), ("POST", MODEL_TRIAL + "?x=1"), ("POST", MODEL_TRIAL + "/"),
+        ("POST", MODEL_TRIAL.replace("trial", "%74rial")), ("POST", MODEL_TRIAL.replace("trial", "approval")),
     ):
         assert request(port, method, path)[0] == 404, (method, path)
     assert request(port, "POST", "/api/auth/admin/password", headers={"Content-Length": "16385"})[0] == 413
@@ -159,7 +164,7 @@ def main():
     with backend() as server, proxy(options, f"127.0.0.1:{server.server_port}") as (port, process):
         wait_for_ready(port, process)
         verify(port, server)
-    print("Admin proxy verified: static UI, eight routes, session/CSRF forwarding, body limit and route isolation")
+    print(f"Admin proxy verified: static UI, {len(ROUTES)} routes, session/CSRF forwarding, body limit and route isolation")
 
 
 if __name__ == "__main__":

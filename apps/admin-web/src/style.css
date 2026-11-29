@@ -8,6 +8,6 @@ section { background: white; border: 1px solid #dce2ee; border-radius: 14px; pad
 .error { color: #a32929; }
 form { display: grid; gap: 10px; max-width: 360px; }
 label { font-weight: 600; }
-input { border: 1px solid #aab7cc; border-radius: 8px; padding: 10px 12px; font: inherit; }
+input, select { border: 1px solid #aab7cc; border-radius: 8px; padding: 10px 12px; font: inherit; }
 form button { justify-self: start; margin-top: 8px; }
 button:disabled { opacity: .6; cursor: wait; }
