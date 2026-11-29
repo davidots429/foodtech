@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -20,15 +21,85 @@ CONTEXT = {
 }
 
 
-def synth(output, changes):
-    context = {**CONTEXT, **changes}
+def synth(output, changes, *, stack="FoodtechAiServiceTasks-dev", baseline=CONTEXT):
+    context = {**baseline, **changes}
     command = [str(ROOT / 'node_modules/.bin/cdk'), '--app', 'node --import tsx bin/app.ts',
-               'synth', 'FoodtechAiServiceTasks-dev', '--strict', '--no-lookups', '--output', str(output)]
+               'synth', stack, '--strict', '--no-lookups', '--output', str(output)]
     for key, value in context.items():
         if value is not None:
             command.extend(['-c', f'{key}={value}'])
     return subprocess.run(command, cwd=ROOT / 'infra/cdk', capture_output=True, text=True,
                           env={**os.environ, 'CDK_DEFAULT_ACCOUNT': '123456789012'}, timeout=90)
+
+
+def task_policy(template, role_arn):
+    role, _ = role_arn['Fn::GetAtt']
+    policy, = [resource['Properties']['PolicyDocument']['Statement'] for resource in template['Resources'].values()
+               if resource['Type'] == 'AWS::IAM::Policy' and {'Ref': role} in resource['Properties']['Roles']]
+    return policy
+
+
+def check_standalone_intake(output, previous_environment, previous_policy):
+    stack = 'FoodtechAiClaimIntakeTask-dev'
+    result = synth(output, {'provisionAiClaimIntakeTask': 'true'}, stack=stack, baseline={})
+    assert result.returncode == 0, result.stderr
+    assert {path.name for path in output.glob('*.template.json')} == {'FoodtechAuthSessions-dev.template.json', f'{stack}.template.json'}
+    template = json.loads((output / f'{stack}.template.json').read_text())
+    resources = list(template['Resources'].values())
+    assert sorted(item['Type'] for item in resources if item['Type'] != 'AWS::CDK::Metadata') == [
+        'AWS::ECS::TaskDefinition', 'AWS::IAM::Policy', 'AWS::IAM::Policy', 'AWS::IAM::Role',
+        'AWS::IAM::Role', 'AWS::Logs::LogGroup',
+    ]
+    definition, = [item['Properties'] for item in resources if item['Type'] == 'AWS::ECS::TaskDefinition']
+    assert definition['Family'] == 'foodtech-ai-claim-intake-dev'
+    assert definition['NetworkMode'] == 'awsvpc' and definition['RequiresCompatibilities'] == ['FARGATE']
+    assert definition['TaskRoleArn'] != definition['ExecutionRoleArn']
+    app, = definition['ContainerDefinitions']
+    assert app['Image'] == {'Ref': 'IntakeImageUri'}
+    assert app['User'] == '10001:10001' and app['ReadonlyRootFilesystem'] and not app['Privileged']
+    assert app['LinuxParameters'] == {'Capabilities': {'Drop': ['ALL']}}
+    assert app['PortMappings'] == [{'ContainerPort': 8443, 'Protocol': 'tcp'}]
+    assert app['MountPoints'] == [{'SourceVolume': 'tls', 'ContainerPath': '/run/foodtech-tls', 'ReadOnly': False}]
+    assert {item['Name']: item['Value'] for item in app['Environment']} == {
+        **previous_environment, 'TMPDIR': '/run/foodtech-tls', 'PYTHONDONTWRITEBYTECODE': '1',
+    }
+    assert task_policy(template, definition['TaskRoleArn']) == previous_policy
+    tls_secret, tls_version, tls_key = ({'Ref': name} for name in (
+        'IntakeTlsBundleArn', 'IntakeTlsVersion', 'IntakeTlsKeyArn'))
+    assert app['Secrets'] == [
+        {'Name': name, 'ValueFrom': {'Fn::Join': ['', [tls_secret, f':{field}::', tls_version]]}}
+        for name, field in {
+            'FOODTECH_TLS_SERVER_CERT_PEM': 'server_cert_pem',
+            'FOODTECH_TLS_SERVER_KEY_PEM': 'server_key_pem',
+            'FOODTECH_TLS_BUSINESS_CA_PEM': 'business_ca_pem',
+        }.items()
+    ]
+    actions = {action: statement for statement in task_policy(template, definition['ExecutionRoleArn'])
+               for action in (statement['Action'] if isinstance(statement['Action'], list) else [statement['Action']])}
+    assert set(actions) == {
+        'kms:Decrypt', 'secretsmanager:GetSecretValue', 'ecr:GetAuthorizationToken', 'ecr:BatchGetImage',
+        'ecr:BatchCheckLayerAvailability', 'ecr:GetDownloadUrlForLayer', 'logs:CreateLogStream', 'logs:PutLogEvents',
+    }
+    assert actions['secretsmanager:GetSecretValue']['Resource'] == tls_secret
+    assert actions['kms:Decrypt']['Resource'] == tls_key
+    assert actions['kms:Decrypt']['Condition']['StringEquals'] == {
+        'aws:RequestedRegion': 'ap-southeast-2', 'kms:ViaService': 'secretsmanager.ap-southeast-2.amazonaws.com',
+        'kms:EncryptionContext:SecretARN': tls_secret,
+    }
+    assert actions['logs:PutLogEvents']['Resource'].endswith('/foodtech/dev/aiclaimintake:log-stream:app/App/*')
+    patterns = template['Parameters']
+    image = '123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/ai-gateway'
+    for name, accepted, rejected in (
+        ('IntakeImageUri', f'{image}@sha256:' + 'a' * 64, image + ':latest'),
+        ('IntakeTlsVersion', '11111111-1111-4111-8111-111111111111', 'AWSCURRENT'),
+        ('IntakeTlsBundleArn',
+         'arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:foodtech/ai-claim-intake-dev/tls-cccccc',
+         'arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:foodtech/ai-claim-business-api-dev/tls-cccccc'),
+    ):
+        assert 'Default' not in patterns[name]
+        assert re.fullmatch(patterns[name]['AllowedPattern'], accepted)
+        assert not re.fullmatch(patterns[name]['AllowedPattern'], rejected)
+    assert len(template['Rules']['SeparateIntakeTlsKey']['Assertions']) == 2
 
 
 def check_claim_intake(output):
@@ -67,9 +138,7 @@ def check_claim_intake(output):
     assert decryption['Resource'] == kms
     assert decryption['Condition']['StringEquals'] == {
         'kms:ViaService': 'secretsmanager.ap-southeast-2.amazonaws.com', 'kms:EncryptionContext:SecretARN': secret}
-    role_id, _ = intake['TaskRoleArn']['Fn::GetAtt']
-    policy, = [r['Properties']['PolicyDocument']['Statement'] for r in template['Resources'].values()
-               if r['Type'] == 'AWS::IAM::Policy' and {'Ref': role_id} in r['Properties']['Roles']]
+    policy = task_policy(template, intake['TaskRoleArn'])
     actions = {action for item in policy for action in (
         item['Action'] if isinstance(item['Action'], list) else [item['Action']])}
     assert actions == {'sqs:SendMessage', 'kms:GenerateMac', 'kms:GenerateDataKey', 'dynamodb:GetItem',
@@ -80,6 +149,7 @@ def check_claim_intake(output):
     assert result.returncode != 0 and 'separate TLS material' in result.stderr
     result = synth(output / 'unversioned-intake', {**changes, 'claimIntakeTlsVersion': 'AWSCURRENT'})
     assert result.returncode != 0 and 'exact version' in result.stderr
+    check_standalone_intake(output / 'standalone', values, policy)
 
 
 def main():

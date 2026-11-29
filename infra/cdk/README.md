@@ -555,6 +555,10 @@ Capsule의 가명 digest만으로는 모든 UUID 소유권이 증명되지 않�
 
 ### 외부 AI 비동기 접수의 프라이빗 연결
 
+`provisionAiClaimIntakeTask=true`를 단독 지정하면 `FoodtechAiClaimIntakeTask-dev`를 합성한다. `IntakeImageUri`에 검토한 Gateway 이미지 digest를, `IntakeTlsBundleArn`, `IntakeTlsKeyArn`, `IntakeTlsVersion`에 전용 서버 번들의 ARN·키·버전을 지정한다. Claim Queue의 봉투·가명 키 및 정책 매개변수는 접수 역할의 입력으로 사용한다. 접수 역할의 권한은 기존과 같고, 별도 실행 역할이 이미지·로그·서버 번들을 처리한다. 컨테이너는 읽기 전용 루트와 임시 TLS 볼륨으로 시작한다. 등록된 Task ARN을 접수 서비스에 연결한다.
+
+`provisionAiServiceTasks=true`와 함께 지정하는 기존 구성도 지원한다. 두 구성은 같은 Task family와 로그 그룹을 사용하므로 한 환경에서는 하나를 선택한다.
+
 `provisionAiClaimIntakeNetwork=true`는 개발용 `FoodtechAiClaimIntakeNetwork-dev`를 선택한다. 이미 준비한 VPC·프라이빗 서브넷·ECS 클러스터, 업무 API 전용 보안 그룹, AWS 인터페이스 엔드포인트 보안 그룹과 S3·DynamoDB Prefix List를 매개변수로 받는다. 서브넷과 VPC 일치, 서로 다른 그룹과 Prefix List를 검사한다. 기존 엔드포인트는 ECR API/DKR·Logs·Secrets Manager·KMS·SQS를 지원하고, 지정 서브넷의 라우팅에는 S3·DynamoDB Gateway Endpoint가 필요하다. 적용 전에 DNS 설정, 엔드포인트 정책의 정확한 자원, 그룹의 VPC 소속과 실제 라우팅을 대조한다.
 
 Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS 연결은 지정 인터페이스 엔드포인트와 두 Prefix List의 TCP 443으로 제한한다. Cloud Map이 `https://intake.ai-claim.foodtech.internal:8443`에 사설 주소를 등록한다. 서버 인증서 SAN은 `intake.ai-claim.foodtech.internal`이며, 업무 API는 전용 클라이언트 인증서와 서버 leaf를 사용한다. 연결 주소는 `IntakeOrigin` 출력에서 설정한다.
@@ -567,7 +571,7 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 기반 스택에는 NAT, 인터넷 게이트웨이, 실행할 Task가 없다. 이 VPC는 AWS 내부 접수와 만료 정리 시험에 사용한다. Cognito 관리 로그인과 외부 AI 공급자 호출처럼 공용 HTTPS가 필요한 단계는 별도 검토된 경로가 있어야 한다. 인터페이스 엔드포인트 사용료는 서비스 실행 수와 별도로 발생할 수 있으므로 실제 적용·정리 기간을 별도로 검토한다.
 
 
-`provisionAiClaimIntakeTls=true`는 접수 서버와 업무 API 클라이언트에 전용 KMS 키와 빈 Secret을 각각 정의한다. `infra/scripts/ai_claim_intake_tls_material.py`의 `generate()`는 일치하는 두 번들을 메모리에서 생성한다. 만료는 발급 시점부터 3시간이며 CA 비밀키는 반환하지 않는다. 서버 Task는 `claimIntakeTlsSecretArn`, `claimIntakeTlsKeyArn`, `claimIntakeTlsVersion`에 지정된 Secret·키·정확한 버전에서만 TLS 필드를 주입한다. 업무 API에는 클라이언트 인증서·개인 키와 서버 leaf 번들을 전달한다. Secret 값 등록, 실제 Task 실행과 초기 TLS 버전의 대조는 개발 시험에서 별도로 수행한다.
+`provisionAiClaimIntakeTls=true`는 접수 서버와 업무 API 클라이언트에 전용 KMS 키와 빈 Secret을 각각 정의한다. `infra/scripts/ai_claim_intake_tls_material.py`의 `generate()`는 일치하는 두 번들을 메모리에서 생성한다. 만료는 발급 시점부터 3시간이며 CA 비밀키는 반환하지 않는다. 기존 결합 Task에는 `claimIntakeTlsSecretArn`, `claimIntakeTlsKeyArn`, `claimIntakeTlsVersion`으로 같은 번들의 ARN·키·버전을 지정한다. 업무 API에는 클라이언트 인증서·개인 키와 서버 leaf 번들을 전달한다. Secret 값 등록, 실제 Task 실행과 초기 TLS 버전의 대조는 개발 시험에서 별도로 수행한다.
 
 
 `infra/scripts/ai_claim_intake_tls_initialize.py --reviewed-plan <파일>`은 지정 개발 계정, 보호된 스택 템플릿 해시, 두 Secret과 각각의 KMS 키를 메타데이터로 대조한다. 계획에는 `request_id`, `template_sha256`, `stores`가 필요하다. `stores`의 `intake`와 `business-api` 항목에는 각 Secret `arn`과 KMS `key`를 지정한다. `--apply`는 검토된 요청에서만 사용한다. 이미 같은 요청으로 등록된 두 버전은 다시 대조하고, 통신 실패 시 실행이 살아 있는 동안 같은 UUID와 동일한 메모리 내 번들로만 재시도한다. 두 저장소에 쓰는 작업은 원자적이지 않으므로 단일 운영자가 순차 실행한다. 프로세스가 종료된 뒤 한쪽만 등록된 상태를 만나면 남은 번들을 재발급하지 않고 별도 복구 검토로 남긴다.
