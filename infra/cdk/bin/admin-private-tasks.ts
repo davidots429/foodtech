@@ -7,7 +7,10 @@ import { claimNamespaceName } from "./ai-claim-intake-network.js";
 import { adminApiRepository, adminAuthTable, adminDynamoPermissions, adminExecutionPermissions, adminPort,
   adminRefreshPermissions, adminTierTable, adminWebRepository } from "./admin-private-permissions.js";
 
-export const adminApiUpstream = `admin-api.${claimNamespaceName}:${adminPort}`;
+export const adminApiDnsLabel = "admin-api";
+export const adminApiTaskFamily = "foodtech-admin-business-api-dev";
+export const adminWebTaskFamily = "foodtech-admin-web-dev";
+export const adminApiUpstream = `${adminApiDnsLabel}.${claimNamespaceName}:${adminPort}`;
 
 export class AdminPrivateTasksStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
@@ -68,7 +71,7 @@ export class AdminPrivateTasksStack extends Stack {
       const execution = new iam.Role(this, `Admin${kind}ExecutionRole`, { assumedBy: taskPrincipal() });
       for (const { actions, resource } of [token, pull, streams]) allow(execution, actions, resource);
       const task = new ecs.CfnTaskDefinition(this, `Admin${kind}Task`, {
-        family: name === "bff" ? "foodtech-admin-business-api-dev" : "foodtech-admin-web-dev",
+        family: name === "bff" ? adminApiTaskFamily : adminWebTaskFamily,
         requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc",
         runtimePlatform: { operatingSystemFamily: "LINUX", cpuArchitecture: "X86_64" },
         executionRoleArn: execution.roleArn, cpu: "256", memory: "512",
