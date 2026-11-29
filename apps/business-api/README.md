@@ -610,6 +610,12 @@ Capsule 사용자 키 META에는 tenant 범위의 목적·기간·HMAC 키 버�
 
 `tests/live/principal_enrollment_dynamodb_check.py`는 실제 운영 제어 항목 대신 별도 합성 키를 사용한다. 개발 DynamoDB에서 초기화, 완료 전 최종 제거 거부, 완료를 모사한 기록 아래 제어 세대 증가와 이전 계정 제거의 원자성, 오래된 초기화 거부, 새 주체의 초기화 및 실제 조리 저장소의 보호된 쓰기를 확인했다. Cognito는 임의 시험 주체의 부재만 조회했으며 사용자 생성·수정·삭제나 이메일 재가입을 수행하지 않았다. 합성 제어·계정·Registry·업무 시험 항목은 삭제하고 부재를 확인했다. 실제 고객 가입·재가입, 전체 삭제 완료와 배포 역할 검증은 별도다.
 
+### 일반 탈퇴 요청 기한 조회
+
+`WithdrawalDispatcher.discover_due_page(state=..., limit=..., cursor=...)`는 `WithdrawalDue` 인덱스에서 `PENDING` 또는 `DELETING` 한 상태의 기한 도래 후보를 최대 100건 조회한다. 상태와 최초 조회 시각을 커서에 고정한다. 결과에는 처리 후보만 포함하며, 작업자는 `step`의 원본 항목 강한 읽기와 조건부 갱신으로 현재 상태를 재검증한다. 페이지나 커서는 내부 작업자 메모리에서만 다룬다.
+
+전용 고객 Core에서 새 탈퇴를 요청하면 원본 상태와 인덱스 키를 함께 기록한다. 취소하거나 잠금을 확정하면 인덱스 키를 제거한다. 인덱스에 오른 만료 요청은 잠금을 확정할 때까지 `DELETING` 상태에서 조회할 수 있다. 기존 `PENDING`·`DELETING` 항목 중 `withdrawal_dispatch_state`가 없는 항목은 조회되지 않으므로 전환 전에 별도 검토를 거친 조건부 백필이 필요하다. 기존 취소 상태와 합성 시험은 인덱스에 올리지 않는다. 이 메서드는 자동 작업을 시작하거나 기존 호출을 대신하지 않는다.
+
 ### 합성 요청 한 건의 만료·잠금 시험
 
 `python -m foodtech_business_api.withdrawal_expiry_worker`는 Sydney 개발 계정의 전용 ECS Fargate 역할에서만 실행된다. `FOODTECH_STAGE=dev`와 `FOODTECH_WITHDRAWAL_EXPIRY_` 접두사의 `ENABLED=true`, `ROLE_ARN`, `ROLE_ID`, `SUBJECT`, `REQUEST_ID`, `VAULT_ID`, `CAPSULE_LOCATOR`, `LOCATOR_KEY_ARN`을 명시한다. 역할 ID는 배포한 역할의 실제 IAM ID이며 키 ARN은 개발 Privacy Storage의 `DeletionLocatorKeyArn`을 사용한다. 대상 USER 항목의 `withdrawal_expiry_trial_id`는 요청 ID와 같아야 한다.

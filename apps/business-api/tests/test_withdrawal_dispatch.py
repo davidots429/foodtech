@@ -2,15 +2,20 @@ import copy
 import time
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import boto3
 from botocore.exceptions import ReadTimeoutError
+from botocore.stub import ANY, Stubber
 
 from foodtech_business_api.account_withdrawal import withdrawal_change
 from foodtech_business_api.guarded_deletion import VaultSnapshot
-from foodtech_business_api.withdrawal_dispatch import WithdrawalDispatcher, WithdrawalScanCursor
+from foodtech_business_api.withdrawal_dispatch import (
+    WithdrawalDispatcher, WithdrawalDueCandidate, WithdrawalScanCursor,
+)
 
 
 class WithdrawalDispatchTests(unittest.TestCase):
@@ -130,6 +135,61 @@ class WithdrawalDispatchTests(unittest.TestCase):
         self.record = None
         self.assertEqual(self.worker.step(subject=self.subject, request_id=self.request), {'state': 'STALE'})
         self.assertEqual(self.calls, [])
+
+    def test_due_query_projects_candidate_and_revalidates_on_primary_table(self):
+        resource = boto3.resource('dynamodb', region_name='ap-southeast-2',
+                                  aws_access_key_id='synthetic', aws_secret_access_key='synthetic')
+        table = resource.Table('auth')
+        self.worker.auth_table = table
+        self.record['withdrawal_status'] = 'CANCELED'
+        pk = f'USER#{self.subject}'
+        with Stubber(resource.meta.client) as stub:
+            stub.add_response('query', {
+                'Items': [{'pk': {'S': pk}, 'withdrawal_request_id': {'S': self.request}},
+                          {'pk': {'S': 'SESSION#synthetic'}, 'withdrawal_request_id': {'S': self.request}}],
+                'LastEvaluatedKey': {'pk': {'S': pk}, 'withdrawal_dispatch_state': {'S': 'PENDING'},
+                                     'withdrawal_deadline': {'N': str(self.now - 2)}},
+            }, {'TableName': 'auth', 'IndexName': 'WithdrawalDue', 'Limit': 2, 'ScanIndexForward': True,
+                'Select': 'SPECIFIC_ATTRIBUTES', 'ProjectionExpression': 'pk, withdrawal_request_id',
+                'KeyConditionExpression': ANY})
+            page = self.worker.discover_due_page(state='PENDING', limit=2)
+            stub.assert_no_pending_responses()
+        self.assertEqual(page['candidates'], [WithdrawalDueCandidate(self.subject, self.request)])
+        self.assertEqual(page['blocked'], 1)
+        self.assertNotIn(self.subject, repr(page))
+        self.assertNotIn(self.request, repr(page))
+        self.assertFalse(self.calls)
+        self.assertFalse(self.scans)
+        self.worker.auth_table = self.table
+        match, = page['candidates']
+        self.assertEqual(self.worker.step(subject=match.subject, request_id=match.request_id), {'state': 'STALE'})
+        self.assertFalse(self.calls)
+
+    def test_empty_due_page_preserves_scoped_cursor_and_original_cutoff(self):
+        cutoff = self.now
+        key = {'pk': 'USER#opaque-subject', 'withdrawal_dispatch_state': 'DELETING',
+               'withdrawal_deadline': Decimal(self.now - 1)}
+        self.table.query = Mock(side_effect=({'Items': [], 'LastEvaluatedKey': key}, {'Items': []}))
+        page = self.worker.discover_due_page(state='DELETING')
+        self.assertEqual(page['candidates'], [])
+        self.assertEqual(page['blocked'], 0)
+        cursor = page['next_cursor']
+        self.assertNotIn('opaque-subject', repr(cursor))
+        with self.assertRaises(ValueError):
+            self.worker.discover_due_page(state='PENDING', cursor=cursor)
+        with self.assertRaises(ValueError):
+            self.worker.discover_due_page(state='DELETING', cursor=replace(cursor, table_name='other'))
+        with self.assertRaises(ValueError):
+            self.worker.discover_due_page(state='DELETING', cursor=replace(cursor, key={'pk': 'foreign'}))
+        self.now += 30
+        page = self.worker.discover_due_page(state='DELETING', cursor=cursor)
+        self.assertEqual(page, {'candidates': [], 'blocked': 0, 'next_cursor': None})
+        query = self.table.query.call_args.kwargs
+        _, deadline = query['KeyConditionExpression'].get_expression()['values']
+        self.assertEqual(deadline.get_expression()['values'][1], cutoff)
+        self.assertEqual(query['ExclusiveStartKey'], key)
+        self.assertNotIn('ConsistentRead', query)
+        self.assertEqual(self.table.query.call_count, 2)
 
     def test_empty_scan_page_does_not_discard_sensitive_continuation(self):
         token = 'SESSION#synthetic-session-marker'

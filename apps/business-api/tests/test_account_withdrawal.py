@@ -7,8 +7,10 @@ from uuid import uuid4
 import boto3
 from botocore.stub import ANY, Stubber
 
+from foodtech_business_api.auth_store import MemoryStore
+
 from foodtech_business_api.account_withdrawal import (
-    GRACE_SECONDS, DynamoWithdrawalStore, WithdrawalConflict, withdrawal_change,
+    DISPATCH_STATE, GRACE_SECONDS, DynamoWithdrawalStore, WithdrawalConflict, withdrawal_change,
 )
 
 
@@ -140,7 +142,7 @@ class WithdrawalTests(unittest.TestCase):
             store.transition(**args, action='cancel', expected_epoch=5)
         table.update_item.assert_not_called()
 
-        table.get_item.return_value = {'Item': self.pending()}
+        table.get_item.return_value = {'Item': {**self.pending(), DISPATCH_STATE: 'PENDING'}}
         canceled = store.transition(**args, action='cancel', expected_epoch=5)
         write = table.update_item.call_args.kwargs
         self.assertEqual(write['ReturnValues'], 'NONE')
@@ -149,6 +151,9 @@ class WithdrawalTests(unittest.TestCase):
         self.assertNotIn('deletion_lock_request', write['ConditionExpression'])
         self.assertNotIn('deletion_lock_request', write['ExpressionAttributeNames'].values())
         self.assertEqual((canceled['epoch'], canceled['withdrawal_status']), (6, 'CANCELED'))
+        self.assertNotIn(DISPATCH_STATE, canceled)
+        self.assertEqual(write['ExpressionAttributeNames']['#dispatch'], DISPATCH_STATE)
+        self.assertIn(' REMOVE #dispatch', write['UpdateExpression'])
         self.assertIs(canceled['admin_blocked'], True)
 
     def test_customer_request_returns_deadline_and_never_requests_unrelated_attributes(self):
@@ -159,8 +164,11 @@ class WithdrawalTests(unittest.TestCase):
                                    now=self.now, action='request', expected_epoch=4)
         self.assertEqual(pending['withdrawal_deadline'], self.now + GRACE_SECONDS)
         self.assertEqual(pending['epoch'], 5)
+        self.assertEqual(pending[DISPATCH_STATE], 'PENDING')
         request = table.update_item.call_args.kwargs
         self.assertEqual(request['ReturnValues'], 'NONE')
+        self.assertIn(DISPATCH_STATE, request['ExpressionAttributeNames'].values())
+        self.assertNotIn('withdrawal_expiry_trial_id', request['ExpressionAttributeNames'].values())
         self.assertNotIn('admin_blocked', request['ExpressionAttributeNames'].values())
         self.assertEqual(table.get_item.call_args.kwargs, {'Key': {'pk': self.active['pk']}, 'ConsistentRead': True})
 
@@ -207,6 +215,58 @@ class WithdrawalTests(unittest.TestCase):
         self.assertIn('#trial_vault = :trial_vault', write['ConditionExpression'])
         self.assertEqual(write['ExpressionAttributeValues'][':trial'], self.request)
         self.assertEqual(write['ExpressionAttributeValues'][':trial_vault'], vault_id)
+        self.assertNotIn(DISPATCH_STATE, write['ExpressionAttributeNames'].values())
+        self.assertNotIn(DISPATCH_STATE, updated)
+
+    def test_unscoped_legacy_writers_do_not_create_an_index_marker(self):
+        table = Mock()
+        store = DynamoWithdrawalStore(table=table)
+        args = dict(subject=self.subject, request_id=self.request, now=self.now)
+        table.get_item.return_value = {'Item': {**self.active, 'synthetic_withdrawal_test': True}}
+        table.update_item.return_value = {'Attributes': {}}
+        self.assertIsNotNone(store.transition(**args, action='request'))
+        write = table.update_item.call_args.kwargs
+        self.assertEqual(write['ReturnValues'], 'ALL_NEW')
+        self.assertNotIn(DISPATCH_STATE, write['ExpressionAttributeNames'].values())
+
+        pending = self.pending()
+        args['now'] = pending['withdrawal_deadline']
+        table.get_item.return_value = {'Item': pending}
+        store.transition(**args, action='expire')
+        self.assertNotIn(DISPATCH_STATE, table.update_item.call_args.kwargs['ExpressionAttributeNames'].values())
+
+        table.get_item.return_value = {'Item': {**pending, DISPATCH_STATE: 'PENDING'}}
+        result = store.transition(**args, action='expire')
+        write = table.update_item.call_args.kwargs
+        self.assertEqual(write['ReturnValues'], 'NONE')
+        self.assertEqual(result[DISPATCH_STATE], 'DELETING')
+        marker, = [name for name, field in write['ExpressionAttributeNames'].items() if field == DISPATCH_STATE]
+        marker_token = ':new' + marker.removeprefix('#new')
+        self.assertEqual(write['ExpressionAttributeValues'][marker_token], 'DELETING')
+
+    def test_customer_and_memory_fixture_rejection_and_new_request_after_legacy_cancel(self):
+        table = Mock()
+        dynamo = DynamoWithdrawalStore(table=table, customer_scope=True)
+        memory = MemoryStore()
+        args = dict(subject=self.subject, request_id=self.request, now=self.now,
+                    action='request', expected_epoch=self.active['epoch'])
+        for marker in ('withdrawal_expiry_trial_id', 'synthetic_withdrawal_test'):
+            principal = {**self.active, marker: self.request}
+            table.get_item.return_value = {'Item': principal}
+            memory.principals[self.subject] = principal
+            with self.assertRaises(WithdrawalConflict):
+                dynamo.transition(**args)
+            with self.assertRaises(WithdrawalConflict):
+                memory.withdrawal_transition(**args)
+        table.update_item.assert_not_called()
+
+        principal = {**self.active, 'withdrawal_status': 'CANCELED', 'withdrawal_request_id': str(uuid4())}
+        table.get_item.return_value = {'Item': principal}
+        memory.principals[self.subject] = principal
+        self.assertEqual(dynamo.transition(**args)[DISPATCH_STATE], 'PENDING')
+        self.assertEqual(memory.withdrawal_transition(**args)[DISPATCH_STATE], 'PENDING')
+        canceled = memory.withdrawal_transition(**{**args, 'action': 'cancel', 'expected_epoch': 5})
+        self.assertNotIn(DISPATCH_STATE, canceled)
 
 
 if __name__ == '__main__':

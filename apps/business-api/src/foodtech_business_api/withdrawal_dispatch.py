@@ -2,17 +2,17 @@
 
 Use a separately authorized worker identity, never a customer or web API role.
 Successful locking does not prove writer quiescence or deletion completion.
-Restarting a scan is safe; account transitions and locks are conditional.
+Discovery can be restarted because account transitions and locks are conditional.
 """
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .account_withdrawal import (DynamoWithdrawalStore, SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict,
+from .account_withdrawal import (DISPATCH_STATE, DynamoWithdrawalStore, SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict,
                                  _integer, _identity)
 from .identity_vault import IdentityVaultConflict
 
@@ -23,6 +23,38 @@ class WithdrawalScanCursor:
     # trusted memory only; never log, serialize, return through HTTP, or persist.
     table_name: str = field(repr=False)
     key: dict = field(repr=False)
+
+
+DUE_INDEX = "WithdrawalDue"
+DUE_STATES = ("PENDING", "DELETING")
+
+
+@dataclass(frozen=True)
+class WithdrawalDueCursor:
+    # The query continuation contains an authentication subject. Keep it in memory.
+    table_name: str = field(repr=False)
+    state: str = field(repr=False)
+    cutoff: int = field(repr=False)
+    key: dict = field(repr=False)
+
+
+@dataclass(frozen=True)
+class WithdrawalDueCandidate:
+    subject: str = field(repr=False)
+    request_id: str = field(repr=False)
+
+
+def _due_continuation(key, state, cutoff):
+    try:
+        if not isinstance(key, dict) or set(key) != {'pk', DISPATCH_STATE, 'withdrawal_deadline'}:
+            raise ValueError
+        pk = key['pk']
+        if key[DISPATCH_STATE] != state or not isinstance(pk, str) or not 1 <= len(pk) <= 2048 or \
+                _integer(key['withdrawal_deadline'], 1) > cutoff:
+            raise ValueError
+        return dict(key)
+    except (ValueError, WithdrawalConflict):
+        raise ValueError('invalid withdrawal due continuation') from None
 
 
 class WithdrawalDispatcher:
@@ -81,6 +113,42 @@ class WithdrawalDispatcher:
             for buffer in (internal_id, locator):
                 buffer[:] = b'\x00' * len(buffer)
         return {'state': 'LOCKED'}
+
+    def discover_due_page(self, *, state, limit=20, cursor=None):
+        """Read one eventually consistent candidate page for one withdrawal state.
+
+        The caller must use step() to revalidate each candidate before mutation.
+        Continuations pin the original deadline cutoff and are internal only.
+        """
+        if state not in DUE_STATES or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError('invalid withdrawal due query')
+        cutoff = _integer(int(self.clock()), 1)
+        args = {'IndexName': DUE_INDEX, 'Limit': limit, 'ScanIndexForward': True,
+                'Select': 'SPECIFIC_ATTRIBUTES', 'ProjectionExpression': 'pk, withdrawal_request_id'}
+        if cursor is not None:
+            if not isinstance(cursor, WithdrawalDueCursor) or cursor.table_name != self.auth_table.name or \
+                    cursor.state != state or type(cursor.cutoff) is not int or not 1 <= cursor.cutoff <= cutoff:
+                raise ValueError('invalid withdrawal due continuation')
+            cutoff = cursor.cutoff
+            args['ExclusiveStartKey'] = _due_continuation(cursor.key, state, cutoff)
+        args['KeyConditionExpression'] = Key(DISPATCH_STATE).eq(state) & Key('withdrawal_deadline').lte(cutoff)
+        page = self.auth_table.query(**args)
+
+        candidates, blocked = [], 0
+        for item in page.get('Items', []):
+            try:
+                pk, request_id = item['pk'], item['withdrawal_request_id']
+                if not isinstance(pk, str) or not pk.startswith('USER#'):
+                    raise ValueError
+                subject = pk.removeprefix('USER#')
+                _identity(subject, request_id, cutoff)
+                candidates.append(WithdrawalDueCandidate(subject, request_id))
+            except (KeyError, TypeError, ValueError):
+                blocked += 1
+        key = page.get('LastEvaluatedKey')
+        next_cursor = WithdrawalDueCursor(self.auth_table.name, state, cutoff,
+                                          _due_continuation(key, state, cutoff)) if key else None
+        return {'candidates': candidates, 'blocked': blocked, 'next_cursor': next_cursor}
 
     def scan_page(self, *, limit=20, cursor=None):
         """Process at most one bounded Scan page; empty pages can have a cursor.
