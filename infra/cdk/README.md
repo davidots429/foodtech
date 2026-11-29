@@ -292,6 +292,8 @@ python3 ../../tests/config/check_maintenance_publishing.py /tmp/foodtech-mainten
 
 수동 workflow `.github/workflows/publish-collection-image.yml`의 기본 동작은 inspect다. 이 동작은 공개 OIDC claim만 기록하고 AWS 역할을 인수하거나 이미지를 게시하지 않는다. 코드 병합 뒤 main에서 inspect하여 저장소 ID·소유자 ID·main·workflow·subject를 대조한다. 디코딩한 claim은 인증을 대신하지 않으며 실제 역할 인수에서는 AWS STS가 서명된 토큰을 검증한다. 역할의 IAM 신뢰는 지정 저장소 main에 한정하며 같은 main의 다른 workflow를 IAM 수준에서 구분한다고 주장하지 않는다.
 
+`publish` 실행에는 검토한 main 커밋의 전체 SHA를 `expected_sha`로 입력한다. SHA가 실제 체크아웃과 다르면 빌드 및 AWS 자격증명 획득 전에 실패한다.
+
 실제 새 스택 적용·역할 검증을 별도 승인받은 뒤 `FOODTECH_COLLECTION_PUBLISH_ROLE_ARN` 및 기존 `FOODTECH_AWS_ACCOUNT_ID` 변수를 연결하고, 검토한 main 커밋의 publish를 명시적으로 실행한다. 빌드와 네트워크 차단 네 프로토콜 `--help`·libzstd 보안 하한 검사가 AWS 자격증명 획득보다 먼저다. 이후 실제 저장소의 ARN·불변 태그·AES256·게시 시 스캔을 확인한 뒤 Docker 로그인/게시하며, 커밋·run·attempt를 포함한 태그와 ECR digest manifest를 남긴다. digest·source·플랫폼·ZIP 체크섬·실제 스캔을 대조하기 전에는 런타임 후보를 확정하지 않는다. 이미지 게시 성공이나 `--help` 통과는 실제 AWS 수집·권한·프로토콜 통신·취약점 비영향을 증명하지 않는다.
 
 수집기 이미지는 Debian 13 trixie 기반 builder/runtime을 공유하고 stable libzstd 보안 하한을 검사한다. 이 하한이 모든 패키지 취약점 수정을 보장하지는 않는다. 실제 배포에서는 `collectionImageRepository=foodtech/collection-dev`처럼 저장소 이름을 전달한다. 레지스트리 호스트가 포함된 URI가 아니며 CDK가 같은 계정·리전의 URI를 구성한다. `collectionImageDigest`에는 검토한 digest를 전달한다. 게시 스택에는 Task·네트워크·스케줄이 없고 수집 실행 권한·기존 Guard 지적 및 이슈 #236의 실제 격리 시험은 별도다.
