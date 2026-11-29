@@ -15,7 +15,7 @@ import boto3
 from boto3.dynamodb.types import TypeSerializer
 
 from .capsule_writer import CapsuleWriter
-from .account_withdrawal import GRACE_SECONDS
+from .account_withdrawal import GRACE_SECONDS, SYNTHETIC_EXPIRY_MARKER
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,8 @@ class GuardedDeletion:
 
     def lock_and_register(self, *, subject: str, request_id: str, snapshot: VaultSnapshot,
                           encrypted_user_id: bytes, encrypted_capsule_locator: bytes,
-                          requested_at: str, policy_version: str, attempt_id: str | None = None) -> None:
+                          requested_at: str, policy_version: str, attempt_id: str | None = None,
+                          synthetic_expiry: bool = False) -> None:
         """Atomically lock auth, Vault and Capsule and register encrypted tombstone.
 
         Ciphertexts must be made from the same trusted snapshot and request. All
@@ -146,8 +147,15 @@ class GuardedDeletion:
                           'withdrawal_requested_at = :withdrawal_at AND withdrawal_deadline = :deadline'
             auth_values.update({':deleting': 'DELETING', ':withdrawal_at': snapshot.withdrawal_requested_at,
                                 ':deadline': snapshot.withdrawal_deadline})
+        if synthetic_expiry:
+            if snapshot.withdrawal_request_id != request_id:
+                raise ValueError('synthetic withdrawal must be an expired request')
+            auth_names['#trial'] = SYNTHETIC_EXPIRY_MARKER
+            eligibility += ' AND #trial = :request'
         auth_names['#withdrawal'] = 'withdrawal_status'
-        tombstone = {"pk": "REGISTRY", "sk": f"REQ#{request_id}", "request_id": request_id,
+        # The trial role can write only its dedicated request partition.
+        registry_partition = f"SYNTHETIC_WITHDRAWAL#{request_id}" if synthetic_expiry else "REGISTRY"
+        tombstone = {"pk": registry_partition, "sk": f"REQ#{request_id}", "request_id": request_id,
                      "requested_at": requested_at, "completed_at": None, "status": "DELETING",
                      "encrypted_user_id": encrypted_user_id, "encrypted_capsule_locator": encrypted_capsule_locator,
                      "reconcile_until": None, "expires_at": None, "ttl_delete_after": None,

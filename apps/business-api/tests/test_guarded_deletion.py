@@ -51,6 +51,7 @@ class GuardedDeletionTests(unittest.TestCase):
         self.assertEqual(capsule["Update"]["ExpressionAttributeValues"][":expected"], {"N": "8"})
         self.assertEqual(registry["Put"]["Item"]["encrypted_user_id"], {"B": b"encrypted-id"})
         self.assertNotIn("subject", registry["Put"]["Item"])
+        self.assertEqual(registry["Put"]["Item"]["pk"], {"S": "REGISTRY"})
 
     def test_expired_withdrawal_is_bound_to_request_time_and_epoch(self):
         requested = int(time.time()) - 604801
@@ -74,6 +75,24 @@ class GuardedDeletionTests(unittest.TestCase):
         self.store.lock_and_register(**self.arguments)
         self.assertIn('attribute_not_exists(#withdrawal)',
                       self.client.requests[-1]['TransactItems'][0]['Update']['ConditionExpression'])
+
+    def test_synthetic_lock_requires_expired_fixture_marker_in_transaction(self):
+        with self.assertRaises(ValueError):
+            self.store.lock_and_register(**self.arguments, synthetic_expiry=True)
+        self.assertEqual(self.client.requests, [])
+        requested = int(time.time()) - 604801
+        snapshot = replace(self.snapshot, auth_epoch=2, withdrawal_request_id=self.request_id,
+                           withdrawal_requested_at=requested, withdrawal_deadline=requested + 604800)
+        args = {**self.arguments, 'snapshot': snapshot,
+                'requested_at': datetime.fromtimestamp(requested, timezone.utc).isoformat()}
+        self.store.lock_and_register(**args, synthetic_expiry=True)
+        auth = self.client.requests[-1]['TransactItems'][0]['Update']
+        self.assertIn('#trial = :request', auth['ConditionExpression'])
+        self.assertEqual(auth['ExpressionAttributeNames']['#trial'], 'withdrawal_expiry_trial_id')
+        self.assertEqual(auth['ExpressionAttributeValues'][':request'], {'S': self.request_id})
+        registry = self.client.requests[-1]['TransactItems'][3]['Put']['Item']
+        self.assertEqual(registry['pk'], {'S': f'SYNTHETIC_WITHDRAWAL#{self.request_id}'})
+        self.assertEqual(registry['sk'], {'S': f'REQ#{self.request_id}'})
 
     def test_owner_mismatch_and_invalid_snapshot_fail_before_any_write(self):
         for snapshot in (replace(self.snapshot, authenticated_subject=str(uuid4())),

@@ -1,7 +1,9 @@
 import copy
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 from botocore.exceptions import ReadTimeoutError
@@ -39,6 +41,7 @@ class WithdrawalDispatchTests(unittest.TestCase):
         return {'Items': [{'pk': f'USER#{self.subject}', 'withdrawal_request_id': self.request}]}
 
     def transition(self, **kwargs):
+        kwargs.pop('synthetic_vault_id', None)
         changes = withdrawal_change(self.record, **kwargs)
         if changes:
             self.record.update(changes)
@@ -73,6 +76,34 @@ class WithdrawalDispatchTests(unittest.TestCase):
         self.assertNotEqual(self.calls[0]['attempt_id'], self.request)
         self.assertTrue(all(not any(buffer) for buffer in self.buffers))
         self.assertNotIn('complete', result)
+
+    def test_synthetic_fixture_must_match_before_expiry_and_lock(self):
+        target = (str(uuid4()), 'B' * 43)
+        self.record['vault_id'] = target[0]
+        self.identity.client = Mock()
+        resolve = self.identity.resolve_deletion
+        self.worker.withdrawal.transition = Mock(side_effect=self.transition)
+        kwargs = dict(subject=self.subject, request_id=self.request, synthetic_target=target)
+        self.assertEqual(self.worker.step(**kwargs), {'state': 'STALE'})
+        self.identity.client.get_item.assert_not_called()
+        self.record['withdrawal_expiry_trial_id'] = self.request
+        self.assertEqual(self.worker.step(subject=self.subject, request_id=self.request), {'state': 'STALE'})
+        self.identity.client.get_item.assert_not_called()
+        self.identity.client.get_item.return_value = {'Item': {'capsule_locator': {'S': 'C' * 43}}}
+        self.assertEqual(self.worker.step(**kwargs), {'state': 'STALE'})
+        self.worker.withdrawal.transition.assert_not_called()
+        self.assertEqual(self.record['withdrawal_status'], 'PENDING')
+        self.identity.client.get_item.return_value = {'Item': {'capsule_locator': {'S': target[1]}}}
+
+        def resolve_target(**options):
+            snapshot, internal_id = resolve(**options)
+            return replace(snapshot, vault_id=target[0], capsule_locator=target[1]), internal_id
+
+        self.identity.resolve_deletion = resolve_target
+        self.assertEqual(self.worker.step(**kwargs), {'state': 'LOCKED'})
+        self.assertEqual(self.worker.withdrawal.transition.call_args.kwargs['synthetic_vault_id'], target[0])
+        self.assertTrue(self.calls[0]['synthetic_expiry'])
+        self.assertTrue(all(not any(buffer) for buffer in self.buffers))
 
     def test_timeout_before_commit_can_retry_with_new_attempt(self):
         self.fail = True

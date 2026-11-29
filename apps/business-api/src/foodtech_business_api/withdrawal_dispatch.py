@@ -12,7 +12,8 @@ from uuid import uuid4
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .account_withdrawal import DynamoWithdrawalStore, WithdrawalConflict, _integer, _identity
+from .account_withdrawal import (DynamoWithdrawalStore, SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict,
+                                 _integer, _identity)
 from .identity_vault import IdentityVaultConflict
 
 
@@ -33,7 +34,7 @@ class WithdrawalDispatcher:
         self.withdrawal = DynamoWithdrawalStore(table=auth_table)
         self.clock = clock
 
-    def step(self, *, subject, request_id):
+    def step(self, *, subject, request_id, synthetic_target=None):
         now = int(self.clock())
         _identity(subject, request_id, now)
         record = self.auth_table.get_item(Key={'pk': f'USER#{subject}'}, ConsistentRead=True).get('Item')
@@ -41,23 +42,41 @@ class WithdrawalDispatcher:
                 not isinstance(record.get('withdrawal_status'), str) or \
                 record['withdrawal_status'] not in {'PENDING', 'DELETING'}:
             return {'state': 'STALE'}
+        if synthetic_target is None and SYNTHETIC_EXPIRY_MARKER in record:
+            return {'state': 'STALE'}
+        if synthetic_target is not None:
+            vault_id, capsule_locator = synthetic_target
+            if record.get(SYNTHETIC_EXPIRY_MARKER) != request_id or record.get('vault_id') != vault_id:
+                return {'state': 'STALE'}
         if 'deletion_lock_request' in record:
             # A previous response might have been lost. An independent guarded
             # recovery boundary must verify all locks and ciphertext ownership.
             return {'state': 'RECOVERY_REQUIRED'}
         if _integer(record.get('withdrawal_deadline'), 1) > now:
             return {'state': 'NOT_DUE'}
+        if synthetic_target is not None:
+            vault = self.identity.client.get_item(
+                TableName=self.identity.vault_table, Key={'pk': {'S': vault_id}, 'sk': {'S': 'META'}},
+                ConsistentRead=True, ProjectionExpression='capsule_locator',
+            ).get('Item')
+            if not vault or vault.get('capsule_locator') != {'S': capsule_locator}:
+                return {'state': 'STALE'}
+        expiry_scope = {'synthetic_vault_id': vault_id} if synthetic_target is not None else {}
         expired = self.withdrawal.transition(subject=subject, request_id=request_id, now=now,
-            action='expire', expected_epoch=_integer(record.get('epoch')))
+            action='expire', expected_epoch=_integer(record.get('epoch')), **expiry_scope)
         snapshot, internal_id = self.identity.resolve_deletion(authenticated_subject=subject,
             expected_epoch=_integer(expired['epoch']), withdrawal_request_id=request_id)
+        if synthetic_target is not None and (snapshot.vault_id, snapshot.capsule_locator) != synthetic_target:
+            internal_id[:] = b'\x00' * len(internal_id)
+            raise IdentityVaultConflict('synthetic identity linkage changed')
+        lock_scope = {'synthetic_expiry': True} if synthetic_target is not None else {}
         locator = bytearray(snapshot.capsule_locator.encode('ascii'))
         try:
             encrypted = self.cipher.seal(request_id, internal_id, locator)
             self.deletion.lock_and_register(subject=subject, request_id=request_id, snapshot=snapshot,
                 encrypted_user_id=encrypted['internal_user_id'], encrypted_capsule_locator=encrypted['capsule_locator'],
                 requested_at=datetime.fromtimestamp(snapshot.withdrawal_requested_at, timezone.utc).isoformat(),
-                policy_version='withdrawal-7d-v1', attempt_id=str(uuid4()))
+                policy_version='withdrawal-7d-v1', attempt_id=str(uuid4()), **lock_scope)
         finally:
             for buffer in (internal_id, locator):
                 buffer[:] = b'\x00' * len(buffer)
