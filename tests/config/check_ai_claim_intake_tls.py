@@ -8,11 +8,11 @@ def verify(template, account, names=None):
     resources = template["Resources"]
     keys = {name: item for name, item in resources.items() if item["Type"] == "AWS::KMS::Key"}
     stores = [item for item in resources.values() if item["Type"] == "AWS::SecretsManager::Secret"]
-    assert len(keys) == len(stores) == 2
     if names is None:
         names = {"foodtech/ai-claim-intake-dev/tls", "foodtech/ai-claim-business-api-dev/tls"}
+    assert len(keys) == len(stores) == len(names)
     assert {item["Properties"]["Name"] for item in stores} == names
-    assert len({item["Properties"]["KmsKeyId"]["Fn::GetAtt"][0] for item in stores}) == 2
+    assert len({item["Properties"]["KmsKeyId"]["Fn::GetAtt"][0] for item in stores}) == len(names)
     for store in stores:
         properties = store["Properties"]
         assert not {"SecretString", "GenerateSecretString"}.intersection(properties)

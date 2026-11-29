@@ -610,6 +610,10 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
 
+고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.
+
+스택은 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트, 추론 서버의 빈 Secret과 전용 KMS 키를 마련한다. 실제 값의 등록은 별도 검토를 거쳐 진행한다. 각 런타임은 자기 번들의 검토한 버전만 사용하며, 추론 호스트에는 AWS 업무 역할을 부여하지 않는다.
+
 기존 개발용 조리작업 저장소를 연결하려면 기반 및 Core 합성에 `includeCustomerCoreCooking=true`를 함께 지정한다. 허용 범위는 조리작업·이벤트·안전·평가·재조리와 해당 비교·집계 기록이다. 조리 쓰기는 작업, 고객별 목록, 해당 집계 키를 사용하며 계정 상태 검사와 함께 트랜잭션으로 처리한다. 수집 원천 조회·연결, 원천 기반 제육볶음 최종 안전 확인, Combi 배치 및 AI 추천은 별도 런타임 검토가 필요하다. 이 옵션은 테이블을 생성하거나 서비스를 시작하지 않는다.
 
 `includeCustomerCoreCombiFile=true`를 기반 및 Core 합성에 추가하면 고객 소유 Combi 배치 생성·조회, 합성 JSONL 자료 연결, 해시를 확인하는 5초 요약 조회가 열린다. 기존 Core 조리 저장소 설정이 필요하다. 합성 자료가 기존 실시간 자료와 일치하는지 읽고 연결 시 상태를 조건 검사한다. 이 옵션은 실시간 쓰기, 조리판정, 원표본 내려받기, AI 실행 또는 공유 원천 테이블에 대한 권한을 추가하지 않는다.
