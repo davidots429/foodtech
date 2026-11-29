@@ -18,6 +18,8 @@
 
 `-c provisionCredentialRegistrationTls=true`는 별도의 빈 서버·고객 Core 클라이언트 Secret과 각각의 전용 KMS 키를 합성한다. 서버 자료의 JSON 필드는 `server_cert_pem`, `server_key_pem`, `business_ca_pem`이며, 클라이언트 자료의 필드는 `server_cert_pem`, `client_cert_pem`, `client_key_pem`이다. 값 등록은 별도로 검토한다. 적용 전에는 서버 SAN이 `registration.ai-claim.foodtech.internal`과 일치하고 서버가 등록용 고객 Core의 전용 CA를 신뢰하는지 확인한다.
 
+`infra/scripts/credential_registration_tls_initialize.py --reviewed-plan <파일>`의 기본 동작은 개발 스택과 두 저장소의 메타데이터 확인이다. 계획에는 `request_id`, `template_sha256`, `stores`와 그 아래 `registration`·`customer-core`의 `arn`·`key`가 필요하다. 별도로 검토한 `--apply`에서는 빈 저장소에 메모리에서 생성한 시연용 TLS 자료를 등록하고 만료 시각과 인증서 지문을 기록한다. 두 저장소 중 하나만 등록된 상태에서 재실행하면 중단하고 별도 복구 검토를 요구한다.
+
 `-c provisionCredentialRegistrationRuntime=true`는 등록기 이미지 digest와 서버 TLS 버전을 고정한 Fargate Service를 실행 수 0으로 정의한다. 기존 사설 namespace·클러스터, 등록 전용 보안 그룹과 격리 서브넷, 그리고 현행 Vault 스택의 정확한 등록 Task 역할·키 출력을 사용한다. 서비스 시작 전 등록 역할에 인증 테이블의 `USER#` 조건 검사 권한이 적용되었는지 확인한다. 이 템플릿은 기존 Vault 역할에 정책을 추가하지 않는다.
 
 `-c provisionCredentialVault=true -c provisionAiServiceTasks=true`는 별도 `FoodtechAiServiceTasks-dev` 스택에 자격증명 등록기와 AI Gateway의 Fargate Task Definition을 만든다. 각 Task는 기존 Vault 스택의 **서로 다른** 업무 역할을 사용한다. 실행 역할은 해당 ECR 이미지와 Secrets Manager TLS 자료를 읽고 CloudWatch Logs에 기록한다. 등록기는 Vault 쓰기와 KMS 전송·저장·가명화 권한, Gateway는 Vault 읽기와 저장 키 복호화 권한을 유지한다. 외부 공급자 실행은 기본 비활성이다.
