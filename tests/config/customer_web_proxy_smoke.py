@@ -97,7 +97,7 @@ def proxy(options, customer, claim):
         port = 8080
         name = f"foodtech-claim-proxy-{uuid4().hex[:12]}"
         command = ["docker", "run", "--rm", "--name", name, "--network", "host", "--read-only",
-                   "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,mode=1777", "--cap-drop", "ALL",
+                   "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges"]
         for key, value in upstreams.items():
             command.extend(["-e", f"{key}={value}"])
@@ -121,6 +121,9 @@ def proxy(options, customer, claim):
             process = subprocess.Popen(command, stdout=log, stderr=log)
             try:
                 yield port, process
+                if options.image:
+                    subprocess.run(["docker", "exec", name, "wget", "-q", "-T", "3", "-O", "/dev/null",
+                                    "http://127.0.0.1:8080/healthz"], check=True, timeout=8)
             except BaseException:
                 log.seek(0)
                 print(log.read())

@@ -8,6 +8,7 @@ import { claimNamespaceName } from "./ai-claim-intake-network.js";
 const serviceName = "foodtech-claim-business-api-dev";
 const dnsLabel = "business";
 const port = 8080;
+export const claimBusinessUpstream = `${dnsLabel}.${claimNamespaceName}:${port}`;
 
 export class AiClaimBusinessNetworkStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
@@ -71,7 +72,7 @@ export class AiClaimBusinessNetworkStack extends Stack {
     });
     service.addResourceDependency(proxyOut);
     service.addResourceDependency(businessIn);
-    new CfnOutput(this, "CustomerClaimApiUpstream", { value: `${dnsLabel}.${claimNamespaceName}:${port}` });
+    new CfnOutput(this, "CustomerClaimApiUpstream", { value: claimBusinessUpstream });
     new CfnOutput(this, "BusinessServiceArn", { value: service.ref });
     this.templateOptions.description = "Private customer web connectivity to the external AI Business API";
     this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
