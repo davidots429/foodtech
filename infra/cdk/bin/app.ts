@@ -70,6 +70,7 @@ import { CustomerWebIngressStack } from "./customer-web-ingress.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalChatRecoveryTaskStack } from "./withdrawal-chat-recovery-task.js";
+import { WithdrawalExpiryTaskStack } from "./withdrawal-expiry-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
 import { CollectionPublishingStack } from "./collection-publishing.js";
 import { TonkatsuBrokerPublishingStack, TonkatsuGatewayPublishingStack, TonkatsuOllamaPublishingStack, WithdrawalGatewayPublishingStack, AiClaimBusinessPublishingStack, CustomerWebPublishingStack, AdminWebPublishingStack, CredentialRegistrationPublishingStack } from "./tonkatsu-broker-publishing.js";
@@ -198,6 +199,11 @@ if (app.node.tryGetContext("provisionAiClaimWorkerTask") === "true") {
 }
 if (app.node.tryGetContext("provisionWithdrawalChatRecoveryTask") === "true") {
   const task = new WithdrawalChatRecoveryTaskStack(app, `FoodtechWithdrawalChatRecoveryTask-${stage}`, { env }, stage);
+  Tags.of(task).add("Project", "foodtech");
+  Tags.of(task).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionWithdrawalExpiryTask") === "true") {
+  const task = new WithdrawalExpiryTaskStack(app, `FoodtechWithdrawalExpiryTask-${stage}`, { env }, stage);
   Tags.of(task).add("Project", "foodtech");
   Tags.of(task).add("Environment", stage);
 }
