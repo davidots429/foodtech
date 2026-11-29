@@ -11,6 +11,8 @@ from .subject_identity import valid_subject
 
 GRACE_SECONDS = 7 * 24 * 60 * 60
 SYNTHETIC_EXPIRY_MARKER = "withdrawal_expiry_trial_id"
+DISPATCH_STATE = "withdrawal_dispatch_state"
+LEGACY_WITHDRAWAL_TRIAL_MARKER = "synthetic_withdrawal_test"
 
 
 class WithdrawalConflict(Exception):
@@ -102,6 +104,13 @@ def withdrawal_change(record, *, subject, request_id, now, action, expected_epoc
     raise ValueError('invalid withdrawal action')
 
 
+def regular_withdrawal_change(record, *, customer_scope=False, **transition):
+    if isinstance(record, dict) and (SYNTHETIC_EXPIRY_MARKER in record or
+                                    (customer_scope and LEGACY_WITHDRAWAL_TRIAL_MARKER in record)):
+        raise WithdrawalConflict('synthetic fixture requires its isolated withdrawal worker')
+    return withdrawal_change(record, **transition)
+
+
 class DynamoWithdrawalStore:
     """Apply one transition; no writes or retries on a missing account.
 
@@ -122,10 +131,14 @@ class DynamoWithdrawalStore:
         if synthetic_vault_id is not None and (
                 action != 'expire' or expected_epoch is None or not record
                 or record.get(SYNTHETIC_EXPIRY_MARKER) != request_id
-                or record.get('vault_id') != synthetic_vault_id):
+                or DISPATCH_STATE in record or record.get('vault_id') != synthetic_vault_id):
             raise WithdrawalConflict('synthetic withdrawal target no longer matches')
-        changes = withdrawal_change(record, subject=subject, request_id=request_id, now=now,
-                                    action=action, expected_epoch=expected_epoch)
+        transition = dict(subject=subject, request_id=request_id, now=now, action=action,
+                          expected_epoch=expected_epoch)
+        if synthetic_vault_id is None:
+            changes = regular_withdrawal_change(record, customer_scope=self.customer_scope, **transition)
+        else:
+            changes = withdrawal_change(record, **transition)
         if changes is None:
             return record
         names = {'#epoch': 'epoch'}
@@ -152,16 +165,32 @@ class DynamoWithdrawalStore:
                 conditions.append(f'{alias} = {value}')
             else:
                 conditions.append(f'attribute_not_exists({alias})')
+        index_regular = synthetic_vault_id is None and (
+            self.customer_scope or (action != 'request' and DISPATCH_STATE in record))
+        if index_regular and not self.customer_scope:
+            names['#trial'] = SYNTHETIC_EXPIRY_MARKER
+            conditions.append('attribute_not_exists(#trial)')
+        if index_regular and action != 'cancel':
+            changes[DISPATCH_STATE] = changes['withdrawal_status']
         updates = []
         for index, (field, value) in enumerate(changes.items()):
             name, token = f'#new{index}', f':new{index}'
             names[name], values[token] = field, value
             updates.append(f'{name} = {token}')
-        scoped = self.customer_scope or synthetic_vault_id is not None
+        update_expression = 'SET ' + ', '.join(updates)
+        if index_regular and action == 'cancel':
+            names['#dispatch'] = DISPATCH_STATE
+            update_expression += ' REMOVE #dispatch'
+        scoped = index_regular or synthetic_vault_id is not None
         try:
-            result = self.table.update_item(Key=key, UpdateExpression='SET ' + ', '.join(updates),
+            result = self.table.update_item(Key=key, UpdateExpression=update_expression,
                 ConditionExpression=' AND '.join(conditions), ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values, ReturnValues='NONE' if scoped else 'ALL_NEW')
-            return record | changes if scoped else result['Attributes']
+            if not scoped:
+                return result['Attributes']
+            updated = record | changes
+            if index_regular and action == 'cancel':
+                updated.pop(DISPATCH_STATE, None)
+            return updated
         except self.table.meta.client.exceptions.ConditionalCheckFailedException:
             raise WithdrawalConflict('account changed during withdrawal') from None

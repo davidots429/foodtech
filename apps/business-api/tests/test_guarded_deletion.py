@@ -63,6 +63,9 @@ class GuardedDeletionTests(unittest.TestCase):
         update = self.client.requests[-1]['TransactItems'][0]['Update']
         self.assertIn('suspended = :yes AND #withdrawal = :deleting', update['ConditionExpression'])
         self.assertIn('withdrawal_request_id = :request', update['ConditionExpression'])
+        self.assertIn('attribute_not_exists(#trial)', update['ConditionExpression'])
+        self.assertIn(' REMOVE #dispatch', update['UpdateExpression'])
+        self.assertEqual(update['ExpressionAttributeNames']['#dispatch'], 'withdrawal_dispatch_state')
         self.assertEqual(update['ExpressionAttributeValues'][':deadline'], {'N': str(requested + 604800)})
         self.assertEqual(update['ExpressionAttributeValues'][':expected_epoch'], {'N': '2'})
         self.client.requests.clear()
@@ -89,6 +92,7 @@ class GuardedDeletionTests(unittest.TestCase):
         auth = self.client.requests[-1]['TransactItems'][0]['Update']
         self.assertIn('#trial = :request', auth['ConditionExpression'])
         self.assertEqual(auth['ExpressionAttributeNames']['#trial'], 'withdrawal_expiry_trial_id')
+        self.assertNotIn('withdrawal_dispatch_state', auth['ExpressionAttributeNames'].values())
         self.assertEqual(auth['ExpressionAttributeValues'][':request'], {'S': self.request_id})
         registry = self.client.requests[-1]['TransactItems'][3]['Put']['Item']
         self.assertEqual(registry['pk'], {'S': f'SYNTHETIC_WITHDRAWAL#{self.request_id}'})

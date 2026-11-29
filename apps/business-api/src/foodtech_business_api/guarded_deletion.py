@@ -15,7 +15,7 @@ import boto3
 from boto3.dynamodb.types import TypeSerializer
 
 from .capsule_writer import CapsuleWriter
-from .account_withdrawal import GRACE_SECONDS, SYNTHETIC_EXPIRY_MARKER
+from .account_withdrawal import DISPATCH_STATE, GRACE_SECONDS, SYNTHETIC_EXPIRY_MARKER
 
 
 @dataclass(frozen=True)
@@ -147,11 +147,17 @@ class GuardedDeletion:
                           'withdrawal_requested_at = :withdrawal_at AND withdrawal_deadline = :deadline'
             auth_values.update({':deleting': 'DELETING', ':withdrawal_at': snapshot.withdrawal_requested_at,
                                 ':deadline': snapshot.withdrawal_deadline})
-        if synthetic_expiry:
-            if snapshot.withdrawal_request_id != request_id:
-                raise ValueError('synthetic withdrawal must be an expired request')
+        auth_update = 'SET suspended = :yes, deletion_lock_request = :request ADD #epoch :one'
+        if snapshot.withdrawal_request_id is not None:
             auth_names['#trial'] = SYNTHETIC_EXPIRY_MARKER
-            eligibility += ' AND #trial = :request'
+            if synthetic_expiry:
+                eligibility += ' AND #trial = :request'
+            else:
+                eligibility += ' AND attribute_not_exists(#trial)'
+                auth_names['#dispatch'] = DISPATCH_STATE
+                auth_update += ' REMOVE #dispatch'
+        elif synthetic_expiry:
+            raise ValueError('synthetic withdrawal must be an expired request')
         auth_names['#withdrawal'] = 'withdrawal_status'
         # The trial role can write only its dedicated request partition.
         registry_partition = f"SYNTHETIC_WITHDRAWAL#{request_id}" if synthetic_expiry else "REGISTRY"
@@ -162,7 +168,7 @@ class GuardedDeletion:
                      "policy_version": policy_version, "version": 1}
         self.client.transact_write_items(ClientRequestToken=attempt_id or request_id, TransactItems=[
             {"Update": {"TableName": self.auth_table, "Key": self._item({"pk": f"USER#{subject}"}),
-                        "UpdateExpression": "SET suspended = :yes, deletion_lock_request = :request ADD #epoch :one",
+                        "UpdateExpression": auth_update,
                         "ConditionExpression": "attribute_not_exists(deletion_lock_request) AND vault_id = :vault "
                                                "AND #epoch = :expected_epoch AND (" + eligibility + ")",
                         "ExpressionAttributeNames": auth_names,

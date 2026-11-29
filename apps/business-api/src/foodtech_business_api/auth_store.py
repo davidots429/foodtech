@@ -178,14 +178,19 @@ class MemoryStore:
             current["suspended"] = True
 
     def withdrawal_transition(self, *, subject, request_id, now, action, expected_epoch=None):
-        from .account_withdrawal import withdrawal_change
+        from .account_withdrawal import DISPATCH_STATE, regular_withdrawal_change
         with self.lock:
             current = self.principals.get(subject)
             record = {'pk': f'USER#{subject}', **current} if current is not None else None
-            changes = withdrawal_change(record, subject=subject, request_id=request_id, now=now,
-                                        action=action, expected_epoch=expected_epoch)
+            changes = regular_withdrawal_change(record, subject=subject, request_id=request_id, now=now,
+                                                action=action, expected_epoch=expected_epoch, customer_scope=True)
             if changes is not None:
-                self.principals[subject] = {**record, **changes}
+                updated = record | changes
+                if action == 'cancel':
+                    updated.pop(DISPATCH_STATE, None)
+                else:
+                    updated[DISPATCH_STATE] = changes['withdrawal_status']
+                self.principals[subject] = updated
             return self.principals[subject].copy()
 
 
