@@ -394,6 +394,14 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAdminPrivateTasks-dev --strict --no-lookups -c provisionAdminPrivateTasks=true --output /tmp/foodtech-admin-private-tasks > /dev/null
           python3 ../../tests/config/check_admin_private_tasks.py /tmp/foodtech-admin-private-tasks/FoodtechAdminPrivateTasks-dev.template.json 123456789012
+      - name: Check optional private administrator connectivity and endpoint policy parity
+        working-directory: infra/cdk
+        run: |
+          for admin in false true; do
+            CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechAdminPrivateTasks-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includePrivateCredentialRegistration=true -c includeCustomerCoreCooking=true -c includeCustomerCoreCombiFile=true -c includeCustomerWebIngress=true -c includeAiClaimWorkerAwsOnly=true -c includeCustomerLocalChat=true -c customerChatInferenceMode=managed-fargate -c provisionAdminPrivateTasks=true -c includePrivateAdmin="$admin" --output "/tmp/foodtech-admin-connectivity-$admin" > /dev/null
+          done
+          cmp /tmp/foodtech-admin-connectivity-{false,true}/FoodtechAdminPrivateTasks-dev.template.json
+          python3 ../../tests/config/check_admin_private_connectivity.py /tmp/foodtech-admin-connectivity-false/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-admin-connectivity-true/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-admin-connectivity-true/FoodtechAdminPrivateTasks-dev.template.json 123456789012
       - name: Check private customer Core runtime and scoped session access
         working-directory: infra/cdk
         run: |
