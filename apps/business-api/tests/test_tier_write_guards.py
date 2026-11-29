@@ -21,13 +21,56 @@ class TierGuardTests(unittest.TestCase):
                      'status': 'REQUESTED', 'version': 1}
 
     def test_submit_checks_epoch_and_lock(self):
-        self.store.submit('customer', self.item, 4)
-        ops = self.store.client.transact_write_items.call_args.kwargs['TransactItems']
-        guard = ops[0]['ConditionCheck']
-        self.assertEqual(guard['Key']['pk'], {'S': 'USER#customer'})
+        subject = str(uuid4())
+        application_id = str(uuid4())
+        item = {**self.item, 'subject': subject, 'application_id': application_id,
+                'business_name': '합성 사업장', 'business_number_last4': '4680', 'tier': 'FREE'}
+        self.store.require_principal = True
+        self.store.submit(subject, item, 4)
+        guard_op, current_op, history_op = self.store.client.transact_write_items.call_args.kwargs['TransactItems']
+        guard = guard_op['ConditionCheck']
+        self.assertEqual(guard['Key']['pk'], {'S': f'USER#{subject}'})
         self.assertEqual(guard['ExpressionAttributeValues'][':expected'], {'N': '4'})
-        self.assertIn('deletion_lock_request', guard['ConditionExpression'])
-        self.assertEqual(len(ops), 3)
+        for required in ('attribute_exists(pk)', '#epoch = :expected', 'suspended', 'deletion_lock_request'):
+            self.assertIn(required, guard['ConditionExpression'])
+        current, history = current_op['Update'], history_op['Update']
+        for update, sort_key in ((current, 'CURRENT'), (history, f'APPLICATION#{application_id}')):
+            self.assertEqual(update['TableName'], 'tier')
+            self.assertEqual(update['Key'], {'pk': {'S': f'TENANT#{subject}'}, 'sk': {'S': sort_key}})
+            self.assertEqual(update['ExpressionAttributeValues'][':business_number_last4'], {'S': '4680'})
+            self.assertEqual(update['ReturnValuesOnConditionCheckFailure'], 'NONE')
+            fields = set(update['ExpressionAttributeNames'].values()) - {'pk'}
+            expression = update['UpdateExpression']
+            self.assertTrue(expression.startswith('SET '))
+            self.assertEqual(set(expression.removeprefix('SET ').split(', ')),
+                             {f'#{field} = :{field}' for field in fields})
+            self.assertFalse(fields & {'reviewed_at', 'reviewed_by'})
+        history_fields = set(history['ExpressionAttributeNames'].values())
+        self.assertEqual(history_fields, {
+            'pk', 'subject', 'application_id', 'business_name', 'business_number_last4', 'status', 'tier',
+            'version', 'submitted_at',
+        })
+        self.assertEqual(set(current['ExpressionAttributeNames'].values()) - history_fields,
+                         {'queue_status', 'queue_sort'})
+        self.assertEqual(current['ExpressionAttributeValues'][':rejected'], {'S': 'REJECTED'})
+        self.assertEqual(current['ConditionExpression'], 'attribute_not_exists(#pk) OR #status = :rejected')
+        self.assertEqual(history['ConditionExpression'], 'attribute_not_exists(#pk)')
+
+    def test_pending_resubmission_hides_the_previous_review(self):
+        self.store.table = Mock()
+        row = {'pk': 'TENANT#customer', 'sk': 'CURRENT', 'application_id': 'new',
+               'status': 'REQUESTED', 'reviewed_by': 'old-reviewer', 'reviewed_at': 'old-date'}
+        self.store.table.get_item.return_value = {'Item': row}
+        self.assertEqual(self.store.current('customer'), {'application_id': 'new', 'status': 'REQUESTED'})
+        self.assertEqual(row['reviewed_by'], 'old-reviewer')
+        self.assertEqual(row['reviewed_at'], 'old-date')
+        row.update(status='APPROVED_FOR_DEMO', reviewed_by='new-reviewer', reviewed_at='new-date')
+        self.assertEqual(self.store.current('customer')['reviewed_by'], 'new-reviewer')
+
+    def test_submit_rejects_admin_owned_fields_before_writing(self):
+        with self.assertRaises(ValueError):
+            self.store.submit('customer', {**self.item, 'reviewed_by': 'customer'})
+        self.store.client.transact_write_items.assert_not_called()
 
     def test_review_checks_customer_and_admin_without_duplicate_keys(self):
         self.store.current = Mock(return_value=self.item)

@@ -83,6 +83,22 @@ export function customerCoreKeyConditions(keys: string[], equals: Record<string,
   };
 }
 
+// These are the two tier application update shapes, including the pending GSI keys.
+const tierSubmissionAttributes = [
+  "pk", "sk", "subject", "application_id", "business_name", "business_number_last4",
+  "status", "tier", "version", "submitted_at", "queue_status", "queue_sort",
+];
+
+export function customerCoreTierSubmissionConditions(equals: Record<string, string>, endpoint = false) {
+  const condition = customerCoreKeyConditions(endpoint ? customerCoreTierEndpointKeys : [customerCoreTierKey],
+    equals, "mutation");
+  return {
+    ...condition,
+    "ForAllValues:StringEquals": { "dynamodb:Attributes": tierSubmissionAttributes },
+    Null: { ...condition.Null, "dynamodb:Attributes": "false" },
+  };
+}
+
 const refreshContextEquals = {
   "kms:EncryptionContext:purpose": "COGNITO_REFRESH_TOKEN",
   "kms:EncryptionContext:environment": "dev",
@@ -219,7 +235,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       table(sessionTable), scopedKeys([sessions]));
     allow(business, ["dynamodb:GetItem"], table(sessionTable), scopedKeys([user, fence]));
     allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
-      customerCoreKeyConditions([fence], regional, "condition-check"));
+      customerCoreKeyConditions([fence, user], regional, "condition-check"));
     allow(business, ["dynamodb:UpdateItem"], table(sessionTable), {
       ...scopedKeys([user]),
       "ForAllValues:StringEquals": { "dynamodb:Attributes": ["pk", "epoch"] },
@@ -228,9 +244,8 @@ export class CustomerCoreRuntimeStack extends Stack {
       StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
     });
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
+    allow(business, ["dynamodb:UpdateItem"], table(customerCoreTierTable), customerCoreTierSubmissionConditions(regional));
     if (cookingEnabled) {
-      allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
-        customerCoreKeyConditions([user], regional, "condition-check"));
       for (const { actions, keys, operation } of [
         ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),
       ]) {

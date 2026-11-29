@@ -26,8 +26,18 @@ class TierStore(Protocol):
                decision: str, reviewed_at: str, reviewer_epoch: int = 0) -> dict: ...
 
 
+_APPLICATION_FIELDS = frozenset({
+    "subject", "application_id", "business_name", "business_number_last4",
+    "status", "tier", "version", "submitted_at",
+})
+
+
 def _current(item: dict) -> dict:
-    return {key: value for key, value in item.items() if key not in {"pk", "sk", "queue_status", "queue_sort"}}
+    hidden = {"pk", "sk", "queue_status", "queue_sort"}
+    if item.get("status") == "REQUESTED":
+        # A resubmission may still carry audit fields from the previous review.
+        hidden.update(("reviewed_at", "reviewed_by"))
+    return {key: value for key, value in item.items() if key not in hidden}
 
 
 def _inventory_args(subject: str, limit: int, cursor: str | None) -> None:
@@ -145,20 +155,34 @@ class DynamoTierStore:
                                    ConsistentRead=True).get("Item")
         return _current(item) if item else None
 
+    def _application_update(self, pk: str, sk: str, fields: dict, *, allow_rejected: bool = False) -> dict:
+        names = {f"#{field}": field for field in fields}
+        names["#pk"] = "pk"
+        values = {f":{field}": value for field, value in fields.items()}
+        condition = "attribute_not_exists(#pk)"
+        if allow_rejected:
+            condition += " OR #status = :rejected"
+            names["#status"] = "status"
+            values[":rejected"] = "REJECTED"
+        return {"Update": {
+            "TableName": self.table.name, "Key": self._item({"pk": pk, "sk": sk}),
+            "UpdateExpression": "SET " + ", ".join(f"#{field} = :{field}" for field in fields),
+            "ConditionExpression": condition, "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": self._item(values),
+            "ReturnValuesOnConditionCheckFailure": "NONE",
+        }}
+
     def submit(self, subject: str, item: dict, expected_epoch: int = 0) -> None:
         pk = f"TENANT#{subject}"
-        current = {"pk": pk, "sk": "CURRENT", **item,
-                   "queue_status": "REQUESTED", "queue_sort": item["submitted_at"] + "#" + item["application_id"]}
-        application = {"pk": pk, "sk": f"APPLICATION#{item['application_id']}", **item}
+        if item.keys() - _APPLICATION_FIELDS:
+            raise ValueError("unsupported tier application field")
+        current = {**item, "queue_status": "REQUESTED",
+                   "queue_sort": item["submitted_at"] + "#" + item["application_id"]}
         try:
             self.client.transact_write_items(TransactItems=[
                 self._guard(subject, expected_epoch),
-                {"Put": {"TableName": self.table.name, "Item": self._item(current),
-                         "ConditionExpression": "attribute_not_exists(pk) OR #status = :rejected",
-                         "ExpressionAttributeNames": {"#status": "status"},
-                         "ExpressionAttributeValues": {":rejected": {"S": "REJECTED"}}}},
-                {"Put": {"TableName": self.table.name, "Item": self._item(application),
-                         "ConditionExpression": "attribute_not_exists(pk)"}},
+                self._application_update(pk, "CURRENT", current, allow_rejected=True),
+                self._application_update(pk, f"APPLICATION#{item['application_id']}", item),
             ])
         except self.client.exceptions.TransactionCanceledException as exc:
             if any(reason.get("Code") == "ConditionalCheckFailed"
