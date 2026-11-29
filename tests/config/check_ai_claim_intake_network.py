@@ -52,6 +52,7 @@ def verify(template, account):
     assert resources["IntakeRecords"]["Properties"]["DnsConfig"] == {
         "RoutingPolicy": "MULTIVALUE", "DnsRecords": [{"TTL": 10, "Type": "A"}],
     }
+    assert template["Outputs"]["ClaimNamespaceId"]["Value"] == {"Fn::GetAtt": ["Namespace", "Id"]}
     assert template["Outputs"]["IntakeOrigin"]["Value"] == "https://intake.ai-claim.foodtech.internal:8443"
 
 
