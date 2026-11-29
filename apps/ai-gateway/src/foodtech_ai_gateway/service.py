@@ -393,15 +393,17 @@ class GatewayService:
         return ExecutionOutcome(execution_id, "SUCCEEDED" if succeeded else "FAILED",
                                 response_text=response_text, error_code=error_code)
 
-    def _close_rejected_dispatch(self, execution: Execution) -> ExecutionOutcome:
+    def _close_rejected_dispatch(
+        self, execution: Execution, *, error_code: str = "EXTERNAL_DISPATCH_REJECTED",
+    ) -> ExecutionOutcome:
         try:
             published = self.registry.finish(execution.execution_id, succeeded=False, actual_cost_usd=Decimal("0"),
-                error_code="EXTERNAL_DISPATCH_REJECTED", expected_execution=execution, require_unclaimed_dispatch=True)
+                error_code=error_code, expected_execution=execution, require_unclaimed_dispatch=True)
         except Exception:
             return ExecutionOutcome(execution.execution_id, "INDETERMINATE",
                                     error_code="DISPATCH_RECONCILIATION_REQUIRED")
         return ExecutionOutcome(execution.execution_id, "FAILED",
-                                error_code="EXTERNAL_DISPATCH_REJECTED" if published else "ACCOUNT_UNAVAILABLE")
+                                error_code=error_code if published else "ACCOUNT_UNAVAILABLE")
 
     async def execute_local(self, caller: Caller, execution_id: str, prompt: str | None,
                             ollama: OllamaClient, *, messages: list[dict] | None = None) -> ExecutionOutcome:
@@ -465,8 +467,9 @@ class GatewayService:
                 raise VaultFailure("CREDENTIAL_NOT_USABLE")
             record = self.vault.read(credential)
             secret = self.vault.decrypt(record)
-            if ((credential.expires_at and credential.expires_at <= datetime.now(timezone.utc))
-                    or (expires_at is not None and time() >= expires_at)):
+            if expires_at is not None and time() >= expires_at:
+                return self._close_rejected_dispatch(execution, error_code="EXPIRED_RETRY_REQUIRED")
+            if credential.expires_at and credential.expires_at <= datetime.now(timezone.utc):
                 return self._close_rejected_dispatch(execution)
             try:
                 self.registry.authorize_external_dispatch(execution, model.provider, **options)

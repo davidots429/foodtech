@@ -119,6 +119,24 @@ class ExternalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.execution_state("run-1"), "RESERVED")
         self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("0.95"))
 
+    async def test_claim_expiry_during_vault_decryption_records_retry_without_dispatch(self):
+        self.registry._claim_worker = True
+        with patch('foodtech_ai_gateway.service.time', side_effect=[1000, 1001]):
+            outcome = await self.service.execute_external(
+                self.caller, 'run-1', 'synthetic prompt', expires_at=1001)
+
+        self.assertEqual((outcome.state, outcome.error_code), ('FAILED', 'EXPIRED_RETRY_REQUIRED'))
+        result = self.registry.execution_result('run-1')
+        self.assertEqual((result['error_code'], result['actual_cost_usd']),
+                         ('EXPIRED_RETRY_REQUIRED', Decimal("0")))
+        self.assertEqual(self.registry.execution_state('run-1'), 'FAILED')
+        self.assertEqual(self.registry.budget("tenant-a", "openai").user_remaining_usd, Decimal("1"))
+        self.assertNotIn('external_dispatch_authorized',
+                         self.registry.resource.table.items['EXEC#run-1', 'META'])
+        self.assertNotIn(('ACTIVE#tenant-a', 'EXEC#run-1'), self.registry.resource.table.items)
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(bytes(self.vault.secret), b"\x00" * len(self.vault.secret))
+
     async def test_expiry_after_dispatch_authorization_preserves_reservation_without_call(self):
         with patch('foodtech_ai_gateway.service.time', side_effect=[1000, 1000, 1001]):
             result = await self.service.execute_external(self.caller, 'run-1', 'synthetic prompt', expires_at=1001)
