@@ -652,3 +652,5 @@ Gateway 역할은 전용 `CHATEXEC#`·`CHATACTIVE#` 파티션을 사용한다. �
 추론 Service의 기본 실행 수는 0이다. Task는 4 vCPU·12 GiB, 별도 비루트 Ollama와 릴레이 컨테이너를 사용한다. 릴레이의 TCP 8450은 Gateway 보안 그룹에서만 연결한다. Ollama는 루프백에 바인딩되며, 모델 manifest SHA-256 확인과 모델 조회를 통과하면 릴레이를 시작한다. 격리 경로에서 ECR·이미지 계층·로그·Secrets Manager에 필요한 시작 트래픽을 허용한다. 실행 역할에는 검토한 두 이미지 저장소, 지정 TLS 버전과 암호화 문맥, 전용 로그 권한만 부여한다. 애플리케이션 Task 역할은 생략한다.
 
 `RelayImageUri`는 `foodtech/ai-gateway`, `OllamaImageUri`는 `foodtech/tonkatsu-ollama-dev`의 검토한 OCI 이미지 digest다. 기존 Ollama 빌드가 검증한 패키지 경로와 manifest SHA-256을 사용한다. ECR 게시·스캔, 모델 이용 자격과 이미지 출처, 충분한 수명의 TLS 버전을 먼저 검토한다. 별도 기동 승인 뒤 실제 사설 AWS 시험에서 릴레이 mTLS, 첫 응답과 반복 응답이 기존 시간 한도 안에 들어오는지 확인한다.
+
+관리형 모드에서 `includeCustomerChatInferencePreload=true`를 지정하면 릴레이는 TLS 설정을 검증한 뒤, 실제 채팅과 같은 모델과 실행 옵션을 사용해 루프백 Ollama에 빈 채팅 요청을 한 번 보낸다. 최대 55초 안에 적재 성공과 실행 중인 모델의 레지스트리 manifest digest·컨텍스트 길이를 확인한 뒤 mTLS 리스너를 연다. Ollama는 적재 상태를 유지하며 ECS는 모델 적재 상태와 리스너를 주기적으로 살핀다. 적재나 상태 확인이 실패하면 준비 상태로 전환하지 않는다. 옵션을 사용하는 Task는 이 절차를 포함한 릴레이 이미지가 필요하며, 준비 상태 확인과 채팅 지연은 실제 사설 시험에서 각각 기록한다.
