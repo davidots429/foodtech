@@ -4,6 +4,7 @@ import base64
 import asyncio
 import hashlib
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -71,6 +72,23 @@ class Settings:
         raise HTTPException(404)
 
 
+@dataclass(frozen=True)
+class ClaimCustomerSessionSettings:
+    issuer: str
+
+    @classmethod
+    def from_env(cls) -> "ClaimCustomerSessionSettings":
+        issuer = os.getenv("FOODTECH_COGNITO_ISSUER", "")
+        if not re.fullmatch(
+            r"https://cognito-idp[.]ap-southeast-2[.]amazonaws[.]com/ap-southeast-2_[A-Za-z0-9]+",
+            issuer,
+        ):
+            raise HTTPException(503, "고객 Cognito 설정이 올바르지 않습니다.")
+        if os.getenv("FOODTECH_AUTH_TABLE") != "foodtech-auth-sessions-dev":
+            raise HTTPException(503, "공유 인증 저장소 설정이 올바르지 않습니다.")
+        return cls(issuer)
+
+
 def _cookie(response: Response, name: str, value: str, max_age: int, secure: bool) -> None:
     response.set_cookie(
         name, value, max_age=max_age, httponly=True, secure=secure,
@@ -78,7 +96,7 @@ def _cookie(response: Response, name: str, value: str, max_age: int, secure: boo
     )
 
 
-def _cognito_access(settings: Settings, subject: str, surface: str) -> bool:
+def _cognito_access(settings: Settings | ClaimCustomerSessionSettings, subject: str, surface: str) -> bool:
     """Check current account and admin group, including changes outside this API."""
     client = boto3.client("cognito-idp", region_name="ap-southeast-2")
     pool_id = settings.issuer.rsplit("/", 1)[-1]
@@ -98,7 +116,7 @@ def _cognito_access(settings: Settings, subject: str, surface: str) -> bool:
         return False
 
 
-async def _checked_cognito_access(settings: Settings, subject: str, surface: str) -> bool:
+async def _checked_cognito_access(settings: Settings | ClaimCustomerSessionSettings, subject: str, surface: str) -> bool:
     try:
         return await asyncio.to_thread(_cognito_access, settings, subject, surface)
     except (BotoCoreError, ClientError) as exc:
@@ -383,21 +401,26 @@ async def admin_totp(request: Request, body: dict) -> Response:
 
 
 async def _session(request: Request, surface: str, *, allow_expired_access: bool = False) -> Session:
-    if surface not in {"customer", "admin"}:
+    app_state = getattr(request.scope.get("app"), "state", None)
+    claim_settings = getattr(app_state, "claim_customer_session_settings", None)
+    if surface not in {"customer", "admin"} or (claim_settings is not None and surface != "customer"):
         raise HTTPException(404)
     session_id = request.cookies.get(SESSION_COOKIE, "")
+    if not session_id:
+        raise HTTPException(401, "로그인이 필요합니다.")
+    settings = claim_settings() if claim_settings is not None else None
     store = get_store()
-    session = await asyncio.to_thread(store.read_session, session_id) if session_id else None
+    session = await asyncio.to_thread(store.read_session, session_id)
     if not session or session.surface != surface:
         raise HTTPException(401, "로그인이 필요합니다.")
     if not allow_expired_access and session.access_expires is not None and session.access_expires <= time.time():
         raise HTTPException(401, "세션 갱신이 필요합니다.")
-    principal = await asyncio.to_thread(store.principal_record if
-        os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED') == 'true' else store.principal, session.subject)
+    strict_principal = settings is not None or os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED') == 'true'
+    principal = await asyncio.to_thread(store.principal_record if strict_principal else store.principal, session.subject)
     if principal is None:
         await asyncio.to_thread(store.delete_session, session_id)
         raise HTTPException(401, '계정 상태가 없거나 삭제되었습니다.')
-    if os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED') == 'true':
+    if strict_principal:
         from .account_withdrawal import WithdrawalConflict, _integer
         try:
             _integer(principal.get('epoch'))
@@ -411,7 +434,8 @@ async def _session(request: Request, surface: str, *, allow_expired_access: bool
             or (surface == "admin" and principal.get("admin_blocked"))):
         await asyncio.to_thread(store.delete_session, session_id)
         raise HTTPException(401, "세션 권한이 회수되었습니다.")
-    if not await _checked_cognito_access(Settings.from_env(), session.subject, surface):
+    if not await _checked_cognito_access(settings if settings is not None else Settings.from_env(),
+                                         session.subject, surface):
         await asyncio.to_thread(store.delete_session, session_id)
         raise HTTPException(401, "현재 계정 권한이 없습니다.")
     return session
