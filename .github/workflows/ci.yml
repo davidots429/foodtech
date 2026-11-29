@@ -341,6 +341,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCredentialRegistrationRuntime-dev FoodtechCredentialRegistrationTls-dev --strict --no-lookups -c provisionCredentialRegistrationRuntime=true -c provisionCredentialRegistrationTls=true --output /tmp/foodtech-credential-registration-runtime > /dev/null
           python3 ../../tests/config/check_credential_registration_runtime.py /tmp/foodtech-credential-registration-runtime/FoodtechCredentialRegistrationRuntime-dev.template.json /tmp/foodtech-credential-registration-runtime/FoodtechCredentialRegistrationTls-dev.template.json 123456789012
+      - name: Check opt-in private customer chat runtime
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerCoreRuntime-dev FoodtechCustomerChatRuntime-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includePrivateCredentialRegistration=true -c includeCustomerCoreCooking=true -c includeCustomerCoreCombiFile=true -c includeCustomerLocalChat=true -c provisionCustomerCoreRuntime=true -c provisionCustomerChatRuntime=true --output /tmp/foodtech-customer-chat-runtime > /dev/null
+          python3 ../../tests/config/check_customer_chat_runtime.py /tmp/foodtech-customer-chat-runtime/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-customer-chat-runtime/FoodtechCustomerCoreRuntime-dev.template.json /tmp/foodtech-customer-chat-runtime/FoodtechCustomerChatRuntime-dev.template.json
       - name: Check private customer chat TLS stores
         working-directory: infra/cdk
         run: |

@@ -54,6 +54,7 @@ import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimIntakeTaskStack } from "./ai-claim-intake-task.js";
 import { CustomerWebRuntimeStack } from "./customer-web-runtime.js";
 import { CustomerCoreRuntimeStack } from "./customer-core-runtime.js";
+import { CustomerChatRuntimeStack } from "./customer-chat-runtime.js";
 import { CustomerChatTlsStack } from "./customer-chat-tls.js";
 import { CredentialRegistrationTlsStack } from "./credential-registration-tls.js";
 import { CredentialRegistrationRuntimeStack } from "./credential-registration-runtime.js";
@@ -98,6 +99,11 @@ if (app.node.tryGetContext("provisionCustomerWebRuntime") === "true") {
 }
 if (app.node.tryGetContext("provisionCustomerCoreRuntime") === "true") {
   const runtime = new CustomerCoreRuntimeStack(app, `FoodtechCustomerCoreRuntime-${stage}`, { env }, stage);
+  Tags.of(runtime).add("Project", "foodtech");
+  Tags.of(runtime).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionCustomerChatRuntime") === "true") {
+  const runtime = new CustomerChatRuntimeStack(app, `FoodtechCustomerChatRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
 }

@@ -625,3 +625,12 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 외부 IPv4 TCP 443 송신 후보는 Worker 그룹에만 추가한다. 이 네트워크 규칙은 공급자 도메인을 제한하지 않는다. 실제 적용 전 외부 시험의 공급자 계정·데이터·실행 횟수, HTTPS 송신 범위와 NAT 비용·정리를 함께 검토한다. 이 옵션은 ECS Service, 예약 또는 자동 실행을 생성하지 않는다.
 
 `includeAiClaimWorkerAwsOnly=true`는 기존 격리 서브넷과 Worker 전용 보안 그룹을 출력한다. Worker의 TCP 443 송신은 AWS 인터페이스 엔드포인트 그룹과 S3·DynamoDB Prefix List로 제한하고, 그 서브넷에는 인터넷 기본 경로를 추가하지 않는다. 외부 모델 호출 없이 만료 Claim 정리와 SQS 수신·확인을 시험할 때 사용한다. 두 Worker 네트워크 옵션 중 하나를 선택한다.
+
+
+### 개발용 고객 로컬 채팅 런타임
+
+기존 Core와 사설 Foundation을 배포할 때만 `includeCustomerLocalChat=true`로 선택한다. 별도 `provisionCustomerChatRuntime=true`는 Gateway Task와 정지 상태의 서비스를 등록한다. Gateway는 기존 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. Foundation의 사설 A 레코드와 Gateway 송신 규칙은 같은 검토된 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹과 TCP 8449, 추론 호스트 수신은 전용 Gateway 보안 그룹과 TCP 8450에 한정한다.
+
+적용 전 Cloud Map namespace와 hosted zone이 모두 Foundation VPC에 연결되어 있는지 확인한다. `CustomerChatInferencePrivateIp`가 담당 호스트의 고정 사설 IP인지, `CustomerChatInferenceHostSecurityGroupId`가 그 ENI에 붙은 전용 그룹인지 확인한다. 이 정의에는 추론 호스트 리소스가 없다. 호스트에서 Ollama를 루프백에 바인딩하고, 추론 릴레이에 검토한 서버 Secret 버전의 인증서·키를 안전한 초기화 경로로 전달한다. 실행 시 인스턴스 프로파일, Task 역할, AWS 자격증명 없이 기동되는지 검증한다.
+
+동일한 리뷰에서 선택한 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트의 ARN과 Secret 버전 ID를 Foundation의 Secrets Manager endpoint 정책과 각 Task에 동일하게 설정한다. Task 실행 역할은 해당 버전에만 접근하며 애플리케이션 역할은 TLS 저장소에 접근하지 않는다. 기본 서비스 수는 0이다. 승인된 모델과 공급자·프로젝트 월 한도를 확인하고, 고객 한도 자동 준비를 켜려면 승인된 월 호출 회수를 명시한다. AWS 적용과 실제 기동, 인증서 유효 기간 내 종단간 시험은 별도 검토한다.

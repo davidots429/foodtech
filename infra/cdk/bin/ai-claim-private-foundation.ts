@@ -2,10 +2,14 @@ import { CfnOutput, CfnParameter, CfnRule, Fn, Stack, StackProps, Token } from "
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as route53 from "aws-cdk-lib/aws-route53";
 import { addClaimWorkerSubnet } from "./ai-claim-worker-network.js";
 import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
+import { customerChatGatewayInferenceTlsName, customerChatGatewayTlsName, customerCoreChatTlsName } from "./customer-chat-tls.js";
+import { customerChatGatewayLogGroup, customerChatGatewayPort, customerChatInferenceLabel,
+  customerChatInferencePort, customerChatNamespace, customerChatTlsParameters } from "./customer-chat-network-contract.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
   customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
@@ -29,6 +33,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const coreEnabled = this.node.tryGetContext("includeCustomerCoreApi") === "true";
     if (coreEnabled && (!cognitoAccess || !includeCustomerProxy)) {
       throw new Error("Customer Core requires the Cognito route and dedicated customer proxy");
+    }
+    const chatEnabled = this.node.tryGetContext("includeCustomerLocalChat") === "true";
+    if (chatEnabled && !coreEnabled) {
+      throw new Error("Private customer chat requires the Customer Core foundation lane");
     }
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     if (registrationEnabled && !coreEnabled) {
@@ -64,6 +72,18 @@ export class AiClaimPrivateFoundationStack extends Stack {
       "Reviewed complete Secrets Manager TLS ARN for this peer");
     const intakeTls = tls("IntakeTlsMaterialArn", claimIntakeTlsName);
     const businessTls = tls("BusinessTlsMaterialArn", claimBusinessTlsName);
+    const chat = chatEnabled ? {
+      core: customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName, false),
+      gateway: customerChatTlsParameters(this, "ChatGateway", customerChatGatewayTlsName, false),
+      relayClient: customerChatTlsParameters(this, "ChatGatewayInference", customerChatGatewayInferenceTlsName, false),
+      hostIp: parameter("CustomerChatInferencePrivateIp", "^10[.]45[.]0[.](?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$",
+        "Reviewed static role-free inference host private IPv4 in the foundation VPC"),
+      hostGroup: new CfnParameter(this, "CustomerChatInferenceHostSecurityGroupId", {
+        type: "AWS::EC2::SecurityGroup::Id", description: "Dedicated group attached to the reviewed inference host private ENI",
+      }).valueAsString,
+      zone: parameter("CustomerChatHostedZoneId", "^Z[A-Z0-9]+$",
+        "Hosted zone ID of the existing ai-claim.foodtech.internal private Cloud Map namespace in this VPC"),
+    } : undefined;
     const registration = registrationEnabled ? {
       serverTls: tls("RegistrationTlsMaterialArn", credentialRegistrationTlsName),
       coreTls: tls("CustomerCoreRegistrationTlsMaterialArn", customerCoreRegistrationTlsName),
@@ -152,6 +172,28 @@ export class AiClaimPrivateFoundationStack extends Stack {
       core.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
       core.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Cognito public HTTPS via the reviewed NAT route");
       new CfnOutput(this, "CustomerCoreApiSecurityGroupId", { value: core.securityGroupId });
+      if (chat) {
+        const gateway = group("CustomerChatGateway", "Private customer chat Gateway with role-free inference uplink");
+        connectEndpoints(gateway);
+        gateway.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+        core.addEgressRule(gateway, ec2.Port.tcp(customerChatGatewayPort), "Private chat Gateway mTLS");
+        gateway.addIngressRule(core, ec2.Port.tcp(customerChatGatewayPort), "Only Customer Core over mTLS");
+        new ec2.CfnSecurityGroupEgress(this, "ChatToReviewedInferenceHost", {
+          groupId: gateway.securityGroupId, cidrIp: Fn.join("", [chat.hostIp, "/32"]),
+          ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
+          description: "Only the reviewed private inference host relay",
+        });
+        new ec2.CfnSecurityGroupIngress(this, "ChatInferenceFromGateway", {
+          groupId: chat.hostGroup, sourceSecurityGroupId: gateway.securityGroupId,
+          ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
+          description: "Only the private chat Gateway mTLS client",
+        });
+        new route53.CfnRecordSet(this, "ChatInferenceAddress", {
+          hostedZoneId: chat.zone, name: `${customerChatInferenceLabel}.${customerChatNamespace}.`,
+          type: "A", ttl: "10", resourceRecords: [chat.hostIp],
+        });
+        new CfnOutput(this, "CustomerChatGatewaySecurityGroupId", { value: gateway.securityGroupId });
+      }
       if (registration) {
         const service = group("CredentialRegistration", "Isolated private credential registration listener");
         connectEndpoints(service);
@@ -212,6 +254,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (registration) {
       streams.push(`arn:aws:logs:${region}:${account}:log-group:${credentialRegistrationLogGroup}:log-stream:app/registration/*`);
     }
+    if (chat) {
+      streams.push(`arn:aws:logs:${region}:${account}:log-group:${customerChatGatewayLogGroup}:log-stream:chat/gateway/*`);
+    }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
     ]);
@@ -219,6 +264,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["secretsmanager:GetSecretValue"], [
         intakeTls, businessTls, ...(registration ? [registration.serverTls, registration.coreTls] : []),
       ]),
+      ...(chat ? [chat.core, chat.gateway, chat.relayClient].map(bundle => new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions: ["secretsmanager:GetSecretValue"], resources: [bundle.secret],
+        conditions: { StringEquals: { "aws:PrincipalAccount": account, "secretsmanager:VersionId": bundle.version } },
+      })) : []),
     ]);
     endpoint("Kms", ec2.InterfaceVpcEndpointAwsService.KMS, [
       allow(["kms:GenerateMac"], [pseudonym]),
