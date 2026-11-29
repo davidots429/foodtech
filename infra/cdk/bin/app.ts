@@ -54,6 +54,7 @@ import { aiClaimIntake } from "./ai-claim-intake.js";
 import { AiClaimIntakeTaskStack } from "./ai-claim-intake-task.js";
 import { CustomerWebRuntimeStack } from "./customer-web-runtime.js";
 import { CustomerCoreRuntimeStack } from "./customer-core-runtime.js";
+import { CustomerChatTlsStack } from "./customer-chat-tls.js";
 import { CredentialRegistrationTlsStack } from "./credential-registration-tls.js";
 import { CredentialRegistrationRuntimeStack } from "./credential-registration-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
@@ -99,6 +100,12 @@ if (app.node.tryGetContext("provisionCustomerCoreRuntime") === "true") {
   const runtime = new CustomerCoreRuntimeStack(app, `FoodtechCustomerCoreRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionCustomerChatTls") === "true") {
+  const tls = new CustomerChatTlsStack(app, `FoodtechCustomerChatTls-${stage}`,
+    { env, terminationProtection: true }, stage);
+  Tags.of(tls).add("Project", "foodtech");
+  Tags.of(tls).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionCredentialRegistrationTls") === "true") {
   const tls = new CredentialRegistrationTlsStack(app, `FoodtechCredentialRegistrationTls-${stage}`,
