@@ -24,7 +24,9 @@ from foodtech_contracts.tonkatsu_result_view import parse_fryer_review_scope, va
 from foodtech_contracts.tonkatsu_transaction_conditions import TonkatsuTransactionConditions
 
 
-router = APIRouter(prefix="/api/customer/ai", tags=["ai"])
+CUSTOMER_AI_PREFIX = "/api/customer/ai"
+router = APIRouter(prefix=CUSTOMER_AI_PREFIX, tags=["ai"])
+external_router = APIRouter()
 
 
 class GuidanceRequest(BaseModel):
@@ -594,7 +596,7 @@ async def cooking_chat(request: Request, body: CookingChatRequest) -> dict:
     return {**result, "context_job_version": context["job_version"], "context_process_view": context["process_view"]}
 
 
-@router.post("/external/preview", status_code=201)
+@external_router.post("/external/preview", status_code=201)
 async def external_preview(request: Request, body: ExternalPreviewRequest) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
@@ -610,7 +612,7 @@ async def external_preview(request: Request, body: ExternalPreviewRequest) -> di
         raise HTTPException(502, "외부 실행 견적을 만들지 못했습니다.") from None
 
 
-@router.post("/external/quotes/{quote_id}/confirm")
+@external_router.post("/external/quotes/{quote_id}/confirm")
 async def external_confirm(request: Request, quote_id: str, body: ExternalConfirmRequest) -> JSONResponse:
     session = await _session(request, "customer")
     _csrf(request, session)
@@ -649,7 +651,7 @@ async def _external_execution_status(execution_id: str, tenant_id: str) -> Exter
         raise HTTPException(502, "실행 상태를 읽지 못했습니다.") from None
 
 
-@router.get("/executions/{execution_id}/status")
+@external_router.get("/executions/{execution_id}/status")
 async def execution_status(request: Request, execution_id: str) -> JSONResponse:
     session = await _session(request, "customer")
     if len(execution_id) != 36:
@@ -658,7 +660,7 @@ async def execution_status(request: Request, execution_id: str) -> JSONResponse:
     return JSONResponse(status.model_dump(), headers={"Cache-Control": "no-store"})
 
 
-@router.get("/executions/{execution_id}/events")
+@external_router.get("/executions/{execution_id}/events")
 async def external_status_events(request: Request, execution_id: UUID) -> StreamingResponse:
     async def load():
         return await _external_execution_status(str(execution_id), session.subject)
@@ -694,3 +696,6 @@ async def invoke_tonkatsu_recipe_execution(request: Request, execution_id: UUID)
 async def invoke_combi_recipe_execution(request: Request, execution_id: UUID):
     from .combi_customer_invocation import invoke_customer_combi
     return await invoke_customer_combi(request,execution_id)
+
+
+router.include_router(external_router)
