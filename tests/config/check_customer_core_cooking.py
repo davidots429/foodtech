@@ -25,21 +25,31 @@ if __name__ == "__main__":
     baseline, enabled, account = sys.argv[1:]
     region = "ap-southeast-2"
     role_caller = {"aws:RequestedRegion": region}
-    endpoint_caller = {"aws:PrincipalAccount": account}
+    endpoint_caller = {"aws:PrincipalAccount": account, "aws:RequestedRegion": region}
     uuid = "????????-????-????-????-????????????"
     job = f"SCOPE#USER#{uuid}#JOB#{uuid}"
     listing = f"SCOPE#USER#{uuid}#JOBS"
     aggregate = f"SCOPE#USER#{uuid}#AGGREGATE#" + "?" * 64
     table = f"arn:aws:dynamodb:{region}:{account}:table/foodtech-cooking-jobs-dev"
 
-    def work_statements(caller):
+    def work_statements(caller, *, endpoint=False):
+        job_keys = [job]
+        listed, aggregated = listing, aggregate
+        if endpoint:
+            job_keys = [f"SCOPE#USER#*#JOB#{first}*" for first in "0123456789abcdef"]
+            listed, aggregated = "SCOPE#USER#*#JOBS", "SCOPE#USER#*#AGGREGATE#*"
+        def conditions(keys, operation):
+            checks = condition(keys, caller, operation)
+            if endpoint:
+                checks["ArnEquals"] = {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}}
+            return checks
         return [
             {"Action": actions, "Resource": table, "Effect": "Allow",
-             "Condition": condition(keys, caller, operation)}
+             "Condition": conditions(keys, operation)}
             for actions, keys, operation in [
-                (["dynamodb:GetItem", "dynamodb:Query"], [job, listing, aggregate], "read"),
-                (["dynamodb:PutItem", "dynamodb:UpdateItem"], [job, listing, aggregate], "mutation"),
-                ("dynamodb:ConditionCheckItem", [job, aggregate], "condition-check"),
+                (["dynamodb:GetItem", "dynamodb:Query"], [*job_keys, listed, aggregated], "read"),
+                (["dynamodb:PutItem", "dynamodb:UpdateItem"], [*job_keys, listed, aggregated], "mutation"),
+                ("dynamodb:ConditionCheckItem", [*job_keys, aggregated], "condition-check"),
             ]
         ]
 
@@ -78,5 +88,5 @@ if __name__ == "__main__":
     new_policy = after[endpoint]["Properties"]["PolicyDocument"]["Statement"]
     assert [item for item in new_policy if item["Resource"] != table] == old_policy
     assert [item for item in new_policy if item["Resource"] == table] == [
-        {**item, "Principal": {"AWS": "*"}} for item in work_statements(endpoint_caller)
+        {**item, "Principal": {"AWS": "*"}} for item in work_statements(endpoint_caller, endpoint=True)
     ]

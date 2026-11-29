@@ -103,6 +103,8 @@ def verify(baseline, foundation, tasks, account):
         scoped = compare_endpoint(original[logical], changed[logical], account)
         assert len(scoped) == len(exact[name])
         assert all(entry in scoped for entry in exact[name]), name
+        statements = policy_statements(changed[logical])
+        verify_endpoint_wildcards(statements)
         size = policy_size_bound(changed[logical]["Properties"]["PolicyDocument"], account)
         assert size <= 20_480, (name, size)
         print(f"{name}: at most {size} endpoint policy characters")
@@ -132,12 +134,27 @@ def endpoint_policy(policy, name):
     return result
 
 
+def verify_endpoint_wildcards(statements):
+    # PrivateLink string wildcard operands need six contiguous literal characters
+    # immediately before or after each wildcard. IAM role conditions are separate.
+    for statement in statements:
+        for operator, fields in statement.get("Condition", {}).items():
+            if "StringLike" not in operator and "StringNotLike" not in operator:
+                continue
+            for operand in fields.values():
+                for pattern in operand if isinstance(operand, list) else [operand]:
+                    assert isinstance(pattern, str), pattern
+                    for wildcard in re.finditer(r"[?*]", pattern):
+                        assert re.search(r"[^?*]{6}$", pattern[:wildcard.start()]) or re.match(
+                            r"[^?*]{6}", pattern[wildcard.end():]), (operator, pattern)
+
+
 def policy_size_bound(document, account):
     # Replace variable values with conservative lengths before checking the
     # compact endpoint document. Keeping any intrinsic syntax adds margin.
     def expanded(value):
         if isinstance(value, dict) and set(value) == {"Ref"}:
-            return f"arn:aws:iam::{account}:role/" + "r" * 64 if value["Ref"] in ROLE_PARAMETERS else "x" * 200
+            return f"arn:aws:iam::{account}:role/" + "r" * 64 if value["Ref"].endswith("RoleArn") else "x" * 200
         if isinstance(value, dict):
             return {key: expanded(part) for key, part in value.items()}
         if isinstance(value, list):

@@ -154,17 +154,19 @@ def verify_network(template, baseline, proxy, account):
     assert new_kms[-1]["Resource"] == {"Ref": "CustomerCoreAuthRefreshKeyArn"}
     assert new_kms[-1]["Action"] == ["kms:GenerateDataKey", "kms:Decrypt"]
     assert new_kms[-1]["Condition"] == {
-        "StringEquals": {"aws:PrincipalAccount": account, **KMS_CONTEXT},
-        "StringLike": {"kms:EncryptionContext:session_hash": "?" * 64},
+        "StringEquals": {"aws:PrincipalAccount": account, "aws:RequestedRegion": REGION, **KMS_CONTEXT},
+        "Null": {"kms:EncryptionContext:session_hash": "false"},
+        "ArnEquals": {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}},
     }
     old_dynamo, new_dynamo = statements("VpcClaimTables")
     assert new_dynamo[:-1] == old_dynamo
     assert new_dynamo[-1]["Action"] == "dynamodb:GetItem"
     assert new_dynamo[-1]["Resource"] == f"arn:aws:dynamodb:{REGION}:{account}:table/{TIER_TABLE}"
     assert new_dynamo[-1]["Condition"] == {
-        "StringEquals": {"aws:PrincipalAccount": account},
-        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [TIER_KEY]},
+        "StringEquals": {"aws:PrincipalAccount": account, "aws:RequestedRegion": REGION},
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["TENANT#*"]},
         "Null": {"dynamodb:LeadingKeys": "false"},
+        "ArnEquals": {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}},
     }
     instructions = proxy["Resources"]["ProxyToCoreIngress"]["Properties"]
     assert instructions["SourceSecurityGroupId"] == {"Ref": "CustomerProxySecurityGroupId"}
@@ -297,7 +299,7 @@ def verify_registration_network(template, baseline, account):
     assert write["Resource"] == f"arn:aws:dynamodb:{REGION}:{account}:table/foodtech-ai-credential-vault-dev"
     assert write["Condition"] == {
         "StringEquals": {**role, "dynamodb:EnclosingOperation": "TransactWriteItems"},
-        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["CREDENTIAL#????????-????-????-????-????????????"]},
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["CREDENTIAL#*"]},
         "Null": {"dynamodb:LeadingKeys": "false"},
     }
     conditions = [item["Condition"]["StringEquals"] for item in after[-4:]]
@@ -321,7 +323,10 @@ def verify_access_only(template, promotion):
     assert service["CoreService"]["Properties"]["DesiredCount"] == {"Ref": "DesiredCount"}
     assert service["CoreService"]["Properties"]["TaskDefinition"] == {"Ref": "CoreTask"}
     assert template["Metadata"]["AWSToolsMetrics"]["AWSAgentToolkit"] == "aws-cloudformation@3"
-    assert not template.get("Outputs")
+    role, = [key for key in access if key.startswith("BusinessRole") and access[key]["Type"] == "AWS::IAM::Role"]
+    arn = {"Value": {"Fn::GetAtt": [role, "Arn"]}}
+    assert template["Outputs"] == {"CustomerCoreBusinessRoleArn": arn}
+    assert promotion["Outputs"]["CustomerCoreBusinessRoleArn"] == arn
     assert template.get("Rules", {}) == {
         key: rule for key, rule in promotion.get("Rules", {}).items() if key == "CheckBootstrapVersion"
     }
