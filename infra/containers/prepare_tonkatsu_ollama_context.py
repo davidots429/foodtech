@@ -119,10 +119,12 @@ def prepare_context(model_store: Path | None, output: Path, base_image: str) -> 
         model_output.chmod(0o755)
         for directory in (path for path in model_output.rglob("*") if path.is_dir()):
             directory.chmod(0o755)
+        shutil.copyfile(Path(__file__).with_name("harden_ollama_noble.sh"), output / "harden_ollama_noble.sh")
         (output / "Dockerfile").write_text(
             f"""FROM {base_image}
-COPY models/ /opt/foodtech/ollama-models/
 USER 0:0
+RUN --mount=type=bind,source=harden_ollama_noble.sh,target=/tmp/harden_ollama_noble.sh,ro /bin/sh /tmp/harden_ollama_noble.sh
+COPY models/ /opt/foodtech/ollama-models/
 RUN install -d -m 0700 -o 65532 -g 65532 /run/foodtech-ollama
 VOLUME ["/run/foodtech-ollama"]
 ENV OLLAMA_MODELS=/opt/foodtech/ollama-models \\

@@ -72,7 +72,7 @@ jobs:
           stage="$(mktemp -d "$RUNNER_TEMP/tonkatsu-ollama.XXXXXX")"
           trap 'rm -rf -- "$stage"' EXIT
           python3 infra/containers/prepare_tonkatsu_ollama_context.py --from-registry --output "$stage/context"
-          docker build --platform linux/amd64 --network none \
+          docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=https://github.com/davidots429/foodtech" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag foodtech-tonkatsu-ollama:reviewed "$stage/context"
@@ -80,9 +80,12 @@ jobs:
       - name: Run offline CPU smoke test before obtaining AWS credentials
         if: inputs.operation == 'build' || inputs.operation == 'publish'
         run: |
+          manifest_hash="$(PYTHONPATH=infra/containers python3 -c 'from prepare_tonkatsu_ollama_context import MANIFEST_SHA256; print(MANIFEST_SHA256)')"
           timeout 300 docker run --rm --network none --read-only --cap-drop ALL \
+            --env EXPECTED_MODEL_MANIFEST_SHA="$manifest_hash" \
             --security-opt no-new-privileges --entrypoint /bin/sh foodtech-tonkatsu-ollama:reviewed -eu -c '
               test "$(id -u)" = 65532
+              printf "%s  %s\n" "$EXPECTED_MODEL_MANIFEST_SHA" "$OLLAMA_MODELS/manifests/registry.ollama.ai/library/llama3.1/8b" | sha256sum -c -
               test "$OLLAMA_HOST" = 127.0.0.1:11434
               test "$OLLAMA_NO_CLOUD" = 1
               /bin/ollama serve >"$TMPDIR/server.log" 2>&1 &

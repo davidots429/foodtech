@@ -48,14 +48,39 @@ class TonkatsuOllamaContextTests(unittest.TestCase):
                          self.manifest.read_bytes())
         self.assertTrue((self.output / "models" / "manifests-v2").is_dir())
         self.assertEqual(len(list((self.output / "models" / "blobs").iterdir())), 2)
-        self.assertEqual({path.name for path in self.output.iterdir()}, {"Dockerfile", "models"})
+        self.assertEqual({path.name for path in self.output.iterdir()}, {"Dockerfile", "harden_ollama_noble.sh", "models"})
+        expected_hardening = SCRIPT.with_name("harden_ollama_noble.sh").read_bytes()
+        self.assertEqual((self.output / "harden_ollama_noble.sh").read_bytes(), expected_hardening)
         dockerfile = (self.output / "Dockerfile").read_text()
+        self.assertLess(dockerfile.index("RUN --mount=type=bind"), dockerfile.index("COPY models/"))
         self.assertIn(f"FROM {self.base_image}\n", dockerfile)
         self.assertIn("OLLAMA_HOST=127.0.0.1:11434", dockerfile)
         self.assertIn("OLLAMA_NO_CLOUD=1", dockerfile)
         self.assertIn('VOLUME ["/run/foodtech-ollama"]', dockerfile)
         self.assertIn("TMPDIR=/run/foodtech-ollama", dockerfile)
         self.assertIn("USER 65532:65532", dockerfile)
+
+    def test_hardening_pins_signed_snapshot_and_keeps_the_manifest_smoke_offline(self):
+        patch_script = SCRIPT.with_name("harden_ollama_noble.sh").read_text()
+        self.assertIn("https://snapshot.ubuntu.com/ubuntu/20261129T120000Z/", patch_script)
+        self.assertIn("Suites: noble noble-security noble-updates", patch_script)
+        self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", patch_script)
+        self.assertIn("Acquire::Retries=0", patch_script)
+        self.assertIn("APT::Update::Error-Mode=any update", patch_script)
+        self.assertNotIn("Check-Valid-Until: no", patch_script)
+        self.assertIn('test "$actual" = "$expected"', patch_script)
+        pins = patch_script.split("done <<'VERSIONS'\n", 1)[1].split("\nVERSIONS", 1)[0]
+        self.assertEqual(dict(line.split() for line in pins.splitlines()), {
+            "apt": "2.8.4ubuntu0.1", "elfutils": "0.190-1.1ubuntu0.2",
+            "expat": "2.6.1-2ubuntu0.7", "glibc": "2.39-0ubuntu8.12",
+            "pcre2": "10.42-4ubuntu2.2", "perl": "5.38.2-3.2ubuntu0.7",
+        })
+        workflow = SCRIPT.parents[2] / ".github/workflows/publish-tonkatsu-ollama-image.yml"
+        steps = workflow.read_text()
+        smoke = steps.split("Run offline CPU smoke test", 1)[1].split("Obtain short-lived", 1)[0]
+        self.assertIn("--network none --read-only --cap-drop ALL", smoke)
+        self.assertIn("import MANIFEST_SHA256", smoke)
+        self.assertIn("sha256sum -c -", smoke)
 
     def test_registry_reconstructs_same_reviewed_manifest_and_verifies_blobs(self):
         upstream = self.manifest.read_bytes()
