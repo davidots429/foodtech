@@ -10,6 +10,7 @@ dependencies = [
     "foodtech-contracts",
     "httpx>=0.28,<1",
     "litellm-core==1.108.1",
+    "openai==3.46.0",
     "uvicorn>=0.35,<1",
 ]
 
