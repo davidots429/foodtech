@@ -162,7 +162,12 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
     if (requestActive.current) return;
     requestActive.current = true;
     setBusy(true); setError("");
-    try { setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(lookup.trim())}`)); setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare(""); }
+    try {
+      const opened = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(lookup.trim())}`);
+      setMeal(current => current?.meal.meal_batch_id === opened.meal.meal_batch_id &&
+        current.meal.version > opened.meal.version ? current : opened);
+      setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare("");
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : "배치를 찾지 못했습니다."); }
     finally { requestActive.current = false; setBusy(false); }
   }
@@ -303,7 +308,7 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
   const products = meal?.mackerel.products ?? [];
   const chosen = selectedProducts ?? products.slice(0, 3).map(product => product.product_id);
   return <section><h2>밥·고등어 합성 식사 배치</h2>
-    {fileOnly ? <p>이 시연에서는 배치를 생성·조회하고 합성 JSONL 파일을 연결해 관찰 요약을 볼 수 있습니다.</p>
+    {fileOnly ? <p>이 시연에서는 배치를 생성·조회하고 밥 전처리를 기록할 수 있습니다. 합성 JSONL 파일을 연결하면 관찰 요약을 볼 수 있습니다.</p>
       : <p>밥을 인양한 뒤 오븐을 건열로 전환하고 고등어를 조리하는 시연입니다. 장비를 제어하지 않습니다.</p>}
     <div className="field-grid">
       <label>장비 규모<select value={size} onChange={event => {
@@ -329,9 +334,13 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
       <p>밥: 유효 수분비 {meal.rice.effective_water_ratio} · {meal.rice.water_ratio_status === "NORMAL" ? "권장 범위" : "권장 범위 밖"} · 목표 추가 물 {meal.rice.target_added_water_kg ?? "계산 불가"} kg</p>
       <p>내용물·팬 {meal.rice.payload_kg} kg · 랙 포함 {meal.rice.gross_kg} kg</p>
       <p>밥 작업 <code>{meal.rice.job_id}</code> → 모드 전환 <code>{meal.transition.transition_id}</code> → 고등어 작업 <code>{meal.mackerel.job_id}</code></p>
-      {!fileOnly && <RicePreparation key={`rice-preparation-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} version={meal.meal.version}
+      <RicePreparation key={`rice-preparation-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} version={meal.meal.version}
         editable={meal.meal.status === "PREPARING_RICE"} current={meal.rice.rice_preparation} csrf={csrf}
-        onSaved={async () => setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(meal.meal.meal_batch_id)}`))} />}
+        onSaved={async () => {
+          const updated = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(meal.meal.meal_batch_id)}`);
+          setMeal(current => current?.meal.meal_batch_id === updated.meal.meal_batch_id &&
+            current.meal.version <= updated.meal.version ? updated : current);
+        }} />
       {meal.meal.source ? <p>연결된 합성 Mock: {meal.meal.source.device_id} · 원표본 {meal.meal.source.record_count}건 · SHA-256 <code>{meal.meal.source.raw_sha256}</code></p>
         : meal.meal.status === "PREPARING_RICE" && <div><p>별도 Mock에서 위 식사·작업 ID로 생성한 JSONL 원표본을 조리 시작 전에 연결할 수 있습니다.{!fileOnly && " 판정은 이후 단계에서 수행합니다."}</p>
           <label>합성 장비 ID<input value={sourceDevice} maxLength={80} onChange={event => setSourceDevice(event.target.value)} /></label>
