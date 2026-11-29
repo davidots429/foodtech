@@ -2,6 +2,7 @@ import importlib.util
 import os
 from dataclasses import asdict
 from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -74,6 +75,31 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
             entrypoint.main()
             make_directory.assert_not_called()
             self.assertEqual(execute.call_args.args[1], ["python", "-m", "foodtech_business_api.serve_customer_core_api"])
+
+    def test_container_materializes_only_the_opted_in_registration_tls_files(self):
+        path = ROOT / "infra/containers/ai_service_entrypoint.py"
+        spec = importlib.util.spec_from_file_location("service_entrypoint", path)
+        entrypoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entrypoint)
+        names = (
+            "FOODTECH_REGISTRATION_PINNED_SERVER_CERT",
+            "FOODTECH_REGISTRATION_CORE_CLIENT_CERT",
+            "FOODTECH_REGISTRATION_CORE_CLIENT_KEY",
+        )
+        material = "-----BEGIN TEST MATERIAL-----\n"
+        env = {"FOODTECH_SERVICE": "customer-core-business-api", "FOODTECH_PRIVATE_REGISTRATION_ENABLED": "true",
+               **{f"{name}_PEM": material for name in names}}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True), \
+             patch.object(entrypoint.tempfile, "mkdtemp", return_value=directory) as create_directory, \
+             patch.object(entrypoint.os, "execvpe") as execute:
+            entrypoint.main()
+            create_directory.assert_called_once_with(prefix="foodtech-tls-", dir="/run/foodtech-tls")
+            exported = execute.call_args.args[2]
+            for name in names:
+                self.assertNotIn(f"{name}_PEM", exported)
+                target = Path(exported[name])
+                self.assertEqual(target.read_text(), material)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
     def test_customer_refresh_uses_only_the_namespaced_session_key(self):
         resource = Mock()

@@ -1,10 +1,11 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
-from foodtech_business_api import credentials
+from foodtech_business_api import combi_read_delivery, credentials
 from foodtech_business_api.main import app
 
 
@@ -30,6 +31,39 @@ class InternalClient:
 
 
 class CustomerCredentialTests(unittest.IsolatedAsyncioTestCase):
+    def test_private_registration_pins_the_fixed_origin_and_disables_redirects(self):
+        environment = {
+            "FOODTECH_PRIVATE_REGISTRATION_ENABLED": "true",
+            "FOODTECH_SERVICE": "customer-core-business-api",
+            "FOODTECH_STAGE": "dev",
+            "FOODTECH_REGISTRATION_PINNED_SERVER_CERT": "/run/foodtech-tls/server",
+            "FOODTECH_REGISTRATION_CORE_CLIENT_CERT": "/run/foodtech-tls/client",
+            "FOODTECH_REGISTRATION_CORE_CLIENT_KEY": "/run/foodtech-tls/key",
+            "FOODTECH_REGISTRATION_URL": "https://other.example.invalid:8444",
+        }
+        with patch.dict(os.environ, environment, clear=True), \
+             patch.object(combi_read_delivery, "_context") as pinned, \
+             patch.object(credentials.httpx, "AsyncClient") as client:
+            origin, connection = credentials._connection()
+            self.assertEqual(origin, "https://registration.ai-claim.foodtech.internal:8444")
+            self.assertEqual(pinned.call_args.args[0].server_certificate, environment["FOODTECH_REGISTRATION_PINNED_SERVER_CERT"])
+            self.assertEqual(pinned.call_args.args[0].broker_certificate, environment["FOODTECH_REGISTRATION_CORE_CLIENT_CERT"])
+            self.assertEqual(pinned.call_args.args[0].broker_key, environment["FOODTECH_REGISTRATION_CORE_CLIENT_KEY"])
+            client.assert_called_once_with(verify=pinned.return_value, timeout=30, trust_env=False, follow_redirects=False)
+            self.assertIs(connection, client.return_value)
+
+    def test_invalid_private_registration_never_falls_back_to_loopback(self):
+        environment = {"FOODTECH_PRIVATE_REGISTRATION_ENABLED": "true",
+                       "FOODTECH_SERVICE": "customer-core-business-api", "FOODTECH_STAGE": "dev"}
+        with patch.object(credentials, "_settings") as legacy:
+            for overrides in ({}, {"FOODTECH_STAGE": "production"}, {"FOODTECH_SERVICE": "claim-business-api"},
+                              {"FOODTECH_PRIVATE_REGISTRATION_ENABLED": "yes"}):
+                with self.subTest(overrides=overrides), patch.dict(os.environ, environment | overrides, clear=True):
+                    with self.assertRaises(credentials.HTTPException) as failure:
+                        credentials._connection()
+                    self.assertEqual(failure.exception.status_code, 503)
+            legacy.assert_not_called()
+
     async def test_customer_identity_and_csrf_are_server_owned(self):
         internal = InternalClient()
         async def session(_request, _surface):

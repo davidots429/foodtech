@@ -19,11 +19,13 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from uuid import uuid4
 from unittest.mock import patch
 
@@ -38,10 +40,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from fastapi import FastAPI, HTTPException
+from starlette.responses import RedirectResponse
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps" / "ai-gateway" / "tests"))
-from test_registry import AtomicClient, MemoryResource  # noqa: E402
+from test_registry import AtomicClient, MemoryResource, MemoryTable  # noqa: E402
 
 from foodtech_ai_gateway import serve as gateway_serve  # noqa: E402
 from foodtech_ai_gateway.claim_check import ClaimCipher  # noqa: E402
@@ -58,8 +62,10 @@ from foodtech_ai_gateway.vault import DynamoCredentialVault  # noqa: E402
 from foodtech_business_api import ai as business_ai  # noqa: E402
 from foodtech_business_api import auth as business_auth  # noqa: E402
 from foodtech_business_api import credentials as business_credentials  # noqa: E402
+from foodtech_business_api.auth_store import CUSTOMER_AUTH_TABLE, get_customer_store  # noqa: E402
 from foodtech_business_api.main import app as business_app  # noqa: E402
 from foodtech_business_api.serve_claim_business_api import app as claim_business_app  # noqa: E402
+from foodtech_business_api.serve_customer_core_api import app as core_business_app  # noqa: E402
 from foodtech_credential_registration.main import app as registration_app  # noqa: E402
 from foodtech_credential_registration.registration import (  # noqa: E402
     CredentialRegistrar, TenantPseudonymizer, TransferKey,
@@ -68,6 +74,7 @@ from foodtech_credential_registration.storage import CredentialWriter  # noqa: E
 
 
 TENANT = "synthetic-browser-customer"
+QUEUED_TENANT = "b6c2a19c-0663-4671-96a3-73bec25d1b26"
 CSRF = "synthetic-browser-csrf"
 DUMMY_KEY = "synthetic-browser-key"
 MODEL = "gpt-4o-mini"
@@ -76,6 +83,10 @@ ACCOUNT = "573693340100"
 REGISTRY_TABLE = "foodtech-ai-execution-registry-dev"
 VAULT_TABLE = "foodtech-ai-credential-vault-dev"
 VAULT_STACK = "FoodtechCredentialVault-dev"
+SYNTHETIC_ISSUER = "https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_Synthetic"
+SYNTHETIC_IDP = "https://login.synthetic.invalid"
+SYNTHETIC_CLIENT = "synthetic-customer-client"
+SYNTHETIC_CODE = "synthetic-customer-code"
 
 
 def free_listener() -> socket.socket:
@@ -126,9 +137,10 @@ def certificates(directory: Path) -> tuple[str, str, str, str, str, str, str]:
 
 
 class SyntheticRegistrar:
-    def __init__(self, registry: DynamoRegistry, secrets: dict[str, bytes]):
+    def __init__(self, registry: DynamoRegistry, secrets: dict[str, bytes], tenant: str = TENANT):
         self.registry = registry
         self.secrets = secrets
+        self.tenant = tenant
         self.private = rsa.generate_private_key(public_exponent=65537, key_size=4096)
         self.transfer = self
 
@@ -143,7 +155,7 @@ class SyntheticRegistrar:
                  ciphertext_base64: str, expected_epoch: int) -> str:
         if expected_epoch != 0:
             raise ValueError("synthetic epoch rejected")
-        if tenant_id != TENANT or provider != "openai" or key_version != "synthetic-v1":
+        if tenant_id != self.tenant or provider != "openai" or key_version != "synthetic-v1":
             raise ValueError("synthetic registration contract rejected")
         plaintext = self.private.decrypt(base64.b64decode(ciphertext_base64, validate=True),
                                          padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
@@ -207,6 +219,27 @@ class SyntheticClaimClient(AtomicClient):
             raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "DeleteItem")
         del self.table.items[locator]
         return {}
+
+
+class SyntheticCustomerAuthTable(MemoryTable):
+    """Adapt the local table double to the shared auth table's single key."""
+
+    def __init__(self):
+        super().__init__()
+        self.items[(f"USER#{QUEUED_TENANT}", "AUTH")] = {"pk": f"USER#{QUEUED_TENANT}", "epoch": 0}
+
+    def get_item(self, *, Key, ConsistentRead):
+        assert Key["pk"].startswith(("CUSTOMER#SESSION#", "USER#"))
+        return super().get_item(Key={**Key, "sk": "AUTH"}, ConsistentRead=ConsistentRead)
+
+    def put_item(self, *, Item, ConditionExpression):
+        assert Item["pk"].startswith(("CUSTOMER#FLOW#", "CUSTOMER#SESSION#"))
+        return super().put_item(Item={**Item, "sk": "AUTH"}, ConditionExpression=ConditionExpression)
+
+    def delete_item(self, *, Key, ReturnValues="NONE"):
+        assert Key["pk"].startswith(("CUSTOMER#FLOW#", "CUSTOMER#SESSION#"))
+        item = self.items.pop((Key["pk"], "AUTH"), None)
+        return {"Attributes": item} if item is not None and ReturnValues == "ALL_OLD" else {}
 
 
 class SyntheticClaimQueue:
@@ -291,8 +324,18 @@ async def wait_for_web(web_url: str) -> None:
 async def smoke_test(created: dict[str, str], web_url: str, release_claim=None) -> dict:
     async with httpx.AsyncClient(base_url=web_url, timeout=90,
                                  trust_env=False) as client:
+        queued = release_claim is not None
+        if queued:
+            unknown = f"/api/customer/ai/executions/{uuid4()}/status"
+            assert (await client.get("/api/customer/me")).status_code == 401
+            assert (await client.get(unknown)).status_code == 401
+            login = await client.get("/api/auth/customer/login", follow_redirects=True)
+            assert login.status_code == 200 and len(login.history) == 3
+            assert client.cookies.get(business_auth.SESSION_COOKIE)
         account = await client.get("/api/customer/me")
-        assert account.status_code == 200 and account.json()["csrf"] == CSRF, f"customer account HTTP {account.status_code}"
+        assert account.status_code == 200, f"customer account HTTP {account.status_code}"
+        csrf = account.json()["csrf"]
+        assert csrf and (queued or csrf == CSRF)
         descriptor_response = await client.get("/api/customer/credentials/transfer-key")
         assert descriptor_response.status_code == 200
         descriptor = descriptor_response.json()
@@ -300,7 +343,7 @@ async def smoke_test(created: dict[str, str], web_url: str, release_claim=None) 
             descriptor["public_key_spki_base64"]))
         ciphertext = public.encrypt(DUMMY_KEY.encode(), padding.OAEP(
             mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-        headers = {"X-CSRF-Token": CSRF}
+        headers = {"X-CSRF-Token": csrf}
         registered = await client.post("/api/customer/credentials", headers=headers,
                                        json={"provider": "openai", "key_version": descriptor["key_version"],
                                              "ciphertext_base64": base64.b64encode(ciphertext).decode()})
@@ -334,10 +377,20 @@ async def smoke_test(created: dict[str, str], web_url: str, release_claim=None) 
                         if data["state"] == "PENDING":
                             release_claim(quote["execution_id"])
             assert states[0] == "PENDING" and states[-1] == "SUCCEEDED", states
-        status = await client.get(f"/api/customer/ai/executions/{quote['execution_id']}/status")
+        status_path = f"/api/customer/ai/executions/{quote['execution_id']}/status"
+        status = await client.get(status_path)
         assert status.status_code == 200 and status.json()["actual_cost_usd"] == "0.0002"
-        return {"registration": True, "preview": True, "consent": True,
-                "synthetic_execution": True, "settlement": True, "mtls": True}
+        result = {"registration": True, "preview": True, "consent": True,
+                  "synthetic_execution": True, "settlement": True, "mtls": True}
+        if queued:
+            session_id = client.cookies[business_auth.SESSION_COOKIE]
+            assert (await client.post("/api/customer/logout", headers=headers)).status_code == 200
+            assert client.cookies.get(business_auth.SESSION_COOKIE) is None
+            replay = {"Cookie": f"{business_auth.SESSION_COOKIE}={session_id}"}
+            assert (await client.get("/api/customer/me", headers=replay)).status_code == 401
+            assert (await client.get(status_path, headers=replay)).status_code == 401
+            result.update(core_login_callback=True, shared_customer_session=True, logout_revoked_claim_session=True)
+        return result
 
 
 def aws_backends():
@@ -390,15 +443,87 @@ def cleanup_aws(resource, period: str, created: dict[str, str]) -> None:
             registry_table.delete_item(Key={"pk": f"{kind}#{identifier}", "sk": sort})
 
 
-async def queued_business_proxy(scope, receive, send):
-    path = scope.get("path", "")
-    claim_path = path.startswith(("/api/customer/ai/external/", "/api/customer/ai/executions/"))
-    target = claim_business_app if claim_path else business_app
-    await target(scope, receive, send)
+def queued_business_proxy(web_url):
+    identity_path = "/api/fixture/customer-authorize"
+    callback_path = "/api/auth/customer/callback"
+    identity_origins = tuple((SYNTHETIC_IDP + path).encode("ascii") for path in ("/oauth2/authorize", "/signup"))
+    identity = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @identity.get(identity_path)
+    async def authorize(redirect_uri: str, client_id: str, state: str, code_challenge: str,
+                        code_challenge_method: str, response_type: str):
+        if (redirect_uri != web_url + callback_path or client_id != SYNTHETIC_CLIENT
+                or code_challenge_method != "S256" or response_type != "code"
+                or len(code_challenge) != 43 or len(state) != 43):
+            raise HTTPException(400, "Invalid synthetic OAuth request")
+        return RedirectResponse(callback_path + "?" + urlencode({"code": SYNTHETIC_CODE, "state": state}), status_code=303)
+
+    async def route(scope, receive, send):
+        path = scope.get("path", "")
+        if path == identity_path:
+            await identity(scope, receive, send)
+            return
+        if path.startswith(("/api/customer/ai/external/", "/api/customer/ai/executions/")):
+            await claim_business_app(scope, receive, send)
+            return
+
+        async def local_identity_redirect(message):
+            # Only the synthetic browser sees the local equivalent of the managed login redirect.
+            if message["type"] == "http.response.start":
+                headers = []
+                for name, value in message["headers"]:
+                    if name == b"location":
+                        origin, separator, query = value.partition(b"?")
+                        if separator and origin in identity_origins:
+                            value = identity_path.encode("ascii") + separator + query
+                    headers.append((name, value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await core_business_app(scope, receive, local_identity_redirect)
+
+    return route
+
+
+def configure_synthetic_customer_auth(context: ExitStack, web_url: str):
+    table = SyntheticCustomerAuthTable()
+
+    def table_by_name(name):
+        assert name == CUSTOMER_AUTH_TABLE
+        return table
+
+    def resource(service_name, *, region_name):
+        assert (service_name, region_name) == ("dynamodb", REGION)
+        return SimpleNamespace(Table=table_by_name)
+
+    get_customer_store.cache_clear()
+    context.callback(get_customer_store.cache_clear)
+    context.enter_context(patch.object(boto3, "resource", side_effect=resource))
+    context.enter_context(patch.object(boto3, "client", side_effect=AssertionError("AWS client access forbidden")))
+
+    async def exchange(settings, client_id, callback, code, verifier):
+        assert (settings.issuer, client_id, callback, code) == (
+            SYNTHETIC_ISSUER, SYNTHETIC_CLIENT, web_url + "/api/auth/customer/callback", SYNTHETIC_CODE,
+        )
+        assert len(verifier) == 64
+        return {"id_token": "synthetic-id", "access_token": "synthetic-access"}
+
+    def claims(token, settings, client_id, use):
+        assert settings.issuer == SYNTHETIC_ISSUER and client_id == SYNTHETIC_CLIENT and token == f"synthetic-{use}"
+        return {"sub": QUEUED_TENANT, "email": "synthetic@example.invalid", "exp": int(time.time()) + 3600}
+
+    def cognito_access(settings, subject, surface):
+        return (settings.issuer, subject, surface) == (SYNTHETIC_ISSUER, QUEUED_TENANT, "customer")
+
+    context.enter_context(patch.object(business_auth, "_exchange", side_effect=exchange))
+    context.enter_context(patch.object(business_auth, "_claims", side_effect=claims))
+    context.enter_context(patch.object(business_auth, "_cognito_access", side_effect=cognito_access))
+    return table
 
 
 async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
     period = datetime.now(timezone.utc).strftime("%Y-%m")
+    tenant = QUEUED_TENANT if queued else TENANT
     resource = None
     if aws and queued:
         raise ValueError("queued browser harness uses synthetic resources only")
@@ -412,9 +537,9 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
                                   client=factory(registry_resource.table), auth_table="auth-test")
         if queued:
             registry.client.registry = registry
-            registry.client.auth_states[f"USER#{TENANT}"] = {"epoch": 0}
+            registry.client.auth_states[f"USER#{tenant}"] = {"epoch": 0}
         secrets: dict[str, bytes] = {}
-        registrar = SyntheticRegistrar(registry, secrets)
+        registrar = SyntheticRegistrar(registry, secrets, tenant)
         vault = SyntheticVault(secrets)
     created: dict[str, str] = {}
     temp = tempfile.TemporaryDirectory(prefix="foodtech-synthetic-browser-")
@@ -429,7 +554,7 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
                                     input_cost_ceiling_usd=Decimal("0.000001"),
                                     output_cost_ceiling_usd=Decimal("0.000001"),
                                     price_version="synthetic-v1"))
-        registry.create_limit("TENANT", TENANT, Decimal("1"), calls_remaining=3)
+        registry.create_limit("TENANT", tenant, Decimal("1"), calls_remaining=3)
         registry.create_limit("PROVIDER", "openai", Decimal("1"))
         registry.create_limit("PROJECT", "GLOBAL", Decimal("1"))
         ca, gateway_cert, gateway_key, registration_cert, registration_key, \
@@ -502,15 +627,32 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
         web_port = web_listener.getsockname()[1]
         web_listener.close()
         web_url = f"http://127.0.0.1:{web_port}"
-        with patch.dict(os.environ, config), \
-             patch.object(business_auth, "_session", side_effect=synthetic_session), \
-             patch.object(business_ai, "_session", side_effect=synthetic_session), \
-             patch.object(business_credentials, "_session", side_effect=synthetic_session):
+        if queued:
+            config.update(
+                FOODTECH_STAGE="dev", FOODTECH_AUTH_TABLE=CUSTOMER_AUTH_TABLE,
+                FOODTECH_PRINCIPAL_PROVISIONING_ENABLED="true",
+                FOODTECH_COGNITO_ISSUER=SYNTHETIC_ISSUER, FOODTECH_COGNITO_DOMAIN=SYNTHETIC_IDP,
+                FOODTECH_CUSTOMER_CLIENT_ID=SYNTHETIC_CLIENT, FOODTECH_ADMIN_CLIENT_ID="unused-admin-client",
+                FOODTECH_CUSTOMER_CALLBACK=web_url + "/api/auth/customer/callback",
+                FOODTECH_ADMIN_CALLBACK=web_url + "/api/auth/admin/callback",
+                FOODTECH_CUSTOMER_WEB=web_url, FOODTECH_ADMIN_WEB=web_url,
+            )
+            config = {**{name: value for name, value in os.environ.items()
+                         if not name.startswith(("FOODTECH_", "AWS_"))}, **config}
+        with ExitStack() as context:
+            context.enter_context(patch.dict(os.environ, config, clear=queued))
+            if queued:
+                auth_table = configure_synthetic_customer_auth(context, web_url)
+                business_target = queued_business_proxy(web_url)
+            else:
+                for module in (business_auth, business_ai, business_credentials):
+                    context.enter_context(patch.object(module, "_session", side_effect=synthetic_session))
+                business_target = business_app
             servers.append(await start_server(gateway, gateway_listener,
                                               cert=gateway_cert, key=gateway_key, ca=ca))
             servers.append(await start_server(registration_app, registration_listener,
                                               cert=registration_cert, key=registration_key, ca=ca))
-            servers.append(await start_server(queued_business_proxy if queued else business_app, business_listener))
+            servers.append(await start_server(business_target, business_listener))
             with (Path(temp.name) / "vite.log").open("wb") as log:
                 vite = subprocess.Popen(
                     ["npm", "run", "dev", "--workspace=@foodtech/customer-web", "--",
@@ -529,13 +671,14 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
                         await worker_task
                 result = await smoke
                 if queued:
+                    assert set(auth_table.items) == {(f"USER#{tenant}", "AUTH")}
                     for _ in range(20):
                         if sqs.deleted:
                             break
                         await asyncio.sleep(0.05)
                     assert provider.calls == 1 and len(sqs.sent) == 1 and len(sqs.deleted) == 1
                     assert (f"CLAIM#{created['execution_id']}", "META") not in registry_resource.table.items
-                    settled_budget = registry.budget(TENANT, "openai")
+                    settled_budget = registry.budget(tenant, "openai")
                     assert settled_budget.calls_remaining == 2
                     assert settled_budget.user_remaining_usd == Decimal("0.9998")
                     original = sqs.sent[0]
@@ -546,7 +689,7 @@ async def main(*, smoke_only: bool, aws: bool, queued: bool = False) -> None:
                             break
                         await asyncio.sleep(0.05)
                     assert len(sqs.deleted) == 2 and provider.calls == 1
-                    assert registry.budget(TENANT, "openai") == settled_budget
+                    assert registry.budget(tenant, "openai") == settled_budget
                     result.update(queue=True, sse=True, encrypted_claim_deleted=True, duplicate_call_prevented=True)
                 print(json.dumps({"url": web_url + "/",
                                   "synthetic_key": DUMMY_KEY, "aws_backends": aws,

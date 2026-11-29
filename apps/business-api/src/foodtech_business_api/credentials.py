@@ -5,6 +5,8 @@ import ssl
 from urllib.parse import urlparse
 
 import httpx
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -12,6 +14,7 @@ from .auth import _csrf, _session
 
 
 router = APIRouter(prefix="/api/customer/credentials", tags=["credentials"])
+PRIVATE_REGISTRATION_ORIGIN = "https://registration.ai-claim.foodtech.internal:8444"
 
 
 class EncryptedCredential(BaseModel):
@@ -41,12 +44,37 @@ def _client(ca: str, cert: str, key: str) -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=context, timeout=30, trust_env=False)
 
 
+def _connection() -> tuple[str, httpx.AsyncClient]:
+    mode = os.getenv("FOODTECH_PRIVATE_REGISTRATION_ENABLED", "false")
+    if mode == "false":
+        url, ca, cert, key = _settings()
+        return url, _client(ca, cert, key)
+
+    from .combi_read_delivery import CombiDeliverySettings, _context
+
+    try:
+        if (mode != "true" or os.getenv("FOODTECH_SERVICE") != "customer-core-business-api"
+                or os.getenv("FOODTECH_STAGE") != "dev"):
+            raise ValueError
+        context = _context(CombiDeliverySettings(
+            gateway_url=PRIVATE_REGISTRATION_ORIGIN,
+            server_certificate=os.environ["FOODTECH_REGISTRATION_PINNED_SERVER_CERT"],
+            broker_certificate=os.environ["FOODTECH_REGISTRATION_CORE_CLIENT_CERT"],
+            broker_key=os.environ["FOODTECH_REGISTRATION_CORE_CLIENT_KEY"],
+        ))
+    except (KeyError, ValueError, OSError, x509.ExtensionNotFound, x509.DuplicateExtension, UnsupportedAlgorithm):
+        raise HTTPException(503, "자격증명 등록 서비스가 설정되지 않았습니다.") from None
+    return PRIVATE_REGISTRATION_ORIGIN, httpx.AsyncClient(
+        verify=context, timeout=30, trust_env=False, follow_redirects=False,
+    )
+
+
 @router.get("/transfer-key")
 async def transfer_key(request: Request, response: Response) -> dict:
     await _session(request, "customer")
-    url, ca, cert, key = _settings()
     try:
-        async with _client(ca, cert, key) as client:
+        url, connection = _connection()
+        async with connection as client:
             result = await client.get(f"{url}/internal/credentials/transfer-key")
             result.raise_for_status()
             response.headers["Cache-Control"] = "no-store"
@@ -59,9 +87,9 @@ async def transfer_key(request: Request, response: Response) -> dict:
 async def register(request: Request, body: EncryptedCredential, response: Response) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
-    url, ca, cert, key = _settings()
     try:
-        async with _client(ca, cert, key) as client:
+        url, connection = _connection()
+        async with connection as client:
             result = await client.post(f"{url}/internal/credentials",
                                        json={**body.model_dump(), "tenant_id": session.subject, "expected_epoch": session.epoch})
             result.raise_for_status()
