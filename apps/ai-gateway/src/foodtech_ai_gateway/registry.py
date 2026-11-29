@@ -68,7 +68,8 @@ class ExternalDispatchRejected(RegistryConflict):
 
 class DynamoRegistry:
     def __init__(self, table_name: str, period: str, *, resource: Any = None,
-                 client: Any = None, local_models: set[str] | None = None, auth_table: str | None = None):
+                 client: Any = None, local_models: set[str] | None = None, auth_table: str | None = None,
+                 claim_worker: bool = False):
         if not table_name or len(period) != 7 or period[4] != "-" or not period[:4].isdigit() or \
                 not period[5:].isdigit() or not 1 <= int(period[5:]) <= 12:
             raise ValueError("table name and YYYY-MM budget period are required")
@@ -83,6 +84,7 @@ class DynamoRegistry:
         self.client = client or boto3.client("dynamodb")
         self.serializer = TypeSerializer()
         self.local_models = local_models or set()
+        self._claim_worker = claim_worker
         self._request_versions: ContextVar[dict[str, int] | None] = ContextVar(
             "ai_registry_read_versions", default=None)
 
@@ -110,6 +112,28 @@ class DynamoRegistry:
     def _put_new(self, kind: str, identifier: str, fields: dict[str, Any]) -> None:
         item = {**_key(kind, identifier), **fields, "version": 1}
         self.table.put_item(Item=item, ConditionExpression=Attr("pk").not_exists())
+
+    def _create_worker_record(self, key: dict[str, str], fields: dict[str, Any]) -> dict:
+        names = {}
+        values = {}
+        assignments = []
+        for index, (field, value) in enumerate(fields.items()):
+            name, placeholder = f"#field{index}", f":value{index}"
+            names[name] = field
+            values[placeholder] = value
+            assignments.append(f"{name} = {placeholder}")
+        return {"Update": {"TableName": self.table_name, "Key": self._av(key),
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "UpdateExpression": "SET " + ", ".join(assignments),
+            "ExpressionAttributeNames": names, "ExpressionAttributeValues": self._av(values),
+            "ReturnValuesOnConditionCheckFailure": "NONE"}}
+
+    def new_result_write(self, execution_id: str, fields: dict[str, Any]) -> dict:
+        key = {"pk": f"EXEC#{execution_id}", "sk": "RESULT"}
+        if self._claim_worker:
+            return self._create_worker_record(key, fields)
+        return {"Put": {"TableName": self.table_name, "Item": self._av({**key, **fields}),
+            "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "NONE"}}
 
     def _put_tenant_new(self, kind: str, identifier: str, fields: dict[str, Any], tenant: str) -> None:
         item = {**_key(kind, identifier), **fields, "version": 1}
@@ -677,10 +701,12 @@ class DynamoRegistry:
                          "UpdateExpression": update, "ConditionExpression": condition,
                          "ExpressionAttributeNames": {"#v": "version"},
                          "ExpressionAttributeValues": self._av(values)}})
-        items.append({"Put": {"TableName": self.table_name,
-                              "Item": self._av({"pk": f"ACTIVE#{execution.tenant_id}",
-                                                "sk": f"EXEC#{execution.execution_id}"}),
-                              "ConditionExpression": "attribute_not_exists(pk)"}})
+        marker = {"pk": f"ACTIVE#{execution.tenant_id}", "sk": f"EXEC#{execution.execution_id}"}
+        if self._claim_worker:
+            items.append(self._create_worker_record(marker, {"reservation_marker": True}))
+        else:
+            items.append({"Put": {"TableName": self.table_name, "Item": self._av(marker),
+                                  "ConditionExpression": "attribute_not_exists(pk)"}})
         checked: set[str] = set()
         for kind, identifier in (("MODEL", execution.model_id),
                                  ("CREDENTIAL", execution.credential_id),
@@ -920,8 +946,7 @@ class DynamoRegistry:
                                                            ":v": self._read_versions[execution_key["pk"]]})}}
         changes = [execution_update]
         completed_at = datetime.now(timezone.utc)
-        result = {"pk": execution_key["pk"], "sk": "RESULT",
-                  "state": "SUCCEEDED" if succeeded else "FAILED",
+        result = {"state": "SUCCEEDED" if succeeded else "FAILED",
                   "model_id": item["model_id"], "provider": provider,
                   "actual_cost_usd": actual_cost_usd,
                   "settlement_status": settlement_status,
@@ -929,8 +954,7 @@ class DynamoRegistry:
                   "completed_at": completed_at.isoformat(),
                   "expires": int((completed_at + timedelta(days=90)).timestamp()),
                   "response_text": response_text, "error_code": error_code}
-        changes.append({"Put": {"TableName": self.table_name, "Item": self._av(result),
-                                "ConditionExpression": "attribute_not_exists(pk)"}})
+        changes.append(self.new_result_write(execution_id, result))
         accounting = []
         for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
                                   ("PROJECT", "GLOBAL")):

@@ -39,7 +39,8 @@ def run_once(environment):
     dynamodb, kms, sqs = session.client("dynamodb"), session.client("kms"), session.client("sqs")
     resource = session.resource("dynamodb")
     period = datetime.now(timezone.utc).strftime("%Y-%m")
-    registry = DynamoRegistry(registry_table, period, auth_table=auth_table, client=dynamodb, resource=resource)
+    registry = DynamoRegistry(registry_table, period, auth_table=auth_table, client=dynamodb, resource=resource,
+                              claim_worker=True)
     vault = DynamoCredentialVault(vault_table, "dev", vault_keys, resource=resource, kms_client=kms)
     service = GatewayService(registry, vault=vault, provider=LiteLLMProvider())
     queue = settings.queue(registry, sqs=sqs, kms=kms)

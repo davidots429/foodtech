@@ -86,12 +86,16 @@ export class AiClaimWorkerTaskStack extends Stack {
     addWorkerPolicy(["dynamodb:UpdateItem"], registry, addressed(limits, { ...transaction,
       attributes: ["pk", "sk", "version", "remaining_usd", "calls_remaining"],
     }));
-    addWorkerPolicy(["dynamodb:PutItem"], registry, addressed(["EXEC#*"], { ...transaction,
+    addWorkerPolicy(["dynamodb:UpdateItem"], registry, addressed(["EXEC#*"], { ...transaction,
       attributes: ["pk", "sk", "state", "model_id", "provider", "actual_cost_usd", "settlement_status",
         "unreconciled_usd", "completed_at", "expires", "response_text", "error_code"],
     }));
-    addWorkerPolicy(["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"], registry,
-      addressed(["ACTIVE#*"], { ...transaction, attributes: ["pk", "sk", "external_dispatch_authorized"] }));
+    addWorkerPolicy(["dynamodb:UpdateItem"], registry, addressed(["ACTIVE#*"], { ...transaction,
+      attributes: ["pk", "sk", "reservation_marker", "external_dispatch_authorized"],
+    }));
+    addWorkerPolicy(["dynamodb:DeleteItem"], registry, addressed(["ACTIVE#*"], { ...transaction,
+      attributes: ["pk", "sk", "external_dispatch_authorized"],
+    }));
 
     for (const [arn, purpose] of [[envelopeKey, "AI_CLAIM_CHECK"], [vaultKey, "EXTERNAL_AI_CREDENTIAL"]]) {
       addWorkerPolicy(["kms:Decrypt"], arn, { StringEquals: {

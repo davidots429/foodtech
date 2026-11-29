@@ -163,11 +163,10 @@ class DynamoClaimStore:
                     'ExpressionAttributeValues': self._encode({':pending': 'PENDING', ':owner': binding.tenant_id,
                         ':reference': asdict(reference), ':epoch': binding.epoch, ':failed': 'FAILED', ':one': 1}),
                     'ReturnValuesOnConditionCheckFailure': 'NONE'}},
-                {'Put': {'TableName': self.registry.table_name, 'ConditionExpression': 'attribute_not_exists(pk)',
-                         'Item': self._encode({'pk': pk, 'sk': 'RESULT', 'state': 'FAILED',
-                             'error_code': 'EXPIRED_RETRY_REQUIRED', 'actual_cost_usd': 0,
-                             'expires': now + 90 * 86400}),
-                         'ReturnValuesOnConditionCheckFailure': 'NONE'}},
+                self.registry.new_result_write(reference.job_id, {
+                    'state': 'FAILED', 'error_code': 'EXPIRED_RETRY_REQUIRED',
+                    'actual_cost_usd': 0, 'expires': now + 90 * 86400,
+                }),
             ])
         except ClientError as error:
             if not (error.response.get('Error', {}).get('Code') == 'TransactionCanceledException'

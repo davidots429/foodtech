@@ -122,6 +122,28 @@ class ClaimStoreTests(unittest.TestCase):
         self.assertEqual(result['Item']['error_code'], {'S': 'EXPIRED_RETRY_REQUIRED'})
         self.assertEqual(result['Item']['actual_cost_usd'], {'N': '0'})
 
+    def test_worker_expiry_creates_only_the_result_with_update_item(self):
+        self.store.registry._claim_worker = True
+        self.store.stage(self.claim, tenant_id='alice', auth_epoch=5, now=1000)
+        binding = self.client.transact_write_items.call_args.kwargs['TransactItems'][1]['Update']['ExpressionAttributeValues']
+        self.client.get_item.return_value = {'Item': {'tenant_id': {'S': 'alice'}, 'state': {'S': 'PENDING'},
+            'claim_reference': binding[':reference'], 'claim_auth_epoch': binding[':epoch']}}
+        self.assertTrue(self.store.record_expired(self.claim.reference, now=1050))
+        actions = self.client.transact_write_items.call_args.kwargs['TransactItems']
+        self.assertEqual([next(iter(op)) for op in actions], ['ConditionCheck', 'Update', 'Update'])
+        creation = actions[-1]['Update']
+        self.assertEqual(creation['Key']['sk'], {'S': 'RESULT'})
+        self.assertEqual(creation['ConditionExpression'], 'attribute_not_exists(pk)')
+        self.assertEqual(creation['ReturnValuesOnConditionCheckFailure'], 'NONE')
+        names = creation['ExpressionAttributeNames']
+        values = creation['ExpressionAttributeValues']
+        fields = {}
+        for part in creation['UpdateExpression'].removeprefix('SET ').split(', '):
+            alias, placeholder = part.split(' = ')
+            fields[names[alias]] = values[placeholder]
+        self.assertEqual(fields['error_code'], {'S': 'EXPIRED_RETRY_REQUIRED'})
+        self.assertEqual(fields['actual_cost_usd'], {'N': '0'})
+
 
     def test_status_can_reconcile_expired_bound_execution_without_a_claim_read(self):
         self.store.stage(self.claim, tenant_id='alice', auth_epoch=5, now=1000)

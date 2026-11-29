@@ -79,7 +79,7 @@ def verify(template, account):
     assert len(statements) == 3
 
     table = f"arn:aws:dynamodb:ap-southeast-2:{account}:table/"
-    assert len(worker_policy) == 13
+    assert len(worker_policy) == 14
     queue, = [item for item in worker_policy if any(a.startswith("sqs:") for a in actions(item))]
     assert set(actions(queue)) == {"sqs:ReceiveMessage", "sqs:DeleteMessage"}
     assert queue["Resource"] == f"arn:aws:sqs:ap-southeast-2:{account}:foodtech-ai-claims-dev"
@@ -92,7 +92,7 @@ def verify(template, account):
         ("foodtech-ai-credential-vault-dev", {"dynamodb:GetItem"}),
         ("foodtech-auth-sessions-dev", {"dynamodb:ConditionCheckItem"}),
         ("foodtech-ai-execution-registry-dev", {"dynamodb:GetItem", "dynamodb:ConditionCheckItem",
-                                              "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"}),
+                                              "dynamodb:UpdateItem", "dynamodb:DeleteItem"}),
     ):
         matching = [item for item in worker_policy if item["Resource"] == table + table_name]
         assert {action for item in matching for action in actions(item)} == expected
