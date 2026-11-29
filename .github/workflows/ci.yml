@@ -374,7 +374,11 @@ jobs:
         working-directory: infra/cdk
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimIntakeNetwork-dev --strict --no-lookups -c provisionAiClaimIntakeNetwork=true --output /tmp/foodtech-ai-claim-intake-network > /dev/null
-          python3 ../../tests/config/check_ai_claim_intake_network.py /tmp/foodtech-ai-claim-intake-network/FoodtechAiClaimIntakeNetwork-dev.template.json 123456789012
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateNamespace-dev FoodtechAiClaimIntakeNetwork-dev --strict --no-lookups -c provisionAiClaimPrivateNamespace=true -c provisionAiClaimIntakeNetwork=true -c aiClaimIntakeNamespaceMode=external --output /tmp/foodtech-ai-claim-external-namespace > /dev/null
+          python3 ../../tests/config/check_ai_claim_intake_network.py \
+            /tmp/foodtech-ai-claim-intake-network/FoodtechAiClaimIntakeNetwork-dev.template.json 123456789012 \
+            /tmp/foodtech-ai-claim-external-namespace/FoodtechAiClaimPrivateNamespace-dev.template.json \
+            /tmp/foodtech-ai-claim-external-namespace/FoodtechAiClaimIntakeNetwork-dev.template.json
       - name: Check private Business API service and optional Cognito route
         working-directory: infra/cdk
         run: |

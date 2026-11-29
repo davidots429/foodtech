@@ -1,4 +1,5 @@
 """Check the private-only ECS launch and DNS contract for AI claim intake."""
+from copy import deepcopy
 import json
 import re
 import sys
@@ -56,5 +57,41 @@ def verify(template, account):
     assert template["Outputs"]["IntakeOrigin"]["Value"] == "https://intake.ai-claim.foodtech.internal:8443"
 
 
+def verify_standalone_namespace(default_intake, standalone, external_intake):
+    resources = standalone["Resources"]
+    assert set(resources) - {"CDKMetadata"} == {"Namespace"}
+    assert resources["Namespace"]["Type"] == "AWS::ServiceDiscovery::PrivateDnsNamespace"
+    namespace = resources["Namespace"]["Properties"]
+    assert namespace["Name"] == "ai-claim.foodtech.internal" and namespace["Vpc"] == {"Ref": "VpcId"}
+    assert standalone["Parameters"]["VpcId"]["Type"] == "AWS::EC2::VPC::Id"
+    assert {name: item["Value"] for name, item in standalone["Outputs"].items()} == {
+        "ClaimNamespaceId": {"Fn::GetAtt": ["Namespace", "Id"]},
+        "ClaimNamespaceHostedZoneId": {"Fn::GetAtt": ["Namespace", "HostedZoneId"]},
+        "ClaimNamespaceVpcId": {"Ref": "VpcId"},
+    }
+
+    existing_param = "ExistingClaimNamespaceId"
+    parameter = external_intake["Parameters"][existing_param]
+    assert parameter["Type"] == "String" and "Default" not in parameter
+    pattern = parameter["AllowedPattern"]
+    assert re.fullmatch(pattern, "ns-abcdef12345678") and not re.fullmatch(pattern, "public.example.test")
+
+    expected = deepcopy(default_intake)
+    del expected["Resources"]["Namespace"]
+    expected["Parameters"][existing_param] = parameter
+    namespace_ref = {"Ref": existing_param}
+    expected["Resources"]["IntakeRecords"]["Properties"]["NamespaceId"] = namespace_ref
+    expected["Outputs"]["ClaimNamespaceId"]["Value"] = namespace_ref
+    actual = deepcopy(external_intake)
+    for template in (expected, actual):
+        template["Resources"].pop("CDKMetadata", None)
+    assert actual == expected
+
+
 if __name__ == "__main__":
-    verify(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2])
+    intake_path, account, *extra_paths = sys.argv[1:]
+    default_intake = json.loads(Path(intake_path).read_text())
+    verify(default_intake, account)
+    if extra_paths:
+        standalone, external = (json.loads(Path(path).read_text()) for path in extra_paths)
+        verify_standalone_namespace(default_intake, standalone, external)

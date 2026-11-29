@@ -9,8 +9,27 @@ const serviceName = "foodtech-ai-claim-intake-dev";
 const servicePort = 8443;
 export const claimIntakeOrigin = `https://intake.${claimNamespaceName}:${servicePort}`;
 
-export class AiClaimIntakeNetworkStack extends Stack {
+export class AiClaimPrivateNamespaceStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+    super(scope, id, props);
+    const { account, region } = this;
+    if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
+      throw new Error("AI claim private namespace requires dev and an explicit regional account");
+    }
+    const vpc = new CfnParameter(this, "VpcId", {
+      type: "AWS::EC2::VPC::Id", description: "Reviewed AI claim foundation VPC with private DNS",
+    }).valueAsString;
+    const namespace = new discovery.CfnPrivateDnsNamespace(this, "Namespace", { vpc, name: claimNamespaceName });
+    new CfnOutput(this, "ClaimNamespaceId", { value: namespace.attrId });
+    new CfnOutput(this, "ClaimNamespaceHostedZoneId", { value: namespace.attrHostedZoneId });
+    new CfnOutput(this, "ClaimNamespaceVpcId", { value: vpc });
+    this.templateOptions.description = "Standalone private service discovery for the development AI claim VPC";
+    this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
+  }
+}
+
+export class AiClaimIntakeNetworkStack extends Stack {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string, useExistingNamespace = false) {
     super(scope, id, props);
     const { account, region } = this;
     if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
@@ -74,9 +93,12 @@ export class AiClaimIntakeNetworkStack extends Stack {
       description: "Accept AWS API TLS from the AI claim intake",
     });
 
-    const namespace = new discovery.CfnPrivateDnsNamespace(this, "Namespace", { vpc, name: claimNamespaceName });
+    const namespaceId = useExistingNamespace
+      ? param("ExistingClaimNamespaceId", "String", "Reviewed ai-claim.foodtech.internal private namespace in the same VPC",
+        "^ns-[a-z0-9]+$")
+      : new discovery.CfnPrivateDnsNamespace(this, "Namespace", { vpc, name: claimNamespaceName }).attrId;
     const records = new discovery.CfnService(this, "IntakeRecords", {
-      name: "intake", namespaceId: namespace.attrId,
+      name: "intake", namespaceId,
       dnsConfig: { routingPolicy: "MULTIVALUE", dnsRecords: [{ type: "A", ttl: 10 }] },
       healthCheckCustomConfig: { failureThreshold: 1 },
     });
@@ -98,7 +120,7 @@ export class AiClaimIntakeNetworkStack extends Stack {
     });
     service.addResourceDependency(businessEgress);
     service.addResourceDependency(endpointIngress);
-    new CfnOutput(this, "ClaimNamespaceId", { value: namespace.attrId });
+    new CfnOutput(this, "ClaimNamespaceId", { value: namespaceId });
     new CfnOutput(this, "IntakeOrigin", { value: claimIntakeOrigin });
     new CfnOutput(this, "IntakeSecurityGroupId", { value: intakeGroup.attrGroupId });
     new CfnOutput(this, "IntakeServiceArn", { value: service.ref });

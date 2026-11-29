@@ -583,6 +583,12 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 서비스는 `foodtech-ai-claim-intake-dev:<revision>`의 검토된 Task를 사용한다. `DesiredCount=0`이 기본이며 별도 시작 검토 뒤에만 1을 선택한다. 입력을 접수하는 서비스의 네트워크만 정의한다. Worker의 외부 공급자 송신과 고객 SSE를 전달하는 배포 프록시는 각 배포 경계에서 검증한다.
 
 
+`provisionAiClaimPrivateNamespace=true`를 단독 지정하면 `FoodtechAiClaimPrivateNamespace-dev`를 합성한다. 준비된 Foundation의 `VpcId`를 입력하면 동일 VPC에 `ai-claim.foodtech.internal` 사설 Cloud Map namespace를 정의한다. `ClaimNamespaceId`, `ClaimNamespaceHostedZoneId`, `ClaimNamespaceVpcId`를 출력한다. 접수 Task나 ECS Service 없이 변경 세트를 독립적으로 검토할 수 있다.
+
+독립 구성을 새로 적용할 때는 Foundation, 사설 namespace, 각 서비스 순서로 준비한다. 적용 검토 전에 계정과 리전, namespace 이름과 유형 `DNS_PRIVATE`, Route 53 private hosted zone의 VPC 연결을 대조한다. 기존 같은 VPC에 해당 사설 namespace가 있으면 기존 ID를 사용한다. 새 접수 네트워크는 `provisionAiClaimIntakeNetwork=true -c aiClaimIntakeNamespaceMode=external`로 합성하고 검토한 `ClaimNamespaceId`를 접수의 `ExistingClaimNamespaceId` 매개변수로 전달한다. 함께 합성하면 독립 스택을 먼저 평가하는 CDK 의존성이 생기며, 별도 변경 세트로 적용할 때는 같은 순서로 출력값을 전달한다. 기본 `owned` 모드와 독립 스택의 동시 선택은 합성에서 거부된다.
+
+이미 접수 네트워크가 namespace를 소유한다면 해당 스택의 `ClaimNamespaceId`를 다른 서비스에 전달한다. 배포된 접수 스택의 소유 모드를 바꾸면 기존 namespace 정의 제거와 접수 Cloud Map 레코드 교체가 발생할 수 있으므로 소유권 이전은 별도 검토한다.
+
 `provisionAiClaimPrivateFoundation=true`는 위 매개변수에 연결할 단일 AZ 격리 VPC, ECS 클러스터와 AWS 전용 엔드포인트를 정의한다. ECR API/DKR, Logs, Secrets Manager, KMS 및 SQS는 사설 DNS가 켜진 인터페이스 엔드포인트를, ECR 이미지 계층과 DynamoDB는 Gateway Endpoint를 사용한다. TLS 입력은 별도 Secret `foodtech/ai-claim-intake-dev/tls`와 `foodtech/ai-claim-business-api-dev/tls`의 전체 ARN을 받는다. CloudFormation 출력의 VPC·서브넷·클러스터·그룹·Prefix List를 접수 서비스 정의에 연결한다.
 
 기반 스택에는 NAT, 인터넷 게이트웨이, 실행할 Task가 없다. 이 VPC는 AWS 내부 접수와 만료 정리 시험에 사용한다. Cognito 관리 로그인과 외부 AI 공급자 호출처럼 공용 HTTPS가 필요한 단계는 별도 검토된 경로가 있어야 한다. 인터페이스 엔드포인트 사용료는 서비스 실행 수와 별도로 발생할 수 있으므로 실제 적용·정리 기간을 별도로 검토한다.
@@ -647,7 +653,7 @@ Gateway 역할은 전용 `CHATEXEC#`·`CHATACTIVE#` 파티션을 사용한다. �
 
 #### Fargate CPU 추론 시험
 
-별도 호스트 준비 대신 승인된 CPU 시험을 진행하려면 Foundation의 채팅 옵션과 함께 `customerChatInferenceMode=managed-fargate`를 지정하고, `provisionCustomerChatInferenceRuntime=true`로 추론 스택을 합성한다. Foundation과 Intake가 제공하는 동일 VPC의 클러스터·격리 서브넷·사설 namespace를 사용한다. 이 모드에서 `chat-inference.ai-claim.foodtech.internal`의 A 레코드를 Cloud Map이 관리한다. 고정 IP 모드에서 전환할 때는 기존 DNS 레코드와 연결을 정리한 뒤 관리형 Service를 준비한다.
+별도 호스트 준비 대신 승인된 CPU 시험을 진행하려면 Foundation의 채팅 옵션과 함께 `customerChatInferenceMode=managed-fargate`를 지정하고, `provisionCustomerChatInferenceRuntime=true`로 추론 스택을 합성한다. Foundation이 제공하는 클러스터와 격리 서브넷을 연결하고, 같은 VPC의 기존 Intake 네트워크 또는 독립 namespace 스택이 출력한 `ClaimNamespaceId`를 사용한다. 이 모드에서 `chat-inference.ai-claim.foodtech.internal`의 A 레코드를 Cloud Map이 관리한다. 고정 IP 모드에서 전환할 때는 기존 DNS 레코드와 연결을 정리한 뒤 관리형 Service를 준비한다.
 
 추론 Service의 기본 실행 수는 0이다. Task는 4 vCPU·12 GiB, 별도 비루트 Ollama와 릴레이 컨테이너를 사용한다. 릴레이의 TCP 8450은 Gateway 보안 그룹에서만 연결한다. Ollama는 루프백에 바인딩되며, 모델 manifest SHA-256 확인과 모델 조회를 통과하면 릴레이를 시작한다. 격리 경로에서 ECR·이미지 계층·로그·Secrets Manager에 필요한 시작 트래픽을 허용한다. 실행 역할에는 검토한 두 이미지 저장소, 지정 TLS 버전과 암호화 문맥, 전용 로그 권한만 부여한다. 애플리케이션 Task 역할은 생략한다.
 
