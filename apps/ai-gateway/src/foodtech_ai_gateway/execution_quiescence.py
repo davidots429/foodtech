@@ -6,6 +6,7 @@ caller must independently quiesce old writers and reconcile all reservations.
 import re
 
 from boto3.dynamodb.conditions import Key
+from .customer_chat_registry_keys import CHAT_EXECUTION_PREFIX, is_chat_execution_partition
 from .legacy_tenant_inventory import observe_active_markers
 
 
@@ -29,9 +30,9 @@ class ExecutionQuiescence:
         checked = 0
         for target in self.capture.partitions(subject=subject, request_id=request_id):
             partition = target.partition
-            if not partition.startswith('EXEC#'):
+            if not partition.startswith(('EXEC#', CHAT_EXECUTION_PREFIX)):
                 continue
-            if not re.fullmatch(r'EXEC#[A-Za-z0-9_-]{1,128}', partition):
+            if not (re.fullmatch(r'EXEC#[A-Za-z0-9_-]{1,128}', partition) or is_chat_execution_partition(partition)):
                 raise ValueError('invalid execution inventory target')
             meta = self.source_table.get_item(Key={'pk': partition, 'sk': 'META'}, ConsistentRead=True).get('Item')
             if meta is None:

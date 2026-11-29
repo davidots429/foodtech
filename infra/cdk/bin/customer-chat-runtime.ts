@@ -93,7 +93,7 @@ export class CustomerChatRuntimeStack extends Stack {
 
     const table = (name: string) => `arn:aws:dynamodb:${region}:${account}:table/${name}`;
     const uuid = "????????-????-????-????-????????????";
-    const run = `EXEC#${uuid}`, active = `ACTIVE#${uuid}`;
+    const run = `CHATEXEC#${uuid}`, active = `CHATACTIVE#${uuid}`;
     const tenantLimit = `LIMIT#????-??#TENANT#${uuid}`;
     const allLimits = [tenantLimit, "LIMIT#????-??#PROVIDER#ollama", "LIMIT#????-??#PROJECT#GLOBAL"];
     const model = "MODEL#llama3.1:8b";
@@ -107,7 +107,7 @@ export class CustomerChatRuntimeStack extends Stack {
       allow(taskRole, ["dynamodb:GetItem"], table(registryName), {
         "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
         "ForAllValues:StringEquals": { "dynamodb:Attributes": attributes },
-        Null: { "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false" },
+        Null: { "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false", "dynamodb:EnclosingOperation": "true" },
         StringEquals: { ...regionScope, "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
       });
     projectedRead([run], readAttributes.EXEC);
@@ -115,10 +115,18 @@ export class CustomerChatRuntimeStack extends Stack {
     projectedRead([model], readAttributes.MODEL);
     projectedRead([tenantLimit], readAttributes.TENANT_LIMIT);
     projectedRead(allLimits.slice(1), readAttributes.SHARED_LIMIT);
-    registryActions(["dynamodb:PutItem"], [run, active, tenantLimit], "mutation");
-    registryActions(["dynamodb:UpdateItem"], [run, ...allLimits], "mutation");
+    registryActions(["dynamodb:PutItem"], [run, active], "mutation");
+    registryActions(["dynamodb:UpdateItem"], [run], "mutation");
+    const tenantLimitConditions = customerCoreKeyConditions([tenantLimit], regionScope, "mutation");
+    allow(taskRole, ["dynamodb:UpdateItem"], table(registryName), {
+      ...tenantLimitConditions,
+      "ForAllValues:StringEquals": {
+        "dynamodb:Attributes": ["pk", "sk", "version", "remaining_usd", "calls_remaining", "period", "origin"],
+      },
+      Null: { ...tenantLimitConditions.Null, "dynamodb:Attributes": "false" },
+    });
     registryActions(["dynamodb:DeleteItem"], [active], "mutation");
-    registryActions(["dynamodb:ConditionCheckItem"], [model], "condition-check");
+    registryActions(["dynamodb:ConditionCheckItem"], [model, ...allLimits.slice(1)], "condition-check");
     allow(taskRole, ["dynamodb:ConditionCheckItem"], table(authName),
       customerCoreKeyConditions([`USER#${uuid}`], regionScope, "condition-check"));
 

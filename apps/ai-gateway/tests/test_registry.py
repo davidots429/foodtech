@@ -189,6 +189,9 @@ class AtomicClient:
                 continue
             if not item or item["version"] != values[":v"]:
                 raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if ("ConditionCheck" in action and "remaining_usd >= :cost" in spec["ConditionExpression"]
+                    and item.get("remaining_usd", Decimal("-1")) < values[":cost"]):
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
             if "external_dispatch_protocol = :protocol" in spec["ConditionExpression"] and (
                 item.get("external_dispatch_protocol"), item.get("external_dispatch_period")
             ) != (values[":protocol"], values[":period"]):
@@ -206,7 +209,7 @@ class AtomicClient:
                         values[":reserved"], values[":tenant"], values[":provider"]):
                     raise TransactionCanceledException.failed_condition(index, len(TransactItems))
             if "Update" in action:
-                if key["pk"].startswith("EXEC#"):
+                if key["pk"].startswith(("EXEC#", "CHATEXEC#")):
                     if item["state"] != values.get(":pending", values.get(":reserved")) or (
                         ":tenant" in values and item["tenant_id"] != values[":tenant"]
                     ):
@@ -239,7 +242,7 @@ class AtomicClient:
                 item["external_dispatch_authorized"] = values[":yes"]
                 continue
             item["version"] += 1
-            if key["pk"].startswith("EXEC#"):
+            if key["pk"].startswith(("EXEC#", "CHATEXEC#")):
                 item["state"] = values.get(":final", "RESERVED")
                 if ":retry" in values:
                     item["retry_count"] = values[":retry"]

@@ -60,12 +60,12 @@ def check_runtime(foundation, core, chat):
     assert not resources(chat, "AWS::EC2::Instance")
 
     ddb = [item for item in statements if "dynamodb:" in str(item["Action"])]
-    assert len(ddb) == 10
+    assert len(ddb) == 11
     projection_contract = json.loads((Path(__file__).resolve().parents[2] /
         "packages/contracts/src/foodtech_contracts/customer_chat_registry_read.json").read_text())
     read_keys = {
-        ("EXEC#????????-????-????-????-????????????",): "EXEC",
-        ("ACTIVE#????????-????-????-????-????????????",): "ACTIVE",
+        ("CHATEXEC#????????-????-????-????-????????????",): "EXEC",
+        ("CHATACTIVE#????????-????-????-????-????????????",): "ACTIVE",
         ("MODEL#llama3.1:8b",): "MODEL",
         ("LIMIT#????-??#TENANT#????????-????-????-????-????????????",): "TENANT_LIMIT",
         ("LIMIT#????-??#PROVIDER#ollama", "LIMIT#????-??#PROJECT#GLOBAL"): "SHARED_LIMIT",
@@ -79,17 +79,24 @@ def check_runtime(foundation, core, chat):
             scope = read_keys[tuple(keys)]
             assert scope not in observed_reads
             observed_reads.add(scope)
-            assert condition["Null"] == {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"}
+            assert condition["Null"] == {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false",
+                                         "dynamodb:EnclosingOperation": "true"}
             assert condition["StringEquals"]["dynamodb:Select"] == "SPECIFIC_ATTRIBUTES"
             attributes = condition["ForAllValues:StringEquals"]["dynamodb:Attributes"]
             assert attributes == projection_contract[scope] and "response_text" not in attributes
+        elif item["Action"] == "dynamodb:UpdateItem" and read_keys.get(tuple(keys)) == "TENANT_LIMIT":
+            assert condition["Null"] == {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"}
+            assert condition["ForAllValues:StringEquals"]["dynamodb:Attributes"] == [
+                "pk", "sk", "version", "remaining_usd", "calls_remaining", "period", "origin",
+            ]
         else:
             assert condition["Null"] == {"dynamodb:LeadingKeys": "false"}
-        assert all(key.startswith(("EXEC#", "ACTIVE#", "MODEL#llama3.1:8b", "LIMIT#????-??#", "USER#")) for key in keys)
+        assert all(key.startswith(("CHATEXEC#", "CHATACTIVE#", "MODEL#llama3.1:8b", "LIMIT#????-??#", "USER#")) for key in keys)
         if item["Resource"].endswith("foodtech-auth-sessions-dev"):
             assert item["Action"] == "dynamodb:ConditionCheckItem" and keys == ["USER#????????-????-????-????-????????????"]
         if any(op in str(item["Action"]) for op in ("PutItem", "UpdateItem", "DeleteItem")):
             assert item["Condition"]["StringEquals"]["dynamodb:EnclosingOperation"] == "TransactWriteItems"
+            assert all(key.startswith(("CHATEXEC#", "CHATACTIVE#", "LIMIT#????-??#TENANT#")) for key in keys)
     assert observed_reads == set(read_keys.values())
     assert set(item["Condition"]["StringEquals"]["secretsmanager:VersionId"]["Ref"]
                for item in statements if item["Action"] == "secretsmanager:GetSecretValue") == {

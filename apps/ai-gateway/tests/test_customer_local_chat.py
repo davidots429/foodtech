@@ -83,11 +83,32 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured, [("POST", CREATE, IDENTITY),
                 ("POST", f"{CREATE}/{execution_id}/invoke", {**IDENTITY, "messages": MESSAGES})])
             self.assertEqual(result["response_text"], "합성 답변")
-            self.assertEqual(self.registry.execution(execution_id).chat_auth_epoch, 8)
-            self.assertEqual(self.registry.execution_result(execution_id)["response_text"], "합성 답변")
+            self.assertEqual(self.chat_registry.execution(execution_id).chat_auth_epoch, 8)
+            self.assertEqual(self.atomic.table.items[(f"CHATEXEC#{execution_id}", "RESULT")]["response_text"], "합성 답변")
             self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 1)
             self.assertIsNone(self.registry.execution_status_snapshot(execution_id, "customer-1"))
             self.assertEqual(self.calls, [("llama3.1:8b", MESSAGES)])
+        reserve = self.atomic.calls[-2]
+        for shared in ("LIMIT#2026-11#PROVIDER#ollama", "LIMIT#2026-11#PROJECT#GLOBAL"):
+            action, = [entry for entry in reserve
+                       if next(iter(entry.values())).get("Key", {}).get("pk") == {"S": shared}]
+            self.assertIn("ConditionCheck", action)
+            self.assertEqual(self.atomic.table.items[(shared, "META")]["version"], 1)
+
+    async def test_legacy_chat_execution_id_does_not_authorize_new_listener(self):
+        async with httpx.AsyncClient(transport=self.transport(PIN), base_url=ORIGIN) as client:
+            created = await client.post(CREATE, json=IDENTITY)
+            execution_id = created.json()["execution_id"]
+            rows = self.atomic.table.items
+            prior = rows.pop((f"CHATEXEC#{execution_id}", "META"))
+            prior["pk"] = f"EXEC#{execution_id}"
+            rows[(prior["pk"], "META")] = prior
+            response = await client.post(f"{CREATE}/{execution_id}/invoke",
+                                         json={**IDENTITY, "messages": MESSAGES})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], "EXECUTION_NOT_FOUND")
+        self.assertEqual(prior["state"], "PENDING")
+        self.assertEqual(self.calls, [])
 
     async def test_chat_registry_reads_only_explicit_projection_and_never_fetches_results(self):
         table = self.chat_registry.table
@@ -109,12 +130,12 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
                 key = values["Key"]
                 self.assertIn(key["sk"], {"META", "CHAT#ACTIVE"})
                 keys.add(key["pk"].partition("#")[0])
-            self.assertEqual(keys, {"ACTIVE", "EXEC", "MODEL", "LIMIT"})
+            self.assertEqual(keys, {"CHATACTIVE", "CHATEXEC", "MODEL", "LIMIT"})
             before = get.call_count
             with self.assertRaises(RegistryConflict):
                 self.chat_registry.execution_result(execution_id)
             self.assertEqual(get.call_count, before)
-        self.assertEqual(self.registry.execution_result(execution_id)["response_text"], "합성 답변")
+        self.assertEqual(self.atomic.table.items[(f"CHATEXEC#{execution_id}", "RESULT")]["response_text"], "합성 답변")
 
     async def test_rejects_unpinned_legacy_changed_epoch_and_other_routes(self):
         for pin in (None, "2" * 64):
@@ -149,13 +170,13 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
             execution_id = created.json()["execution_id"]
             response = await client.post(f"{CREATE}/{execution_id}/invoke", json={**IDENTITY, "messages": MESSAGES})
         self.assertEqual(response.json()["state"], "SUCCEEDED")
-        self.assertEqual(self.registry.execution_result(execution_id)["response_text"], "합성 답변")
-        self.assertNotIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.atomic.table.items)
+        self.assertEqual(self.atomic.table.items[(f"CHATEXEC#{execution_id}", "RESULT")]["response_text"], "합성 답변")
+        self.assertNotIn(("CHATACTIVE#customer-1", f"CHATEXEC#{execution_id}"), self.atomic.table.items)
         self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 1)
         self.assertEqual(self.calls, [("llama3.1:8b", MESSAGES)])
         settlement = self.atomic.calls[-1]
         self.assertEqual(len(settlement), 5)
-        self.assertNotIn(("ACTIVE#customer-1", "CHAT#ACTIVE"), self.atomic.table.items)
+        self.assertNotIn(("CHATACTIVE#customer-1", "CHAT#ACTIVE"), self.atomic.table.items)
         self.assertFalse(any("LIMIT#" in str(action) for action in settlement))
 
     async def test_ambiguous_settlement_does_not_retry_or_return_an_unconfirmed_result(self):
@@ -181,7 +202,7 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(response.json()["response_text"])
         self.assertEqual(settlement_attempts, 1)
         self.assertEqual(self.calls, [("llama3.1:8b", MESSAGES)])
-        self.assertEqual(self.registry.execution_state(execution_id), "SUCCEEDED")
+        self.assertEqual(self.chat_registry.execution_state(execution_id), "SUCCEEDED")
 
     async def test_revoked_epoch_after_inference_suppresses_result_and_releases_active_marker(self):
         self.change_epoch = True
@@ -192,9 +213,9 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
             response = await client.post(f"{CREATE}/{execution_id}/invoke", json={**IDENTITY, "messages": MESSAGES})
         self.assertEqual(response.json()["error_code"], "ACCOUNT_UNAVAILABLE")
         self.assertIsNone(response.json()["response_text"])
-        self.assertIsNone(self.registry.execution_result(execution_id))
-        self.assertTrue(self.registry.execution_snapshot(execution_id).result_suppressed)
-        self.assertNotIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.atomic.table.items)
+        self.assertNotIn((f"CHATEXEC#{execution_id}", "RESULT"), self.atomic.table.items)
+        self.assertTrue(self.chat_registry.execution_snapshot(execution_id).result_suppressed)
+        self.assertNotIn(("CHATACTIVE#customer-1", f"CHATEXEC#{execution_id}"), self.atomic.table.items)
         self.assertFalse(any("LIMIT#" in str(action) for action in self.atomic.calls[-1]))
 
     async def test_native_tls_requires_exact_peer_leaf_and_only_exposes_chat_routes(self):

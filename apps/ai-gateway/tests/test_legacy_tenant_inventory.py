@@ -21,13 +21,15 @@ class TenantInventoryTests(unittest.TestCase):
 
     def test_scan_filters_shared_limit_substrings_and_hides_checkpoint(self):
         table = Mock()
+        chat = f'CHATEXEC#{uuid4()}'
         table.scan.return_value = {'Items': [
             {'pk': 'EXEC#one', 'sk': 'META', 'tenant_id': 'alice'},
+            {'pk': chat, 'sk': 'META', 'tenant_id': 'alice'},
             {'pk': 'LIMIT#2026-11#TENANT#alice', 'sk': 'META'},
             {'pk': 'LIMIT#2026-11#TENANT#alice-other', 'sk': 'META'}],
-            'ScannedCount': 3, 'LastEvaluatedKey': {'pk': 'other-secret', 'sk': 'META'}}
+            'ScannedCount': 4, 'LastEvaluatedKey': {'pk': 'other-secret', 'sk': 'META'}}
         page = scan_registry_partitions(table, tenant='alice', limit=10)
-        self.assertEqual(page.partitions, ('EXEC#one', 'LIMIT#2026-11#TENANT#alice'))
+        self.assertEqual(page.partitions, ('EXEC#one', chat, 'LIMIT#2026-11#TENANT#alice'))
         self.assertNotIn('other-secret', repr(page))
         self.assertTrue(table.scan.call_args.kwargs['ConsistentRead'])
 
@@ -44,7 +46,7 @@ class TenantInventoryTests(unittest.TestCase):
         table, client = Mock(), Mock()
         table.name = 'registry'
         request = str(uuid4())
-        table.query.return_value = {'Items': [{'pk': 'ACTIVE#alice', 'sk': 'EXEC#run'}]}
+        table.query.side_effect = [{'Items': [{'pk': 'ACTIVE#alice', 'sk': 'EXEC#run'}]}, {'Items': []}]
         self.assertEqual(observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice',
                                                 request_id=request), 'PRESENT')
         self.assertEqual(client.transact_write_items.call_count, 2)
@@ -53,6 +55,7 @@ class TenantInventoryTests(unittest.TestCase):
             self.assertIn('suspended = :yes',guards[0]['ConditionCheck']['ConditionExpression'])
             self.assert_deletion_request_guard(guards, request)
         self.assertTrue(table.query.call_args.kwargs['ConsistentRead'])
+        table.query.side_effect = None
         table.query.return_value = {'Items': []}
         self.assertEqual(observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice',
                                                 request_id=request), 'CLEAR')
@@ -76,9 +79,33 @@ class TenantInventoryTests(unittest.TestCase):
         with self.assertRaises(ActiveReconciliationConflict):
             observe_active_markers(table, client, auth_table='auth', deletion_registry_table='deletion',
                                    tenant='alice', request_id=request)
-        table.query.assert_called_once()
+        self.assertEqual(table.query.call_count, 2)
         self.assertEqual(client.transact_write_items.call_count, 2)
         self.assert_deletion_request_guard(client.transact_write_items.call_args.kwargs['TransactItems'], request)
+
+    def test_chat_only_marker_blocks_and_unknown_legacy_marker_fails_closed(self):
+        table, client = Mock(), Mock()
+        table.name = 'registry'
+        scope = {'auth_table': 'auth', 'deletion_registry_table': 'deletion', 'tenant': 'alice', 'request_id': str(uuid4())}
+        for sort_key in ('CHAT#ACTIVE', f'CHATEXEC#{uuid4()}'):
+            table.query.side_effect = [{'Items': []}, {'Items': [{'pk': 'CHATACTIVE#alice', 'sk': sort_key}]}]
+            self.assertEqual(observe_active_markers(table, client, **scope), 'PRESENT')
+        table.query.side_effect = [{'Items': [{'pk': 'ACTIVE#alice', 'sk': 'CHAT#ACTIVE'}]}]
+        with self.assertRaisesRegex(ValueError, 'invalid active marker'):
+            observe_active_markers(table, client, **scope)
+
+    def test_chat_record_deletion_checks_both_dedicated_markers(self):
+        table, client = Mock(), Mock()
+        table.name = 'registry'
+        run = str(uuid4())
+        delete_registry_key(table, client, auth_table='auth', deletion_registry_table='deletion', tenant='alice',
+                            request_id=str(uuid4()), partition=f'CHATEXEC#{run}', sk='RESULT')
+        ops = client.transact_write_items.call_args.kwargs['TransactItems']
+        self.assertEqual([operation['ConditionCheck']['Key'] for operation in ops[2:4]], [
+            {'pk': {'S': 'CHATACTIVE#alice'}, 'sk': {'S': f'CHATEXEC#{run}'}},
+            {'pk': {'S': 'CHATACTIVE#alice'}, 'sk': {'S': 'CHAT#ACTIVE'}},
+        ])
+        self.assertEqual(ops[3]['ConditionCheck']['ExpressionAttributeValues'], {':execution': {'S': run}})
 
     def test_child_keys_require_owner_meta_and_are_paginated(self):
         table = Mock()

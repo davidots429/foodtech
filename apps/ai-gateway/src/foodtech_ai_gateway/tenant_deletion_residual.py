@@ -5,6 +5,7 @@ from itertools import islice
 
 from boto3.dynamodb.conditions import Key
 
+from .customer_chat_registry_keys import is_chat_execution_partition
 from .legacy_tenant_inventory import observe_active_markers
 
 
@@ -54,6 +55,7 @@ class TenantDeletionResidual:
         for target in targets[:limit]:
             partition = target.partition
             if not (re.fullmatch(r'(EXEC|CREDENTIAL|CONSENT|QUOTE)#[A-Za-z0-9_-]{1,128}', partition)
+                    or is_chat_execution_partition(partition)
                     or re.fullmatch(r'LIMIT#[0-9]{4}-(0[1-9]|1[0-2])#TENANT#' + re.escape(subject), partition)):
                 raise ValueError('invalid AI residual partition')
             source_has_rows = self._has_rows(self.source, partition)
