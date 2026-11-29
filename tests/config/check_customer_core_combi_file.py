@@ -14,13 +14,24 @@ if __name__ == "__main__":
     source, live, meals = f"{meal}#SOURCE", f"{meal}#LIVE", f"{prefix}#COMBI_MEALS"
     table = f"arn:aws:dynamodb:{region}:{account}:table/foodtech-cooking-jobs-dev"
 
-    def grants(principal):
-        listing = condition([meals], {**principal, "dynamodb:Select": "SPECIFIC_ATTRIBUTES"}, "read")
+    def grants(principal, *, endpoint=False):
+        match = "SCOPE#USER#*#COMBI_MEAL#*"
+        def keys_for_policy(keys):
+            if not endpoint:
+                return keys
+            return [{meal: match, source: f"{match}#SOURCE", live: f"{match}#LIVE",
+                     meals: "SCOPE#USER#*#COMBI_MEALS"}[key] for key in keys]
+        def conditions(keys, caller, operation):
+            checks = condition(keys_for_policy(keys), caller, operation)
+            if endpoint:
+                checks["ArnEquals"] = {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}}
+            return checks
+        listing = conditions([meals], {**principal, "dynamodb:Select": "SPECIFIC_ATTRIBUTES"}, "read")
         listing["Null"]["dynamodb:Attributes"] = "false"
         listing["ForAllValues:StringEquals"] = {"dynamodb:Attributes": ["pk", "sk", "meal_batch_id"]}
         return [
             {"Action": f"dynamodb:{action}", "Resource": table, "Effect": "Allow",
-             "Condition": listing if operation == "list-meal-refs" else condition(keys, principal, operation)}
+             "Condition": listing if operation == "list-meal-refs" else conditions(keys, principal, operation)}
             for action, keys, operation in (
                 ("GetItem", [meal, source, live], "read"),
                 ("Query", [meal, live], "read"),
@@ -52,6 +63,6 @@ if __name__ == "__main__":
     endpoint, = [key for key in after if after[key] != before[key]]
     assert endpoint.startswith("VpcClaimTables")
     old, new = [resources[endpoint]["Properties"]["PolicyDocument"]["Statement"] for resources in (before, after)]
-    changes = [{**item, "Principal": {"AWS": "*"}} for item in grants({"aws:PrincipalAccount": account})]
+    changes = [{**item, "Principal": {"AWS": "*"}} for item in grants({"aws:PrincipalAccount": account, "aws:RequestedRegion": region}, endpoint=True)]
     assert [item for item in new if item in old] == old
     assert [item for item in new if item not in old] == changes

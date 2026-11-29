@@ -16,7 +16,7 @@ export const customerCoreApiHostname = `${dnsLabel}.${claimNamespaceName}`;
 export const customerCoreApiPort = 8080;
 export const customerCoreLogGroup = "/foodtech/dev/customer-core-api";
 export const customerCoreTierTable = "foodtech-tier-requests-dev";
-export const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
+const customerCoreTierKey = "TENANT#????????-????-????-????-????????????";
 const sessionTable = "foodtech-auth-sessions-dev";
 export const customerCoreCookingTable = "foodtech-cooking-jobs-dev";
 const uuid = "????????-????-????-????-????????????";
@@ -44,6 +44,28 @@ export const customerCoreCombiFilePermissions = [
   { actions: ["dynamodb:ConditionCheckItem"], keys: [mealLiveKey], operation: "condition-check" as const },
 ];
 
+// Keep exact key widths in the identity role. VPC endpoint wildcards need six
+// consecutive literal characters next to each wildcard.
+const endpointCustomer = "SCOPE#USER#*";
+const endpointKeys = new Map<string, string[]>([
+  [jobKey, [..."0123456789abcdef"].map(first => `${endpointCustomer}#JOB#${first}*`)],
+  [listingKey, [`${endpointCustomer}#JOBS`]],
+  [aggregateKey, [`${endpointCustomer}#AGGREGATE#*`]],
+  [mealKey, [`${endpointCustomer}#COMBI_MEAL#*`]],
+  [mealSourceKey, [`${endpointCustomer}#COMBI_MEAL#*#SOURCE`]],
+  [mealLiveKey, [`${endpointCustomer}#COMBI_MEAL#*#LIVE`]],
+  [mealListingKey, [`${endpointCustomer}#COMBI_MEALS`]],
+  [customerCoreTierKey, ["TENANT#*"]],
+]);
+export function customerCoreEndpointKeys(keys: string[]): string[] {
+  return keys.flatMap(key => {
+    const matches = endpointKeys.get(key);
+    if (!matches) throw new Error("No endpoint key family for the Customer Core permission");
+    return matches;
+  });
+}
+export const customerCoreTierEndpointKeys = customerCoreEndpointKeys([customerCoreTierKey]);
+
 export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>,
   operation: "read" | "mutation" | "condition-check" | "list-meal-refs" = "read") {
   const listMealRefs = operation === "list-meal-refs";
@@ -69,10 +91,10 @@ const refreshContextEquals = {
 };
 const refreshContextLike = { "kms:EncryptionContext:session_hash": "?".repeat(64) };
 
-export function customerCoreRefreshConditions(stringEquals: Record<string, string>) {
+export function customerCoreRefreshConditions(stringEquals: Record<string, string>, endpoint = false) {
   return {
     StringEquals: { ...stringEquals, ...refreshContextEquals },
-    StringLike: refreshContextLike,
+    ...(endpoint ? { Null: { "kms:EncryptionContext:session_hash": "false" } } : { StringLike: refreshContextLike }),
   };
 }
 
@@ -232,6 +254,7 @@ export class CustomerCoreRuntimeStack extends Stack {
         ref: [{ at: "infra/cdk/README.md", has: "Customer Core access-only transition" }],
       } } : {}),
     };
+    new CfnOutput(this, "CustomerCoreBusinessRoleArn", { value: business.roleArn });
     if (!image || !browser || !network) return;
 
     const desired = new CfnParameter(this, "DesiredCount", {

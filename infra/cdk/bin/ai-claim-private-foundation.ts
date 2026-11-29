@@ -15,7 +15,7 @@ import { customerChatGatewayLogGroup, customerChatGatewayPort, customerChatInfer
   customerChatManagedInferenceMode, customerChatModelRepository, customerChatNamespace, customerChatTlsParameters } from "./customer-chat-network-contract.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
-  customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
+  customerCoreEndpointKeys, customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierEndpointKeys,
   customerCoreTierTable } from "./customer-core-runtime.js";
 import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
@@ -79,7 +79,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`, "Reviewed KMS key ARN");
     const envelope = key("ClaimEnvelopeKeyArn"), pseudonym = key("ClaimPseudonymKeyArn"), vault = key("CredentialVaultKeyArn");
     const refreshKey = coreEnabled ? key("CustomerCoreAuthRefreshKeyArn") : undefined;
-    const adminRole = (name: string) => parameter(name, `^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_-]{1,64}$`,
+    const taskRoleArn = `^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_-]{1,64}$`;
+    const coreRole = coreEnabled ? parameter("CustomerCoreBusinessRoleArn", taskRoleArn,
+      "Exact business role ARN output from the reviewed Customer Core access or service stack") : undefined;
+    const adminRole = (name: string) => parameter(name, taskRoleArn,
       "Exact role ARN output from the reviewed private administrator task definitions");
     const admin = adminEnabled ? {
       api: adminRole("AdminApiRoleArn"),
@@ -138,10 +141,19 @@ export class AiClaimPrivateFoundationStack extends Stack {
           assertDescription: "Credential transfer and pseudonym keys must differ" },
       ] : []),
     ] });
+    const inferenceRole = managedInference ? `arn:aws:iam::${account}:role/${customerChatInferenceExecutionRole}` : undefined;
+    if (coreRole && (registration || inferenceRole)) {
+      const otherRoles = [...(registration ? [registration.role] : []), ...(inferenceRole ? [inferenceRole] : [])];
+      new CfnRule(this, "DistinctCustomerCoreRole", { assertions: otherRoles.map(other => ({
+        assert: Fn.conditionNot(Fn.conditionEquals(coreRole, other)),
+        assertDescription: "Customer Core business role must differ from registration and inference roles",
+      })) });
+    }
     if (admin) {
       const otherRoles = [
         ...(registration ? [registration.role] : []),
-        ...(managedInference ? [`arn:aws:iam::${account}:role/${customerChatInferenceExecutionRole}`] : []),
+        ...(inferenceRole ? [inferenceRole] : []),
+        ...(coreRole ? [coreRole] : []),
       ];
       const distinct = adminRoles.flatMap((role, index) =>
         [...adminRoles.slice(index + 1), ...otherRoles].map(other => ({
@@ -284,7 +296,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const shared = (conditions: Record<string, object>) => admin
       ? { ...conditions, ArnNotEquals: { "aws:PrincipalArn": adminRoles } } : conditions;
     const adminEquals = { "aws:PrincipalAccount": account, "aws:RequestedRegion": region };
-    const allowAdmin = (role: string, actions: string[], resource: string,
+    const allowRole = (role: string, actions: string[], resource: string,
       conditions: Record<string, object> = { StringEquals: adminEquals }) =>
       new iam.PolicyStatement({
         principals: [new iam.AnyPrincipal()], actions, resources: [resource],
@@ -295,6 +307,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       { role: admin.webExecution, ...adminExecutionPermissions("web", account, region) },
     ] : [];
     const adminRefresh = admin ? adminRefreshPermissions(admin.refreshKey, adminEquals, true) : undefined;
+    const coreEquals = { "aws:PrincipalAccount": account, "aws:RequestedRegion": region };
     const allow = (actions: string[], resources: string[]) => new iam.PolicyStatement({
       principals: [new iam.AnyPrincipal()], actions, resources,
       conditions: shared({ StringEquals: { "aws:PrincipalAccount": account } }),
@@ -328,10 +341,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
       [`arn:aws:ecr:${region}:${account}:repository/${customerChatModelRepository}`],
     )] : [];
-    const adminPull = adminStartup.map(({ role, pull }) => allowAdmin(role, pull.actions, pull.resource));
+    const adminPull = adminStartup.map(({ role, pull }) => allowRole(role, pull.actions, pull.resource));
     endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [
       allow(["ecr:GetAuthorizationToken"], ["*"]), pull, ...inferencePull, ...adminPull,
-      ...adminStartup.map(({ role, token }) => allowAdmin(role, token.actions, token.resource)),
+      ...adminStartup.map(({ role, token }) => allowRole(role, token.actions, token.resource)),
     ], true);
     endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull, ...inferencePull, ...adminPull], true);
     const streams = [
@@ -353,7 +366,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
-      ...adminStartup.map(({ role, logs }) => allowAdmin(role, logs.actions, logs.resource)),
+      ...adminStartup.map(({ role, logs }) => allowRole(role, logs.actions, logs.resource)),
       ...(managedInference ? [allowInference(["logs:CreateLogStream", "logs:PutLogEvents"],
         customerChatInferenceLogStreams.map(stream =>
           `arn:aws:logs:${region}:${account}:log-group:${customerChatInferenceLogGroup}:log-stream:${stream}`))] : []),
@@ -373,12 +386,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["kms:GenerateMac"], [pseudonym]),
       allow(["kms:GenerateDataKey", "kms:Decrypt"], [envelope]),
       allow(["kms:Decrypt"], [vault]),
-      ...(admin && adminRefresh ? [allowAdmin(admin.api, adminRefresh.actions, adminRefresh.resource, adminRefresh.conditions)] : []),
-      ...(refreshKey ? [new iam.PolicyStatement({
-        principals: [new iam.AnyPrincipal()], actions: ["kms:GenerateDataKey", "kms:Decrypt"],
-        resources: [refreshKey],
-        conditions: shared(customerCoreRefreshConditions({ "aws:PrincipalAccount": account })),
-      })] : []),
+      ...(admin && adminRefresh ? [allowRole(admin.api, adminRefresh.actions, adminRefresh.resource, adminRefresh.conditions)] : []),
+      ...(refreshKey && coreRole ? [allowRole(coreRole, ["kms:GenerateDataKey", "kms:Decrypt"], refreshKey,
+        shared(customerCoreRefreshConditions(coreEquals, true)))] : []),
       ...(registration ? [
         allowRegistration(["kms:GenerateDataKey"], [vault], {
           StringEquals: { "kms:EncryptionContext:purpose": "EXTERNAL_AI_CREDENTIAL",
@@ -415,37 +425,29 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (registration) {
       dynamo.addToPolicy(allowRegistration(["dynamodb:PutItem"], [table("ai-credential-vault")], {
         StringEquals: { "dynamodb:EnclosingOperation": "TransactWriteItems" },
-        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["CREDENTIAL#????????-????-????-????-????????????"] },
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["CREDENTIAL#*"] },
         Null: { "dynamodb:LeadingKeys": "false" },
       }));
     }
-    if (cookingEnabled) {
+    if (cookingEnabled && coreRole) {
       const resource = `arn:aws:dynamodb:${region}:${account}:table/${customerCoreCookingTable}`;
       for (const { actions, keys, operation } of [
         ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),
       ]) {
-        dynamo.addToPolicy(new iam.PolicyStatement({
-          principals: [new iam.AnyPrincipal()], actions, resources: [resource],
-          conditions: shared(customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, operation)),
-        }));
+        dynamo.addToPolicy(allowRole(coreRole, actions, resource,
+          shared(customerCoreKeyConditions(customerCoreEndpointKeys(keys), coreEquals, operation))));
       }
     }
     dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
-    if (coreEnabled) {
-      dynamo.addToPolicy(new iam.PolicyStatement({
-        principals: [new iam.AnyPrincipal()], actions: ["dynamodb:GetItem"],
-        resources: [`arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`],
-        conditions: shared({
-          StringEquals: { "aws:PrincipalAccount": account },
-          "ForAllValues:StringLike": { "dynamodb:LeadingKeys": [customerCoreTierKey] },
-          Null: { "dynamodb:LeadingKeys": "false" },
-        }),
-      }));
+    if (coreRole) {
+      dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:GetItem"],
+        `arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`,
+        shared(customerCoreKeyConditions(customerCoreTierEndpointKeys, coreEquals))));
     }
 
     if (admin) {
       for (const { actions, resource, conditions } of adminDynamoPermissions(account, region, adminEquals, true)) {
-        dynamo.addToPolicy(allowAdmin(admin.api, actions, resource, conditions));
+        dynamo.addToPolicy(allowRole(admin.api, actions, resource, conditions));
       }
     }
 
