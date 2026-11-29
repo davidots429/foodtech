@@ -349,8 +349,12 @@ jobs:
       - name: Check managed private customer chat inference
         working-directory: infra/cdk
         run: |
-          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerChatInferenceRuntime-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includeCustomerLocalChat=true -c customerChatInferenceMode=managed-fargate -c provisionCustomerChatInferenceRuntime=true --output /tmp/foodtech-customer-chat-inference > /dev/null
-          python3 ../../tests/config/check_customer_chat_inference_runtime.py /tmp/foodtech-customer-chat-inference/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-customer-chat-inference/FoodtechCustomerChatInferenceRuntime-dev.template.json
+          for preload in false true; do
+            output="/tmp/foodtech-customer-chat-inference-${preload}"
+            CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerChatInferenceRuntime-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includeCustomerLocalChat=true -c customerChatInferenceMode=managed-fargate -c provisionCustomerChatInferenceRuntime=true -c includeCustomerChatInferencePreload="$preload" --output "$output" > /dev/null
+            python3 ../../tests/config/check_customer_chat_inference_runtime.py "$output/FoodtechAiClaimPrivateFoundation-dev.template.json" "$output/FoodtechCustomerChatInferenceRuntime-dev.template.json" "$preload"
+          done
+          cmp /tmp/foodtech-customer-chat-inference-{false,true}/FoodtechAiClaimPrivateFoundation-dev.template.json
       - name: Check private customer chat TLS stores
         working-directory: infra/cdk
         run: |

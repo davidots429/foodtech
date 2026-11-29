@@ -31,6 +31,7 @@ export class CustomerChatInferenceRuntimeStack extends Stack {
       throw new Error("Customer chat inference runtime requires the managed-fargate lane");
     }
 
+    const preloadEnabled = this.node.tryGetContext("includeCustomerChatInferencePreload") === "true";
     const input = (name: string, type: string, description: string, allowedPattern?: string) =>
       new CfnParameter(this, name, { type, description, allowedPattern }).valueAsString;
     const image = (name: string, repository: string) => input(name, "String", "Reviewed immutable image digest",
@@ -93,12 +94,14 @@ export class CustomerChatInferenceRuntimeStack extends Stack {
     const ollama = container("ollama", modelImage, "65532:65532", ollamaStorage, {
       OLLAMA_HOST: "127.0.0.1:11434", OLLAMA_NO_CLOUD: "1", OLLAMA_NOPRUNE: "1",
       OLLAMA_MAX_LOADED_MODELS: "1", OLLAMA_NUM_PARALLEL: "1", OLLAMA_DEBUG: "0",
+      ...(preloadEnabled ? { OLLAMA_KEEP_ALIVE: "-1" } : {}),
     });
     const port = customerChatInferencePort;
     const relay = container("relay", relayImage, "10001:10001", relayStorage, {
       FOODTECH_SERVICE: "customer-chat-inference", FOODTECH_CUSTOMER_CHAT_INFERENCE_ENABLED: "true",
       FOODTECH_CUSTOMER_CHAT_INFERENCE_BIND_HOST: "0.0.0.0", FOODTECH_CUSTOMER_CHAT_INFERENCE_PORT: String(port),
       PYTHONDONTWRITEBYTECODE: "1", TMPDIR: relayStorage,
+      ...(preloadEnabled ? { FOODTECH_CUSTOMER_CHAT_INFERENCE_PRELOAD_ENABLED: "true" } : {}),
     });
     const task = new ecs.CfnTaskDefinition(this, "InferenceTask", {
       family: serviceName, requiresCompatibilities: ["FARGATE"], networkMode: "awsvpc",
@@ -119,9 +122,11 @@ export class CustomerChatInferenceRuntimeStack extends Stack {
         portMappings: [{ containerPort: port, protocol: "tcp" }],
         secrets: customerChatTlsInjection(tls, "INFERENCE_", customerChatServerFields),
         healthCheck: {
-          command: ["CMD", "python", "-c",
-            `import socket; socket.create_connection(("127.0.0.1", ${port}), timeout=3).close()`],
-          interval: 15, timeout: 5, retries: 3, startPeriod: 45,
+          command: preloadEnabled
+            ? ["CMD", "python", "-m", "foodtech_ai_gateway.customer_chat_preload"]
+            : ["CMD", "python", "-c",
+              `import socket; socket.create_connection(("127.0.0.1", ${port}), timeout=3).close()`],
+          interval: 15, timeout: 5, retries: 3, startPeriod: preloadEnabled ? 60 : 45,
         },
       }],
     });

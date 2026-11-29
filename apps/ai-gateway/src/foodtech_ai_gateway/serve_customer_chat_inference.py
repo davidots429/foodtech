@@ -12,6 +12,7 @@ import uvicorn
 
 from .combi_tls import client_leaf_pin, pinned_http_protocol
 from .customer_chat_inference import MAX_REQUEST_BYTES, MODEL, PORT, PREFIX, customer_chat_history
+from .customer_chat_preload import PreloadUnavailable, preload_customer_chat_model
 from .ollama import OLLAMA_OPTIONS, OllamaClient, OllamaFailure
 
 CLIENT_URI = "urn:foodtech:service:customer-chat-gateway-inference"
@@ -103,6 +104,11 @@ def main() -> None:
         client_certificate=os.environ[PREFIX + "CLIENT_CERT"],
         host=os.getenv(PREFIX + "BIND_HOST", "127.0.0.1"),
     )
+    if os.getenv(PREFIX + "PRELOAD_ENABLED") == "true":
+        try:
+            asyncio.run(preload_customer_chat_model())
+        except PreloadUnavailable as error:
+            raise SystemExit(str(error)) from None
     uvicorn.Server(config).run()
 
 

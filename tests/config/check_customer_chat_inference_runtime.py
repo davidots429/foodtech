@@ -14,7 +14,7 @@ def ref(name):
     return {"Ref": name}
 
 
-def test_inference(foundation, runtime):
+def test_inference(foundation, runtime, preload=False):
     task, = properties(runtime, "AWS::ECS::TaskDefinition")
     service, = properties(runtime, "AWS::ECS::Service")
     discovery, = properties(runtime, "AWS::ServiceDiscovery::Service")
@@ -46,10 +46,29 @@ def test_inference(foundation, runtime):
     assert environment["OLLAMA_HOST"] == "127.0.0.1:11434" and environment["OLLAMA_NO_CLOUD"] == "1"
     assert any(item["Name"] == "FOODTECH_SERVICE" and item["Value"] == "customer-chat-inference"
                for item in relay["Environment"])
-    builder = Path(__file__).resolve().parents[2] / "infra/containers/prepare_tonkatsu_ollama_context.py"
+    relay_environment = {item["Name"]: item["Value"] for item in relay["Environment"]}
+    probe = relay["HealthCheck"]
+    if preload:
+        assert environment["OLLAMA_KEEP_ALIVE"] == "-1"
+        assert relay_environment["FOODTECH_CUSTOMER_CHAT_INFERENCE_PRELOAD_ENABLED"] == "true"
+        assert probe["Command"] == ["CMD", "python", "-m", "foodtech_ai_gateway.customer_chat_preload"]
+        assert probe["StartPeriod"] == 60
+    else:
+        assert "OLLAMA_KEEP_ALIVE" not in environment
+        assert "FOODTECH_CUSTOMER_CHAT_INFERENCE_PRELOAD_ENABLED" not in relay_environment
+        assert probe["Command"][:3] == ["CMD", "python", "-c"]
+        assert probe["StartPeriod"] == 45
+    assert (probe["Interval"], probe["Retries"], probe["Timeout"]) == (15, 3, 5)
+    repo = Path(__file__).resolve().parents[2]
+    builder = repo / "infra/containers/prepare_tonkatsu_ollama_context.py"
     build_constants = {target.id: node.value.value
                        for node in ast.parse(builder.read_text()).body if isinstance(node, ast.Assign)
                        and isinstance(node.value, ast.Constant) for target in node.targets if isinstance(target, ast.Name)}
+    preload_source = repo / "apps/ai-gateway/src/foodtech_ai_gateway/customer_chat_preload.py"
+    preload_digest, = [node.value.value for node in ast.parse(preload_source.read_text()).body
+                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                       and node.targets[0].id == "MODEL_REGISTRY_MANIFEST_SHA256"]
+    assert preload_digest == build_constants["REGISTRY_MANIFEST_SHA256"]
     health = ollama["HealthCheck"]["Command"][1]
     assert build_constants["MANIFEST_SHA256"] in health
     assert "/opt/foodtech/ollama-models/manifests/registry.ollama.ai/library/llama3.1/8b" in health
@@ -109,4 +128,7 @@ def test_inference(foundation, runtime):
 
 
 if __name__ == "__main__":
-    test_inference(*(json.loads(Path(path).read_text()) for path in sys.argv[1:]))
+    foundation_path, runtime_path, *mode = sys.argv[1:]
+    assert mode in ([], ["false"], ["true"])
+    test_inference(json.loads(Path(foundation_path).read_text()), json.loads(Path(runtime_path).read_text()),
+                   preload=mode == ["true"])
