@@ -13,6 +13,7 @@ from uuid import UUID
 
 from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+from foodtech_contracts import stream_binding_key
 
 
 class Conflict(Exception):
@@ -1456,7 +1457,7 @@ class DynamoCookingStore:
             raise
 
     def bind_stream(self, pk: str, expected_version: int, meta: dict, stream_pk: str,
-                    expected_epoch: int = 0, *, uncollected_jeyuk_table: str | None = None) -> None:
+                    expected_epoch: int = 0, *, uncollected_source_table: str | None = None) -> None:
         owner = _history_pk(pk).removeprefix('SCOPE#USER#').removesuffix('#JOBS')
         if not owner or ('owner_subject' in meta and meta['owner_subject'] != owner):
             raise ValueError('job owner mismatch')
@@ -1476,12 +1477,22 @@ class DynamoCookingStore:
                         })}},
             self._history_update(pk),
         ]
-        if uncollected_jeyuk_table is not None:
-            # Jeyuk ingestion writes this marker atomically with every new source sample.
-            if not stream_pk.startswith("JEYUK#"):
-                raise ValueError("fresh source check requires a Jeyuk stream")
+        if uncollected_source_table is not None:
+            # Both synthetic collectors write this marker atomically with raw source records.
+            binding = meta.get("source_binding") or {}
+            batch_id = binding.get("batch_id", "")
+            expected_stream = None
+            if binding.get("source_id") == "synthetic-rest" and isinstance(batch_id, str):
+                if (meta.get("menu") == "JEYUK" and binding.get("device_id") == "mockprofile-110-a-001"
+                        and batch_id.startswith("jeyuk-")):
+                    expected_stream = f"JEYUK#{batch_id}"
+                if (meta.get("menu") == "TONKATSU" and meta.get("equipment_profile") == "synthetic-fryer-approved-v2"
+                        and binding.get("device_id") == "mockprofile-100-a-001" and batch_id.startswith("batch-a-")):
+                    expected_stream = stream_binding_key(**binding)
+            if expected_stream != stream_pk or meta.get("provenance") != "SYNTHETIC":
+                raise ValueError("fresh source check requires a supported synthetic stream")
             operations.append({"ConditionCheck": {
-                "TableName": uncollected_jeyuk_table,
+                "TableName": uncollected_source_table,
                 "Key": self._item({"pk": stream_pk, "sk": "SOURCE#REVISION"}),
                 "ConditionExpression": "attribute_not_exists(pk)",
             }})
