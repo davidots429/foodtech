@@ -91,6 +91,29 @@
 
 고객 외부 실행은 `FOODTECH_EXTERNAL_EXECUTION_ENABLED=true`를 명시한 환경에서만 열린다. 최초 범위는 Gateway 코드에 고정한 `synthetic-general-guide-v1` 질문 한 건이다. 고객 원문 프롬프트·레시피·장비 데이터는 이 경로에 넣지 않는다. `POST /internal/ai/external/preview`는 활성 모델·동일 tenant의 활성 자격증명·관리자 승인 가격 상한(`input_cost_ceiling_usd`, `output_cost_ceiling_usd`, `price_version`)·세 범위의 한도를 확인하고 5분 견적을 기록한다. 입력 토큰은 고정 질문의 UTF-8 바이트 수에 여유분을 더해 보수적으로 산정하고 출력은 128토큰으로 제한한다. 실제 공급자 가격·청구와의 일치 여부는 운영 전 재검증해야 한다. `POST /internal/ai/external/quotes/{id}/confirm`는 고지 버전의 명시 동의를 받아 견적을 한 번만 소비하고 동의·실행을 원자적으로 만든 뒤 Gateway 정책의 예약·호출·정산을 실행한다. `GET /internal/ai/executions/{id}/status`는 같은 tenant의 상태·결과·실제 비용만 반환한다. 견적·동의·실행에 API 키나 프롬프트 원문을 저장하지 않는다. 실제 보고 비용이 예약액을 초과하면 추가 자동 차감 대신 실제 금액과 미대사 초과액을 기록하고 tenant·공급자·프로젝트 한도를 0으로 잠가 후속 호출을 중단한다. 청구 대사·가격 갱신·한도 재개 절차, 실제 외부 공급자 네트워크·egress, tenant STS tag 조건과 서비스 Task 배포는 후속 검증이다. 현재 개발 환경의 외부 실행 스위치는 기본 비활성이고 실제 유료 API 호출은 수행하지 않았다. `AWS_PROFILE=foodtech uv run --no-sync python tests/live/external_flow_check.py`는 개발용 레지스트리에서 합성 공급자 응답으로 정상 정산과 초과액 한도 잠금을 검증하고 시험 항목을 삭제한다. 2026-11-07 시험은 통과했고 테이블은 0건으로 복원됐다.
 
+### 개발용 기본 채팅 모델과 월 한도 준비
+
+기본 명령은 Sydney 개발 계정의 `foodtech` 프로파일에서 STS 계정과 현재 UTC 월을 확인하고, `llama3.1:8b` 모델과 Ollama 공급자·프로젝트 월 한도 세 항목의 상태만 조회한다.
+
+```bash
+uv run --no-sync python -m foodtech_ai_gateway.initialize_local_chat_registry \
+  --account-id <개발계정-ID> --utc-month <현재-UTC-YYYY-MM>
+```
+
+별도 검토 후 적용하려면 같은 명령에 `--review-file <승인된-로컬-JSON>`과 `--apply`를 추가한다. 검토 파일은 다음 필드만 포함한다.
+
+| 필드 | 값 |
+| --- | --- |
+| `account_id`, `region`, `registry_table`, `utc_month` | 검토한 계정, `ap-southeast-2`, `foodtech-ai-execution-registry-dev`, 현재 UTC 월 |
+| `model_id`, `model_manifest_digest` | `llama3.1:8b`, 실제 추론 호스트 이미지에 대한 Ollama 모델 manifest의 `sha256:`과 소문자 64자리 |
+| `approval_reference`, `approved_at` | 모델 승인 증거의 SHA-256을 `review-sha256:`과 소문자 64자리로 표기, 승인된 UTC 시각 `YYYY-MM-DDTHH:MM:SSZ` |
+| `regression_passed`, `usage_entitlement_confirmed` | 검토자가 회귀 시험과 모델 이용 자격을 확인한 경우 각각 `true` |
+| `project_accounting_allowance_usd` | 검토한 프로젝트 공용 애플리케이션 회계 상한을 십진 문자열로 입력 |
+
+프로젝트 상한은 AWS 예산과 별개이며 다른 승인된 AI 경로도 공유한다. Ollama 공급자 상한은 0 USD로 기록한다. 명령은 신규 모델과 월 한도를 한 트랜잭션으로 기록하고, 등록 모델의 승인 증거가 일치하면 새 월 한도 두 항목을 함께 기록한다. 기존 한도의 잔액은 보존한다. 부분 상태나 다른 승인 증거가 있으면 별도 조정이 필요하다. 적용 응답이 미확정이면 조회 모드로 상태를 먼저 확인한다.
+
+모델 manifest digest는 승인 근거로 레지스트리에 기록한다. 서비스를 시작하기 전 별도 추론 호스트가 해당 digest의 모델을 보유했는지 대조한다.
+
 ### 신규 고객 무료 체험 한도
 
 #### 고객 Core 로컬 채팅 예약 복구
