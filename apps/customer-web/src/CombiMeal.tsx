@@ -66,7 +66,7 @@ const mealLabels: Record<string, string> = { PREPARING_RICE: "밥 준비", RICE_
   MACKEREL_UNLOADED: "고등어 안전 확인 대기", MACKEREL_SAFETY_PASSED: "고등어 안전 표본 통과",
   MACKEREL_SAFETY_FAILED: "고등어 안전 표본 실패" };
 
-export function CombiMeal({ csrf }: { csrf: string }) {
+export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?: boolean }) {
   const [size, setSize] = useState("MEDIUM_FIXED_RACK_10");
   const [racks, setRacks] = useState("1");
   const [pans, setPans] = useState("10");
@@ -303,7 +303,8 @@ export function CombiMeal({ csrf }: { csrf: string }) {
   const products = meal?.mackerel.products ?? [];
   const chosen = selectedProducts ?? products.slice(0, 3).map(product => product.product_id);
   return <section><h2>밥·고등어 합성 식사 배치</h2>
-    <p>밥을 인양한 뒤 오븐을 건열로 전환하고 고등어를 조리하는 시연입니다. 장비를 제어하지 않습니다.</p>
+    {fileOnly ? <p>이 시연에서는 배치를 생성·조회하고 합성 JSONL 파일을 연결해 관찰 요약을 볼 수 있습니다.</p>
+      : <p>밥을 인양한 뒤 오븐을 건열로 전환하고 고등어를 조리하는 시연입니다. 장비를 제어하지 않습니다.</p>}
     <div className="field-grid">
       <label>장비 규모<select value={size} onChange={event => {
         const large = event.target.value === "LARGE_ROLL_IN_RACK_20";
@@ -328,16 +329,17 @@ export function CombiMeal({ csrf }: { csrf: string }) {
       <p>밥: 유효 수분비 {meal.rice.effective_water_ratio} · {meal.rice.water_ratio_status === "NORMAL" ? "권장 범위" : "권장 범위 밖"} · 목표 추가 물 {meal.rice.target_added_water_kg ?? "계산 불가"} kg</p>
       <p>내용물·팬 {meal.rice.payload_kg} kg · 랙 포함 {meal.rice.gross_kg} kg</p>
       <p>밥 작업 <code>{meal.rice.job_id}</code> → 모드 전환 <code>{meal.transition.transition_id}</code> → 고등어 작업 <code>{meal.mackerel.job_id}</code></p>
-      <RicePreparation key={`rice-preparation-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} version={meal.meal.version}
+      {!fileOnly && <RicePreparation key={`rice-preparation-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} version={meal.meal.version}
         editable={meal.meal.status === "PREPARING_RICE"} current={meal.rice.rice_preparation} csrf={csrf}
-        onSaved={async () => setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(meal.meal.meal_batch_id)}`))} />
+        onSaved={async () => setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(meal.meal.meal_batch_id)}`))} />}
       {meal.meal.source ? <p>연결된 합성 Mock: {meal.meal.source.device_id} · 원표본 {meal.meal.source.record_count}건 · SHA-256 <code>{meal.meal.source.raw_sha256}</code></p>
-        : meal.meal.status === "PREPARING_RICE" && <div><p>별도 Mock에서 위 식사·작업 ID로 생성한 JSONL 원표본을 조리 시작 전에 연결할 수 있습니다. 판정은 이후 단계에서 수행합니다.</p>
+        : meal.meal.status === "PREPARING_RICE" && <div><p>별도 Mock에서 위 식사·작업 ID로 생성한 JSONL 원표본을 조리 시작 전에 연결할 수 있습니다.{!fileOnly && " 판정은 이후 단계에서 수행합니다."}</p>
           <label>합성 장비 ID<input value={sourceDevice} maxLength={80} onChange={event => setSourceDevice(event.target.value)} /></label>
           <button type="button" className="secondary" disabled={busy || !sourceDevice} onClick={downloadMockFixture}>이 배치용 Mock fixture 받기</button>
           <label>Mock 원표본 JSONL<input type="file" accept=".jsonl,.ndjson,application/x-ndjson" onChange={event => setSourceFile(event.target.files?.[0] ?? null)} /></label>
           <button type="button" disabled={busy || !sourceFile || !sourceDevice} onClick={importSource}>합성 원천 자료 연결</button></div>}
       {meal.meal.source && <CombiWindows key={`combi-windows-${meal.meal.meal_batch_id}`} mealId={meal.meal.meal_batch_id} />}
+      {!fileOnly && <>
       {meal.rice.time_status && <p>밥 프로그램 시간 {meal.rice.program_cooking_duration}초 · 시간 판정 {meal.rice.time_status}
         {meal.rice.thermal_exposure_duration !== undefined && <> · 인양까지 열 노출 {meal.rice.thermal_exposure_duration}초</>}</p>}
       {meal.rice.thermal_exposure_duration !== undefined && !meal.rice.monitored_process_assessment && <div>
@@ -494,9 +496,10 @@ export function CombiMeal({ csrf }: { csrf: string }) {
       <p>고등어 투입: {meal.transition.mackerel_load_allowed ? "허용" : "차단"}
         {meal.transition.humidity_verification_status && <> · 습도 검증 {meal.transition.humidity_verification_status} · 근거 {meal.transition.dryness_verification_basis}</>}</p>
       <p>시간 판정은 전체 공정·안전 판정과 별도입니다. 화면의 전환 자료는 합성 표본입니다.</p>
+      </>}
       {meal.events && <ul>{meal.events.map((event, index) => <li key={index}>{event.event} · {new Date(event.observed_at).toLocaleString()}</li>)}</ul>}
-      <CombiQualityAggregate key={`combi-aggregate-${meal.meal.meal_batch_id}`} csrf={csrf} mealId={meal.meal.meal_batch_id}
-        mealVersion={meal.meal.version} size={meal.meal.equipment_size} riceRecipe={meal.meal.rice_recipe_version} mackerelRecipe={meal.meal.mackerel_recipe_version} />
+      {!fileOnly && <CombiQualityAggregate key={`combi-aggregate-${meal.meal.meal_batch_id}`} csrf={csrf} mealId={meal.meal.meal_batch_id}
+        mealVersion={meal.meal.version} size={meal.meal.equipment_size} riceRecipe={meal.meal.rice_recipe_version} mackerelRecipe={meal.meal.mackerel_recipe_version} />}
     </div>}
   </section>;
 }

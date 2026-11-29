@@ -32,6 +32,24 @@ http {
         listen 8080;
         root /usr/share/nginx/html;
 
+        # Resolve replacement tasks through the VPC resolver.
+        resolver 169.254.169.253 valid=10s ipv6=off;
+        resolver_timeout 3s;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 210s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Real-IP "";
+        proxy_cache off;
+        proxy_buffering off;
+        gzip off;
+        proxy_next_upstream off;
+        proxy_redirect off;
+
         location = /healthz {
             access_log off;
             return 204;
@@ -41,26 +59,15 @@ http {
             return 404;
         }
 
-        location ^~ /api/ {
+        location ~ "^/api/customer/combi-meals/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/source-observations$" {
+            # The API accepts up to 2.5 MB of JSONL before JSON string encoding.
+            client_max_body_size 5m;
             if ($customer_upstream = "") { return 404; }
+            proxy_pass http://$customer_upstream$request_uri;
+        }
 
-            # Resolve replacement tasks through the VPC resolver.
-            resolver 169.254.169.253 valid=10s ipv6=off;
-            resolver_timeout 3s;
-            proxy_connect_timeout 3s;
-            proxy_read_timeout 210s;
-            proxy_http_version 1.1;
-            proxy_set_header Connection "";
-            proxy_set_header Forwarded "";
-            proxy_set_header X-Forwarded-For "";
-            proxy_set_header X-Forwarded-Host "";
-            proxy_set_header X-Forwarded-Proto "";
-            proxy_set_header X-Real-IP "";
-            proxy_cache off;
-            proxy_buffering off;
-            gzip off;
-            proxy_next_upstream off;
-            proxy_redirect off;
+        location /api/ {
+            if ($customer_upstream = "") { return 404; }
             proxy_pass http://$customer_upstream$request_uri;
         }
 

@@ -28,12 +28,18 @@ COOKING_OPERATIONS = frozenset({
 })
 
 
+def _combi_source_mode() -> str:
+    if os.getenv(COOKING_STORE_SETTING) == COOKING_TABLE and os.getenv(COMBI_FILE_SETTING) == "true":
+        return "FILE_ONLY"
+    return "DISABLED"
+
+
 def _cooking_store(request: Request):
     if os.getenv(COOKING_STORE_SETTING) != COOKING_TABLE:
         raise HTTPException(503, "배포 환경에는 공유 조리작업 저장소가 필요합니다.")
     operation = request.scope["route"].name
     if operation not in COOKING_OPERATIONS and not (
-        operation in COMBI_FILE_OPERATIONS and os.getenv(COMBI_FILE_SETTING) == "true"
+        operation in COMBI_FILE_OPERATIONS and _combi_source_mode() == "FILE_ONLY"
     ):
         raise HTTPException(503, "이 배포 환경에서 사용할 수 없는 조리 기능입니다.")
     job_id = request.path_params.get("job_id")
@@ -45,6 +51,7 @@ def _cooking_store(request: Request):
 business_app = create_app()
 business_app.state.customer_auth_store = get_customer_store
 business_app.state.customer_core_cooking_store = _cooking_store
+business_app.state.customer_combi_source_mode = _combi_source_mode
 app = CustomerSurface(
     business_app,
     excluded_paths=tuple(CUSTOMER_AI_PREFIX + route.path for route in external_router.routes),

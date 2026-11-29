@@ -144,6 +144,9 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
         authentication.principal_record.side_effect = owners.get
         self.enterContext(patch.object(core.business_app.state, "customer_auth_store", return_value=authentication))
         self.enterContext(patch.object(auth, "_checked_cognito_access", new_callable=AsyncMock, return_value=True))
+        tier_store = Mock()
+        tier_store.current.return_value = None
+        self.enterContext(patch.object(auth, "get_tier_store", return_value=tier_store))
         async def call_mock(function, *args, **kwargs):
             return function(*args, **kwargs)
 
@@ -154,11 +157,28 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
                   "drained_rice_kg": "24", "added_water_kg": "20", "pan_tare_kg": "10", "rack_tare_kg": "0"}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
                                      base_url="https://customer.example.test") as client:
+            self.assertEqual((await client.get("/api/customer/me")).status_code, 401)
             client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
             csrf = {"X-CSRF-Token": "csrf"}
+            description = await client.get("/api/customer/me")
+            self.assertEqual(description.status_code, 200, description.text)
+            self.assertEqual(description.headers["cache-control"], "no-store")
+            self.assertEqual(description.json()["combi_source_mode"], "DISABLED")
             self.assertEqual((await client.post(path, headers=csrf, json=create)).status_code, 503)
             store.assert_not_called()
             os.environ[core.COMBI_FILE_SETTING] = "true"
+            description = await client.get("/api/customer/me")
+            self.assertEqual(description.status_code, 200, description.text)
+            self.assertEqual(description.headers["cache-control"], "no-store")
+            self.assertEqual(description.json()["combi_source_mode"], "FILE_ONLY")
+            self.assertEqual(description.json()["csrf"], "csrf")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app),
+                                         base_url="https://customer.example.test") as full:
+                with patch.object(auth, "_session", new=AsyncMock(return_value=authentication.read_session("A" * 43))):
+                    legacy = await full.get("/api/customer/me")
+                    self.assertEqual(legacy.status_code, 200, legacy.text)
+                    self.assertEqual(legacy.headers["cache-control"], "no-store")
+                    self.assertNotIn("combi_source_mode", legacy.json())
             response = await client.post(path, headers=csrf, json=create)
             self.assertEqual(response.status_code, 201, response.text)
             meal = response.json()["meal"]
