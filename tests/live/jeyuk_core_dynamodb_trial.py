@@ -38,7 +38,7 @@ TRIAL_CALLS = 120
 CLEANUP_CALLS = 75
 PHASE_SECONDS = 60
 CONFIG = Config(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 1},
-                ignore_configured_endpoint_urls=True)
+                ignore_configured_endpoint_urls=True, account_id_endpoint_mode="disabled")
 
 
 def key(table, pk, sk=None):
