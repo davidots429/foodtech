@@ -605,6 +605,21 @@ jobs:
           test "$status" -eq 1
           test "$output" = "Private AI claim intake transport must be configured."
 
+  customer-web-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/containers/customer-web.Dockerfile
+          push: false
+          load: true
+          tags: foodtech-ci/customer-web:test
+      - name: Verify the production customer proxy with synthetic upstreams
+        run: python3 tests/config/customer_web_proxy_smoke.py --image foodtech-ci/customer-web:test
+
   mock-image:
     runs-on: ubuntu-latest
     steps:
