@@ -186,6 +186,8 @@ async def _login_principal(settings, store, subject, surface):
                 raise HTTPException(403, '이용이 중단되었거나 권한이 회수된 계정입니다.')
             if provision:
                 _integer(record.get('epoch'))
+        if principal is None and isinstance(settings, AdminSessionSettings):
+            raise HTTPException(403, '관리자 계정이 준비되지 않았습니다.')
         if principal is not None:
             check(principal)
         elif not provision:

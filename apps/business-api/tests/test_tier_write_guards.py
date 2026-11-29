@@ -194,7 +194,15 @@ class TierGuardTests(unittest.TestCase):
         result = self.store.pending(2)
         self.assertEqual([item['subject'] for item in result], ['ok'])
         self.assertEqual(self.store.table.query.call_count, 2)
+        for query in self.store.table.query.call_args_list:
+            self.assertEqual(query.kwargs["Select"], "SPECIFIC_ATTRIBUTES")
+            self.assertEqual(query.kwargs["ProjectionExpression"],
+                             "pk, sk, subject, application_id")
         self.assertEqual(self.store.auth_table.get_item.call_count, 2)
+        for request in self.store.auth_table.get_item.call_args_list:
+            self.assertTrue(request.kwargs["ConsistentRead"])
+            self.assertEqual(request.kwargs["ProjectionExpression"], "pk, #epoch, suspended, deletion_lock_request")
+            self.assertEqual(request.kwargs["ExpressionAttributeNames"], {"#epoch": "epoch"})
 
     def test_pending_fails_closed_without_auth_table(self):
         self.store.auth_table = None

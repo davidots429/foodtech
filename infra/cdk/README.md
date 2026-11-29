@@ -623,6 +623,12 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 관리자 웹 게시 워크플로는 기본 `inspect`에서 공개 OIDC 클레임만 확인한다. 실제 게시에는 검토한 main 전체 SHA와 `FOODTECH_ADMIN_WEB_PUBLISH_ROLE_ARN`, `FOODTECH_AWS_ACCOUNT_ID` 변수가 필요하다. 단일 패키지의 `linux/amd64` 이미지와 사설 프록시를 검사한 뒤 단기 AWS 자격증명을 얻는다. 저장소 설정을 대조한 후 불변 태그로 게시하고 ECR digest와 원본 커밋을 기록한다. 관리자 HTTPS 진입·백엔드의 별도 권한·서비스 실행은 이후 배포 단위다.
 
+`provisionAdminPrivateTasks=true`는 `FoodtechAdminPrivateTasks-dev`에서 관리자 BFF와 NGINX 웹의 Fargate Task 정의를 등록한다. `AdminApiImageUri`에 관리자 런처를 포함한 `foodtech/business-api` digest를, `AdminWebImageUri`에 `foodtech/admin-web-dev` digest를 입력한다. 웹의 `AdminApiUpstream`에는 검토한 사설 `admin-api.ai-claim.foodtech.internal:8080`을 명시한다. 스택은 DNS, 서비스, 리스너, 스케줄이나 네트워크를 생성하지 않는다.
+
+BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cognito 로그아웃·관리자 HTTPS origin과 세션 갱신 키 ARN을 전달한다. 고객 App Client ID는 분리 검사에 사용한다. 관리자 로그인은 Cognito MFA·관리자 그룹과 이미 존재하는 `USER` 상태를 모두 검증한다. Task 역할은 관리자 흐름·세션, 지정된 USER 상태 필드·조건 검사, 지정 Pool의 관리자 조회, 관리자 문맥의 갱신 키, 티어 대기 인덱스 및 검토 트랜잭션에 한정한다. 계정 등록이나 등록 제어 레코드 수정 권한은 부여하지 않는다. 웹 Task에는 업무 역할이 없고 두 실행 역할은 각자 이미지 읽기와 별도 7일 로그만 허용한다.
+
+실제 서비스 실행 검토에는 이 권한 계약과 같은 소스로 발행한 새 BFF 이미지 digest가 필요하다. 실제 업무 역할에서 지정 속성만 조회하는 USER `GetItem`과 티어 대기 `Query`를 확인하고, 투영을 생략하거나 목록 밖 속성을 요청하면 거부되는지 함께 검증한다. 로컬 합성은 실제 역할 권한 결과를 대신하지 않는다.
+
 `provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 실행 수 0인 Service를 합성한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
