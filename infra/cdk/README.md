@@ -6,6 +6,8 @@
 
 `-c provisionAiImagePublishing=true`는 `FoodtechAiImagePublishing-dev`에 등록기·Gateway 전용 ECR 저장소와 명시적으로 시작하는 CodeBuild 프로젝트를 합성한다. 두 저장소는 태그 변경을 금지하고 각각 최근 이미지 5개를 유지한다. CodeBuild 역할은 이 두 저장소의 이미지 업로드와 전용 로그 그룹 기록에 한정한다. 빌드 로그는 별도 KMS 키로 암호화한다. ECR 저장 용량, CodeBuild 실행 시간과 KMS 키 유지에는 비용이 발생할 수 있다.
 
+`-c provisionCredentialRegistrationPublishing=true`는 전용 스택 `FoodtechCredentialRegistrationPublishing-dev`에 불변 ECR 저장소 `foodtech/credential-registration`과 main 전용 게시 역할을 합성한다. 기존 GitHub OIDC 공급자와 게시 workflow의 `inspect`로 확인한 subject를 사용한다. 스택 적용 후 `CredentialRegistrationPublishRoleArn` 출력을 GitHub 변수 `FOODTECH_CREDENTIAL_REGISTRATION_PUBLISH_ROLE_ARN`으로 연결한다. `publish`는 검토한 main 전체 SHA를 받고, AWS 자격증명을 얻기 전에 이미지의 등록 경로와 mTLS 자료 미설정 시 시작 차단을 검사한다. 게시 후 레지스트리 digest를 매니페스트에 기록한다. 이 스택은 Gateway나 Task를 관리하지 않으며 등록기 저장소를 공유하는 기존 CodeBuild 방식과 동시에 합성할 수 없다.
+
 빌드는 공개 저장소의 `main`을 받아 시작 요청의 40자리 `SOURCE_SHA`와 정확히 일치할 때만 진행한다. 이미지는 `sha-<커밋 앞 12자리>` 태그로 게시한다. 프로젝트 생성만으로 빌드가 시작되지 않는다. 병합된 main의 검사 결과와 합성·차이를 확인한 뒤 `StartBuild` 요청에 `SOURCE_SHA`를 지정해 한 번 실행한다. 게시 후 두 ECR 저장소에 해당 태그와 digest가 있는지 확인한다. 이미지에 고객 자격증명·TLS 개인키를 포함하지 않는다.
 
 과거 OIDC 조회 제한 당시에는 아래 CodeBuild 후보를 준비했다. 이후 개발용 GitHub main 전용 OIDC provider·유지보수 게시 역할과 실제 게시 검증을 완료했으므로 이 제한을 현재 상태로 취급하지 않는다. 새 수집기 게시 준비는 아래의 GitHub Actions 수동 경로를 따른다. 기존 CodeBuild 후보는 자동 선택하거나 이번 경로와 함께 적용하지 않으며 실제 새 자원·권한 적용에는 별도 검토와 승인이 필요하다. 공개 GitHub 소스 다운로드에는 배포 비밀값을 사용하지 않는다.

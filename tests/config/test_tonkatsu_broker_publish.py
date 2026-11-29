@@ -170,6 +170,49 @@ class TonkatsuBrokerPublisherTests(unittest.TestCase):
             if "run" in step:
                 subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
 
+    def test_credential_registration_publisher_isolated_from_gateway_and_deployment(self):
+        service = "credential-registration"
+        env = {**self.env, "PUBLISH_ROLE_ARN": "arn:aws:iam::123456789012:role/foodtech-credential-registration-publish-dev"}
+        repository = {key: value.replace("tonkatsu-broker-dev", service) if isinstance(value, str) else value
+                      for key, value in self.repository.items()}
+        manifest = publish.manifest(env, "sha256:" + "f" * 64, service=service)
+        self.assertEqual(manifest["workload"], service)
+        self.assertEqual(manifest["image_uri"], repository["repositoryUri"] + "@" + manifest["digest"])
+        self.assertEqual(manifest["source_sha"], env["EXPECTED_SOURCE_SHA"])
+        self.assertEqual(publish.verify_repository(env, {"repositories": [repository]}, service=service),
+                         {"repository_verified": True})
+        gateway = {**env, "PUBLISH_ROLE_ARN": env["PUBLISH_ROLE_ARN"].replace(service, "withdrawal-gateway")}
+        for rejected_env, rejected_repository in ((gateway, repository), (env, self.repository)):
+            with self.assertRaises(ValueError):
+                publish.verify_repository(rejected_env, {"repositories": [rejected_repository]}, service=service)
+
+        path = ".github/workflows/publish-credential-registration-image.yml"
+        self.assertEqual(publish.workflow(service), f"{publish.common.REPOSITORY}/{path}@refs/heads/main")
+        source = (ROOT / path).read_text()
+        workflow = yaml.load(source, Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["operation"]["default"], "inspect")
+        job, = workflow["jobs"].values()
+        self.assertEqual(job["env"]["PUBLISH_ROLE_ARN"], "${{ vars.FOODTECH_CREDENTIAL_REGISTRATION_PUBLISH_ROLE_ARN }}")
+        steps = job["steps"]
+        build, = [i for i, step in enumerate(steps) if step.get("uses", "").startswith("docker/build-push-")]
+        smoke, = [i for i, step in enumerate(steps) if "foodtech_credential_registration.serve" in step.get("run", "")]
+        auth, = [i for i, step in enumerate(steps) if step.get("uses", "").startswith("aws-actions/")]
+        inspect, = [i for i, step in enumerate(steps) if "tonkatsu_broker_publish.py inspect" in step.get("run", "")]
+        self.assertLess(inspect, build)
+        self.assertLess(build, smoke)
+        self.assertLess(smoke, auth)
+        self.assertEqual(steps[build]["with"]["build-args"], "FOODTECH_PACKAGE=foodtech-credential-registration")
+        self.assertEqual(steps[build]["with"]["push"], "false")
+        self.assertIn("--network none --read-only", steps[smoke]["run"])
+        for mode in ("inspect", "target", "verify-repository", "manifest"):
+            self.assertIn(f"tonkatsu_broker_publish.py {mode} --service {service}", source)
+        for step in steps:
+            if "aws " in step.get("run", "") or step.get("uses", "").startswith(("aws-actions/", "docker/")):
+                self.assertEqual(step["if"], "inputs.operation == 'publish'")
+            if "run" in step:
+                subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
+
     def test_ollama_build_does_not_authenticate_to_aws_or_upload_model_layers(self):
         source = (ROOT / ".github/workflows/publish-tonkatsu-ollama-image.yml").read_text()
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
