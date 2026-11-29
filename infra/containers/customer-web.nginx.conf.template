@@ -1,0 +1,75 @@
+worker_processes 1;
+pid /tmp/customer-web.pid;
+error_log /dev/stderr crit;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log off;
+    server_tokens off;
+    client_body_temp_path /tmp/customer-body;
+    proxy_temp_path /tmp/customer-proxy;
+    fastcgi_temp_path /tmp/customer-fastcgi;
+    uwsgi_temp_path /tmp/customer-uwsgi;
+    scgi_temp_path /tmp/customer-scgi;
+
+    map $uri $customer_upstream {
+        default "";
+        /api/customer/ai/external/preview ${FOODTECH_CLAIM_API_UPSTREAM};
+        "~^/api/customer/ai/external/quotes/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/confirm$" ${FOODTECH_CLAIM_API_UPSTREAM};
+        "~^/api/customer/ai/executions/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/(status|events)$" ${FOODTECH_CLAIM_API_UPSTREAM};
+        ~^/api/customer/ai/external/ "";
+        ~^/api/customer/ai/executions/ "";
+        ~^/api/auth/customer/ ${FOODTECH_CUSTOMER_API_UPSTREAM};
+        ~^/api/customer/ ${FOODTECH_CUSTOMER_API_UPSTREAM};
+    }
+
+    server {
+        listen 8080;
+        root /usr/share/nginx/html;
+
+        location = /healthz {
+            access_log off;
+            return 204;
+        }
+
+        location = /api {
+            return 404;
+        }
+
+        location ^~ /api/ {
+            if ($customer_upstream = "") { return 404; }
+
+            # Resolve replacement tasks through the VPC resolver.
+            resolver 169.254.169.253 valid=10s ipv6=off;
+            resolver_timeout 3s;
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 210s;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Forwarded-For "";
+            proxy_set_header X-Forwarded-Host "";
+            proxy_set_header X-Forwarded-Proto "";
+            proxy_set_header X-Real-IP "";
+            proxy_cache off;
+            proxy_buffering off;
+            gzip off;
+            proxy_next_upstream off;
+            proxy_redirect off;
+            proxy_pass http://$customer_upstream$request_uri;
+        }
+
+        location /assets/ {
+            try_files $uri =404;
+        }
+
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+    }
+}
