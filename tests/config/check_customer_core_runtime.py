@@ -96,7 +96,7 @@ def verify_runtime(template, account):
         ("ConditionCheckItem", [ENROLLMENT_KEY, USER_KEY], AUTH_TABLE),
         ("UpdateItem", [USER_KEY], AUTH_TABLE),
         ("GetItem", [TIER_KEY], TIER_TABLE),
-        ("PutItem", [TIER_KEY], TIER_TABLE),
+        ("UpdateItem", [TIER_KEY], TIER_TABLE),
     ]
     assert len(business) == len(expected_dynamo) + 2
     for statement, (actions, keys, table) in zip(business, expected_dynamo):
@@ -181,7 +181,7 @@ def verify_network(template, baseline, proxy, account):
         "Null": {"dynamodb:LeadingKeys": "false"},
         "ArnEquals": {"aws:PrincipalArn": {"Ref": "CustomerCoreBusinessRoleArn"}},
     }
-    assert submit_tier["Action"] == "dynamodb:PutItem" and submit_tier["Resource"] == tier_arn
+    assert submit_tier["Action"] == "dynamodb:UpdateItem" and submit_tier["Resource"] == tier_arn
     read_conditions = read_tier["Condition"]
     assert submit_tier["Condition"] == {
         **read_conditions,

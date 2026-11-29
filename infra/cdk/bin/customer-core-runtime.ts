@@ -83,7 +83,7 @@ export function customerCoreKeyConditions(keys: string[], equals: Record<string,
   };
 }
 
-// These are the two tier application Put shapes, including the pending GSI keys.
+// These are the two tier application update shapes, including the pending GSI keys.
 const tierSubmissionAttributes = [
   "pk", "sk", "subject", "application_id", "business_name", "business_number_last4",
   "status", "tier", "version", "submitted_at", "queue_status", "queue_sort",
@@ -244,7 +244,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
     });
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
-    allow(business, ["dynamodb:PutItem"], table(customerCoreTierTable), customerCoreTierSubmissionConditions(regional));
+    allow(business, ["dynamodb:UpdateItem"], table(customerCoreTierTable), customerCoreTierSubmissionConditions(regional));
     if (cookingEnabled) {
       for (const { actions, keys, operation } of [
         ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),

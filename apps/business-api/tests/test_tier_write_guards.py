@@ -33,19 +33,44 @@ class TierGuardTests(unittest.TestCase):
         self.assertEqual(guard['ExpressionAttributeValues'][':expected'], {'N': '4'})
         for required in ('attribute_exists(pk)', '#epoch = :expected', 'suspended', 'deletion_lock_request'):
             self.assertIn(required, guard['ConditionExpression'])
-        current, history = current_op['Put'], history_op['Put']
-        for put, sort_key in ((current, 'CURRENT'), (history, f'APPLICATION#{application_id}')):
-            self.assertEqual(put['TableName'], 'tier')
-            self.assertEqual(put['Item']['pk'], {'S': f'TENANT#{subject}'})
-            self.assertEqual(put['Item']['sk'], {'S': sort_key})
-            self.assertEqual(put['Item']['business_number_last4'], {'S': '4680'})
-        self.assertEqual(set(history['Item']), {
-            'pk', 'sk', 'subject', 'application_id', 'business_name', 'business_number_last4',
-            'status', 'tier', 'version', 'submitted_at',
+        current, history = current_op['Update'], history_op['Update']
+        for update, sort_key in ((current, 'CURRENT'), (history, f'APPLICATION#{application_id}')):
+            self.assertEqual(update['TableName'], 'tier')
+            self.assertEqual(update['Key'], {'pk': {'S': f'TENANT#{subject}'}, 'sk': {'S': sort_key}})
+            self.assertEqual(update['ExpressionAttributeValues'][':business_number_last4'], {'S': '4680'})
+            self.assertEqual(update['ReturnValuesOnConditionCheckFailure'], 'NONE')
+            fields = set(update['ExpressionAttributeNames'].values()) - {'pk'}
+            expression = update['UpdateExpression']
+            self.assertTrue(expression.startswith('SET '))
+            self.assertEqual(set(expression.removeprefix('SET ').split(', ')),
+                             {f'#{field} = :{field}' for field in fields})
+            self.assertFalse(fields & {'reviewed_at', 'reviewed_by'})
+        history_fields = set(history['ExpressionAttributeNames'].values())
+        self.assertEqual(history_fields, {
+            'pk', 'subject', 'application_id', 'business_name', 'business_number_last4', 'status', 'tier',
+            'version', 'submitted_at',
         })
-        self.assertEqual(set(current['Item']) - set(history['Item']), {'queue_status', 'queue_sort'})
-        self.assertEqual(current['ExpressionAttributeValues'], {':rejected': {'S': 'REJECTED'}})
-        self.assertEqual(history['ConditionExpression'], 'attribute_not_exists(pk)')
+        self.assertEqual(set(current['ExpressionAttributeNames'].values()) - history_fields,
+                         {'queue_status', 'queue_sort'})
+        self.assertEqual(current['ExpressionAttributeValues'][':rejected'], {'S': 'REJECTED'})
+        self.assertEqual(current['ConditionExpression'], 'attribute_not_exists(#pk) OR #status = :rejected')
+        self.assertEqual(history['ConditionExpression'], 'attribute_not_exists(#pk)')
+
+    def test_pending_resubmission_hides_the_previous_review(self):
+        self.store.table = Mock()
+        row = {'pk': 'TENANT#customer', 'sk': 'CURRENT', 'application_id': 'new',
+               'status': 'REQUESTED', 'reviewed_by': 'old-reviewer', 'reviewed_at': 'old-date'}
+        self.store.table.get_item.return_value = {'Item': row}
+        self.assertEqual(self.store.current('customer'), {'application_id': 'new', 'status': 'REQUESTED'})
+        self.assertEqual(row['reviewed_by'], 'old-reviewer')
+        self.assertEqual(row['reviewed_at'], 'old-date')
+        row.update(status='APPROVED_FOR_DEMO', reviewed_by='new-reviewer', reviewed_at='new-date')
+        self.assertEqual(self.store.current('customer')['reviewed_by'], 'new-reviewer')
+
+    def test_submit_rejects_admin_owned_fields_before_writing(self):
+        with self.assertRaises(ValueError):
+            self.store.submit('customer', {**self.item, 'reviewed_by': 'customer'})
+        self.store.client.transact_write_items.assert_not_called()
 
     def test_review_checks_customer_and_admin_without_duplicate_keys(self):
         self.store.current = Mock(return_value=self.item)

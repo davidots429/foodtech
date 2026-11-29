@@ -443,7 +443,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:GetItem"],
         `arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`,
         customerCoreKeyConditions(customerCoreTierEndpointKeys, coreEquals)));
-      dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:PutItem"],
+      dynamo.addToPolicy(allowRole(coreRole, ["dynamodb:UpdateItem"],
         `arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`,
         customerCoreTierSubmissionConditions(coreEquals, true)));
     }

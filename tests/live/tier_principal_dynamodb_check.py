@@ -27,7 +27,7 @@ def main():
         raise RuntimeError('generated test identity already exists')
     def application(subject, app):
         return {'subject': subject, 'application_id': app, 'submitted_at': '2026-11-22T00:00:00Z',
-                'status': 'REQUESTED', 'tier': 'FREE', 'version': 1, 'synthetic_test': True}
+                'status': 'REQUESTED', 'tier': 'FREE', 'version': 1, 'business_name': 'Synthetic fixture'}
     def must_conflict(action):
         try:
             action()
