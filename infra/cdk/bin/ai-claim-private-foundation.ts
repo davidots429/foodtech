@@ -9,7 +9,7 @@ import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-w
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
   customerCoreTierTable } from "./customer-core-runtime.js";
-import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository,
+import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
 export class AiClaimPrivateFoundationStack extends Stack {
@@ -58,7 +58,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const registration = registrationEnabled ? {
       serverTls: tls("RegistrationTlsMaterialArn", credentialRegistrationTlsName),
       coreTls: tls("CustomerCoreRegistrationTlsMaterialArn", customerCoreRegistrationTlsName),
-      role: parameter("CredentialRegistrationTaskRoleArn", `^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_-]{1,64}$`,
+      role: parameter("CredentialRegistrationTaskRoleArn", credentialRegistrationRolePattern(account),
         "Existing registration task role from the reviewed Credential Vault stack"),
       transferKey: key("CredentialTransferKeyArn"),
       pseudonymKey: key("CredentialPseudonymKeyArn"),

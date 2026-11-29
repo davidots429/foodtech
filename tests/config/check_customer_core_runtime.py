@@ -229,6 +229,9 @@ def verify_registration_runtime(template, baseline, account):
 
 def verify_registration_network(template, baseline, account):
     resources, previous = template["Resources"], baseline["Resources"]
+    role_pattern = template["Parameters"]["CredentialRegistrationTaskRoleArn"]["AllowedPattern"]
+    assert re.fullmatch(role_pattern, f"arn:aws:iam::{account}:role/FoodtechCredentialVault-d-CredentialRegistrationTas-Abcdef123456")
+    assert not re.fullmatch(role_pattern, f"arn:aws:iam::{account}:role/FoodtechCredentialVault-d-AiGatewayTaskRole-Abcdef123456")
     assert previous.keys() <= resources.keys()
     extra = [resources[key] for key in resources.keys() - previous.keys()]
     assert Counter(r["Type"] for r in extra) == {

@@ -373,7 +373,8 @@ jobs:
           core_flags=(-c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true)
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups "${core_flags[@]}" --output /tmp/foodtech-core-baseline > /dev/null
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerWebRuntime-dev --strict --no-lookups "${core_flags[@]}" -c includeCustomerCoreApi=true -c provisionCustomerCoreRuntime=true -c provisionCustomerWebRuntime=true --output /tmp/foodtech-core-runtime > /dev/null
-          python3 ../../tests/config/check_customer_core_runtime.py /tmp/foodtech-core-runtime /tmp/foodtech-core-baseline "$CDK_DEFAULT_ACCOUNT"
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups "${core_flags[@]}" -c includeCustomerCoreApi=true -c provisionCustomerCoreRuntime=true -c includePrivateCredentialRegistration=true --output /tmp/foodtech-core-registration > /dev/null
+          python3 ../../tests/config/check_customer_core_runtime.py /tmp/foodtech-core-runtime /tmp/foodtech-core-baseline "$CDK_DEFAULT_ACCOUNT" /tmp/foodtech-core-registration
       - name: Check separately routed AI Claim Worker egress
         working-directory: infra/cdk
         run: |

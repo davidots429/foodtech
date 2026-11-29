@@ -5,7 +5,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as discovery from "aws-cdk-lib/aws-servicediscovery";
 import { Construct } from "constructs";
 import { claimNamespaceName } from "./ai-claim-intake-network.js";
-import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository,
+import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName } from "./credential-registration-network-contract.js";
 
 const serviceName = "foodtech-credential-registration-dev";
@@ -41,8 +41,7 @@ export class CredentialRegistrationRuntimeStack extends Stack {
       "Reviewed active transfer key version");
     const hmacVersion = input("CredentialPseudonymKeyVersion", "^[A-Za-z0-9._-]{1,64}$",
       "Reviewed active pseudonym key version");
-    const taskRole = input("CredentialRegistrationTaskRoleArn",
-      `^arn:aws:iam::${account}:role/FoodtechCredentialVault-d-CredentialRegistrationTas-[A-Za-z0-9]{12}$`,
+    const taskRole = input("CredentialRegistrationTaskRoleArn", credentialRegistrationRolePattern(account),
       "Exact CredentialRegistrationTaskRoleArn output from the existing development Vault stack");
     const vpc = parameter("VpcId", "AWS::EC2::VPC::Id", "Existing development VPC for the private namespace");
     const subnet = parameter("IntakeSubnetId", "AWS::EC2::Subnet::Id", "Isolated subnet from the private foundation");
