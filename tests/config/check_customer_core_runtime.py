@@ -305,11 +305,47 @@ def verify_registration_network(template, baseline, account):
     ]
 
 
-if __name__ == "__main__":
-    synth, baseline, account, *registration = sys.argv[1:]
+def verify_access_only(template, promotion):
+    def physical_resources(source):
+        return {key: value for key, value in source["Resources"].items() if value["Type"] != "AWS::CDK::Metadata"}
 
-    def read(directory, stack):
-        return json.loads((Path(directory) / f"Foodtech{stack}-dev.template.json").read_text())
+    access = physical_resources(template)
+    service = physical_resources(promotion)
+    assert Counter(resource["Type"] for resource in access.values()) == {
+        "AWS::IAM::Role": 2, "AWS::IAM::Policy": 2, "AWS::Logs::LogGroup": 1,
+    }
+    assert service.keys() - access.keys() == {"CoreTask", "CoreRecords", "CoreService"}
+    assert {key: service[key] for key in access} == access
+    assert service["CoreService"]["Properties"]["DesiredCount"] == 0
+    assert service["CoreService"]["Properties"]["TaskDefinition"] == {"Ref": "CoreTask"}
+    assert template["Metadata"]["AWSToolsMetrics"]["AWSAgentToolkit"] == "aws-cloudformation@3"
+    assert not template.get("Outputs")
+    assert template.get("Rules", {}) == {
+        key: rule for key, rule in promotion.get("Rules", {}).items() if key == "CheckBootstrapVersion"
+    }
+    parameters = template["Parameters"]
+    assert set(parameters) - {"BootstrapVersion"} == {"UserPoolId", "AuthRefreshKeyArn"}
+    assert parameters == {key: promotion["Parameters"][key] for key in parameters}
+    log, = (resource for resource in access.values() if resource["Type"] == "AWS::Logs::LogGroup")
+    assert log["DeletionPolicy"] == log["UpdateReplacePolicy"] == "Retain"
+    assert log["Properties"]["RetentionInDays"] == 7
+    for resource in access.values():
+        if resource["Type"] == "AWS::IAM::Policy":
+            for statement in resource["Properties"]["PolicyDocument"]["Statement"]:
+                actions = statement["Action"]
+                assert not any(action.startswith("secretsmanager:") for action in
+                               ([actions] if isinstance(actions, str) else actions))
+
+
+def read(directory, stack):
+    return json.loads((Path(directory) / f"Foodtech{stack}-dev.template.json").read_text())
+
+
+if __name__ == "__main__" and sys.argv[1] == "--access-only":
+    source, promotion = sys.argv[2:]
+    verify_access_only(read(source, "CustomerCoreRuntime"), read(promotion, "CustomerCoreRuntime"))
+elif __name__ == "__main__":
+    synth, baseline, account, *registration = sys.argv[1:]
 
     verify_runtime(read(synth, "CustomerCoreRuntime"), account)
     verify_network(read(synth, "AiClaimPrivateFoundation"), read(baseline, "AiClaimPrivateFoundation"),

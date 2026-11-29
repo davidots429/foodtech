@@ -421,6 +421,18 @@ jobs:
           python3 ../../tests/config/check_customer_core_cooking.py /tmp/foodtech-core-registration /tmp/foodtech-core-cooking "$CDK_DEFAULT_ACCOUNT"
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups "${core_flags[@]}" -c includeCustomerCoreApi=true -c provisionCustomerCoreRuntime=true -c includePrivateCredentialRegistration=true -c includeCustomerCoreCooking=true -c includeCustomerCoreCombiFile=true --output /tmp/foodtech-core-combi-file > /dev/null
           python3 ../../tests/config/check_customer_core_combi_file.py /tmp/foodtech-core-cooking /tmp/foodtech-core-combi-file "$CDK_DEFAULT_ACCOUNT"
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups -c provisionCustomerCoreRuntime=true -c customerCoreRuntimeMode=access-only --output /tmp/foodtech-core-access > /dev/null
+          python3 ../../tests/config/check_customer_core_runtime.py --access-only /tmp/foodtech-core-access /tmp/foodtech-core-runtime
+          combi_flags=(-c provisionCustomerCoreRuntime=true -c includeCustomerCoreCooking=true -c includeCustomerCoreCombiFile=true)
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups "${combi_flags[@]}" -c customerCoreRuntimeMode=access-only --output /tmp/foodtech-core-combi-access > /dev/null
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups "${combi_flags[@]}" --output /tmp/foodtech-core-combi-service > /dev/null
+          python3 ../../tests/config/check_customer_core_runtime.py --access-only /tmp/foodtech-core-combi-access /tmp/foodtech-core-combi-service
+          for tls in includeCustomerLocalChat includePrivateCredentialRegistration; do
+            if npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups -c provisionCustomerCoreRuntime=true -c customerCoreRuntimeMode=access-only -c "$tls=true" --output "/tmp/foodtech-core-invalid-$tls" > /tmp/foodtech-core-acl-error 2>&1; then
+              exit 1
+            fi
+            grep -F 'Customer Core access-only mode cannot include chat or registration TLS' /tmp/foodtech-core-acl-error
+          done
       - name: Check separately routed AI Claim Worker egress
         working-directory: infra/cdk
         run: |

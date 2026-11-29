@@ -80,24 +80,34 @@ export class CustomerCoreRuntimeStack extends Stack {
     const parameter = (name: string, type: string, description: string, allowedPattern?: string) =>
       new CfnParameter(this, name, { type, description, allowedPattern }).valueAsString;
     const input = (name: string, pattern: string, description: string) => parameter(name, "String", description, pattern);
+    const mode = this.node.tryGetContext("customerCoreRuntimeMode") ?? "service";
+    if (mode !== "service" && mode !== "access-only") {
+      throw new Error("Customer Core runtime mode must be service or access-only");
+    }
+    const accessOnly = mode === "access-only";
+    const chatEnabled = this.node.tryGetContext("includeCustomerLocalChat") === "true";
+    const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    if (accessOnly && (chatEnabled || registrationEnabled)) {
+      throw new Error("Customer Core access-only mode cannot include chat or registration TLS");
+    }
     const businessRepository = "foodtech/business-api";
-    const image = input("CoreImageUri",
+    const image = accessOnly ? undefined : input("CoreImageUri",
       `^${account}[.]dkr[.]ecr[.]${region}[.]amazonaws[.]com/${businessRepository}@sha256:[a-f0-9]{64}$`,
       "Business API image digest reviewed for the customer-core-business-api launcher");
     const pool = input("UserPoolId", `^${region}_[A-Za-z0-9]+$`, "Reviewed shared Cognito user pool");
     const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
     const origin = `https://${label}(?:[.]${label})+`;
-    const domain = input("CognitoDomain", `^${origin}$`, "Registered Cognito managed login HTTPS origin");
-    const customerId = input("CustomerClientId", "^[A-Za-z0-9]{1,128}$", "Registered customer App Client ID");
-    const adminId = input("AdminClientId", "^[A-Za-z0-9]{1,128}$", "Separate App Client required by shared BFF settings");
-    const customerWeb = input("CustomerWeb", `^${origin}$`, "Customer web origin");
-    const adminWeb = input("AdminWeb", `^${origin}$`, "Admin web origin for shared BFF settings");
+    const browser = accessOnly ? undefined : {
+      domain: input("CognitoDomain", `^${origin}$`, "Registered Cognito managed login HTTPS origin"),
+      customerId: input("CustomerClientId", "^[A-Za-z0-9]{1,128}$", "Registered customer App Client ID"),
+      adminId: input("AdminClientId", "^[A-Za-z0-9]{1,128}$", "Separate App Client required by shared BFF settings"),
+      customerWeb: input("CustomerWeb", `^${origin}$`, "Customer web origin"),
+      adminWeb: input("AdminWeb", `^${origin}$`, "Admin web origin for shared BFF settings"),
+    };
     const refreshKey = input("AuthRefreshKeyArn",
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
-    const chat = this.node.tryGetContext("includeCustomerLocalChat") === "true"
-      ? customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName) : undefined;
-    const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    const chat = chatEnabled ? customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName) : undefined;
     const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     const combiFileEnabled = this.node.tryGetContext("includeCustomerCoreCombiFile") === "true";
     if (combiFileEnabled && !cookingEnabled) {
@@ -114,25 +124,29 @@ export class CustomerCoreRuntimeStack extends Stack {
         "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
         "Exact reviewed immutable version of the Core registration TLS bundle"),
     } : undefined;
-    const vpc = parameter("VpcId", "AWS::EC2::VPC::Id", "VPC from the reviewed AI claim foundation");
-    const subnet = parameter("BusinessSubnetId", "AWS::EC2::Subnet::Id", "Private subnet with the reviewed Cognito route");
-    const core = parameter("CustomerCoreApiSecurityGroupId", "AWS::EC2::SecurityGroup::Id",
-      "Dedicated Core group from the foundation");
-    const namespace = input("ClaimNamespaceId", "^ns-[a-z0-9]+$", "Existing private namespace in the reviewed VPC");
-    const cluster = input("ClusterArn", `^arn:aws:ecs:${region}:${account}:cluster/foodtech-ai-claim-private-dev$`,
-      "Existing private ECS cluster from the reviewed foundation");
-    new CfnRule(this, "CoreRuntimeInputs", { assertions: [
-      { assert: Fn.conditionEachMemberIn(Fn.valueOfAll("AWS::EC2::Subnet::Id", "VpcId"), [vpc]),
-        assertDescription: "Core subnet must belong to the reviewed VPC" },
-      { assert: Fn.conditionNot(Fn.conditionEquals(customerId, adminId)),
-        assertDescription: "Customer and administrator App Clients must differ" },
-      ...(registration ? [{ assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, registration.key)),
-        assertDescription: "Core session refresh and registration TLS keys must differ" }] : []),
-      ...(chat ? [refreshKey, ...(registration ? [registration.key] : [])].map(other => ({
-        assert: Fn.conditionNot(Fn.conditionEquals(other, chat.key!)),
-        assertDescription: "Core chat TLS must use its own storage key",
-      })) : []),
-    ] });
+    const network = accessOnly ? undefined : {
+      vpc: parameter("VpcId", "AWS::EC2::VPC::Id", "VPC from the reviewed AI claim foundation"),
+      subnet: parameter("BusinessSubnetId", "AWS::EC2::Subnet::Id", "Private subnet with the reviewed Cognito route"),
+      core: parameter("CustomerCoreApiSecurityGroupId", "AWS::EC2::SecurityGroup::Id",
+        "Dedicated Core group from the foundation"),
+      namespace: input("ClaimNamespaceId", "^ns-[a-z0-9]+$", "Existing private namespace in the reviewed VPC"),
+      cluster: input("ClusterArn", `^arn:aws:ecs:${region}:${account}:cluster/foodtech-ai-claim-private-dev$`,
+        "Existing private ECS cluster from the reviewed foundation"),
+    };
+    if (browser && network) {
+      new CfnRule(this, "CoreRuntimeInputs", { assertions: [
+        { assert: Fn.conditionEachMemberIn(Fn.valueOfAll("AWS::EC2::Subnet::Id", "VpcId"), [network.vpc]),
+          assertDescription: "Core subnet must belong to the reviewed VPC" },
+        { assert: Fn.conditionNot(Fn.conditionEquals(browser.customerId, browser.adminId)),
+          assertDescription: "Customer and administrator App Clients must differ" },
+        ...(registration ? [{ assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, registration.key)),
+          assertDescription: "Core session refresh and registration TLS keys must differ" }] : []),
+        ...(chat ? [refreshKey, ...(registration ? [registration.key] : [])].map(other => ({
+          assert: Fn.conditionNot(Fn.conditionEquals(other, chat.key!)),
+          assertDescription: "Core chat TLS must use its own storage key",
+        })) : []),
+      ] });
+    }
 
     const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com").withConditions({
       StringEquals: { "aws:SourceAccount": account },
@@ -200,6 +214,21 @@ export class CustomerCoreRuntimeStack extends Stack {
       `arn:aws:cognito-idp:${region}:${account}:userpool/`, pool,
     ]));
     allow(business, ["kms:GenerateDataKey", "kms:Decrypt"], refreshKey, customerCoreRefreshConditions(regional));
+
+    this.templateOptions.description = accessOnly
+      ? "Customer Core access and retained logs for independent development review"
+      : "Stopped private customer Core API for development authentication and customer home";
+    this.templateOptions.metadata = {
+      AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" },
+      ...(accessOnly ? { "com.aws.cloudformation.Context": {
+        must: ["Reuse the Cognito pool and refresh key on the initial service-mode update",
+          "Keep the reviewed cooking and Combi file options and stage the service at desired count zero"],
+        ref: [{ at: "infra/cdk/README.md", has: "Customer Core access-only transition" }],
+      } } : {}),
+    };
+    if (!image || !browser || !network) return;
+    const { domain, customerId, adminId, customerWeb, adminWeb } = browser;
+    const { subnet, core, namespace, cluster } = network;
 
     const variables = {
       FOODTECH_SERVICE: "customer-core-business-api",
@@ -285,7 +314,5 @@ export class CustomerCoreRuntimeStack extends Stack {
     new CfnOutput(this, "CustomerCoreApiPort", { value: String(customerCoreApiPort) });
     new CfnOutput(this, "CoreTaskDefinitionArn", { value: task.ref });
     new CfnOutput(this, "CoreServiceArn", { value: service.ref });
-    this.templateOptions.description = "Stopped private customer Core API for development authentication and customer home";
-    this.templateOptions.metadata = { AWSToolsMetrics: { AWSAgentToolkit: "aws-cloudformation@3" } };
   }
 }
