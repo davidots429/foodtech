@@ -8,11 +8,12 @@ from unittest.mock import patch
 
 from combi_tls_fixture import certificates
 from foodtech_ai_gateway.ollama import OllamaClient, OllamaFailure, OllamaResult
-from foodtech_ai_gateway.recommendation_generation import _FIELDS, _schema, _SYSTEM, TonkatsuBaseline
+from foodtech_ai_gateway.recommendation_generation import _SYSTEM
 from foodtech_ai_gateway.serve_tonkatsu import main as serve_gateway
 from foodtech_ai_gateway.serve_tonkatsu_inference import CLIENT_URI, inference_server_config
 from foodtech_ai_gateway.tonkatsu_invocation import configured_tonkatsu_ollama
 from foodtech_ai_gateway.tonkatsu_ollama_tls import TonkatsuInferenceTLS
+from foodtech_contracts.recommendation_output import fixed_recommendation_schema
 from test_combi_pinned_tls import listening
 
 HOST = "ollama.foodtech.internal"
@@ -27,7 +28,7 @@ class TonkatsuOllamaTlsTests(unittest.IsolatedAsyncioTestCase):
         self.tls = TonkatsuInferenceTLS(self.certs["server"][0], *self.certs["broker"])
         self.seen = []
         self.messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": "{}"}]
-        self.schema = _schema(_FIELDS[TonkatsuBaseline])
+        self.schema = fixed_recommendation_schema("TONKATSU")
 
     async def structured_chat(self, model, messages, schema):
         self.seen.append((model, messages, schema))
