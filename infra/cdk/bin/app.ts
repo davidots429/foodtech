@@ -61,7 +61,7 @@ import { CredentialRegistrationTlsStack } from "./credential-registration-tls.js
 import { CredentialRegistrationRuntimeStack } from "./credential-registration-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
 import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
-import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
+import { AiClaimIntakeNetworkStack, AiClaimPrivateNamespaceStack } from "./ai-claim-intake-network.js";
 import { AiClaimPrivateFoundationStack } from "./ai-claim-private-foundation.js";
 import { AiClaimIntakeTlsStack, claimIntakeTlsName } from "./ai-claim-intake-tls.js";
 import { CustomerWebIngressStack } from "./customer-web-ingress.js";
@@ -141,8 +141,26 @@ if (app.node.tryGetContext("provisionAiClaimBusinessTask") === "true") {
   Tags.of(task).add("Project", "foodtech");
   Tags.of(task).add("Environment", stage);
 }
-if (app.node.tryGetContext("provisionAiClaimIntakeNetwork") === "true") {
-  const network = new AiClaimIntakeNetworkStack(app, `FoodtechAiClaimIntakeNetwork-${stage}`, { env }, stage);
+const provisionClaimNamespace = app.node.tryGetContext("provisionAiClaimPrivateNamespace") === "true";
+const provisionClaimIntakeNetwork = app.node.tryGetContext("provisionAiClaimIntakeNetwork") === "true";
+const claimIntakeNamespaceMode = app.node.tryGetContext("aiClaimIntakeNamespaceMode") ?? "owned";
+if (provisionClaimIntakeNetwork && claimIntakeNamespaceMode !== "owned" && claimIntakeNamespaceMode !== "external") {
+  throw new Error("AI claim intake namespace mode must be owned or external");
+}
+if (provisionClaimNamespace && provisionClaimIntakeNetwork && claimIntakeNamespaceMode === "owned") {
+  throw new Error("The standalone namespace and Intake-owned namespace cannot both be selected");
+}
+const claimNamespace = provisionClaimNamespace
+  ? new AiClaimPrivateNamespaceStack(app, `FoodtechAiClaimPrivateNamespace-${stage}`, { env }, stage)
+  : undefined;
+if (claimNamespace) {
+  Tags.of(claimNamespace).add("Project", "foodtech");
+  Tags.of(claimNamespace).add("Environment", stage);
+}
+if (provisionClaimIntakeNetwork) {
+  const network = new AiClaimIntakeNetworkStack(app, `FoodtechAiClaimIntakeNetwork-${stage}`,
+    { env }, stage, claimIntakeNamespaceMode === "external");
+  if (claimNamespace) network.addStackDependency(claimNamespace, "The reviewed private namespace must exist first");
   Tags.of(network).add("Project", "foodtech");
   Tags.of(network).add("Environment", stage);
 }
