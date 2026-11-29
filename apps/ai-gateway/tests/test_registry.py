@@ -1,6 +1,7 @@
 import unittest
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from boto3.dynamodb.types import TypeDeserializer
 from botocore.session import get_session
 from botocore.validate import validate_parameters
 
-from foodtech_ai_gateway.policy import Caller, Consent, Credential, Execution, Feature, Model, Tier
+from foodtech_ai_gateway.policy import Caller, Consent, Credential, Execution, Feature, GatewayPolicy, Model, Tier, _active
 from foodtech_ai_gateway.registry import DynamoRegistry, RegistryConflict, _transaction_token
 from foodtech_ai_gateway.service import GatewayService
 from foodtech_ai_gateway.ollama import OllamaResult
@@ -116,9 +117,19 @@ class AtomicClient:
                 deletes.append(key)
                 continue
             if "Put" in action:
-                value = self._decode(action["Put"]["Item"])
-                if (value["pk"], value["sk"]) in self.table.items:
-                    raise TransactionCanceledException()
+                spec = action["Put"]
+                value = self._decode(spec["Item"])
+                old = self.table.items.get((value["pk"], value["sk"]))
+                if spec.get("ConditionExpression") == "attribute_not_exists(pk)":
+                    if old:
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                else:
+                    for condition in spec["ConditionExpression"].split(" AND "):
+                        name, expected = condition.split(" = ")
+                        name = spec["ExpressionAttributeNames"].get(name, name)
+                        values = self._decode(spec["ExpressionAttributeValues"])
+                        if not old or old.get(name) != values[expected]:
+                            raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                 puts.append(value)
                 continue
             spec = action.get("Update") or action["ConditionCheck"]
@@ -298,6 +309,102 @@ class RegistryTests(unittest.TestCase):
         self.registry.create_limit("PROJECT", "GLOBAL", Decimal("1"))
         self.service = GatewayService(self.registry)
         self.client.calls.clear()
+
+    def _trial_model(self):
+        return Model("candidate", "openai", Tier.TIER_2, "TRIAL", False, False, None, None, custom=True)
+
+    def _candidate_regression(self, **overrides):
+        evidence = dict(expected_version=1, actor="regression-runner", artifact_sha256="a" * 64,
+                        criteria_sha256="b" * 64, evidence_sha256="c" * 64, passed=True)
+        return self.registry.record_custom_model_regression("candidate", **(evidence | overrides))
+
+    def test_custom_model_review_retains_every_revision_and_prevents_unpinned_dispatch(self):
+        trial = self._trial_model()
+        self.assertEqual(self.registry.register_custom_model(trial, artifact_sha256="a" * 64,
+                                                             actor="registrar"), 1)
+        self.assertEqual(self._candidate_regression(), 2)
+        self.assertEqual(self.registry.approve_custom_model("candidate", expected_version=2, reviewer="reviewer"), 3)
+        self.assertEqual(self.registry.activate_custom_model("candidate", expected_version=3, reviewer="operator"), 4)
+
+        revisions = [self.registry.custom_model_review_revision("candidate", revision) for revision in range(1, 5)]
+        self.assertEqual([row["state"] for row in revisions],
+                         ["TRIAL", "REGRESSION_PASSED", "APPROVED", "ACTIVATION_RECORDED"])
+        self.assertEqual([row["changed_by"] for row in revisions],
+                         ["registrar", "regression-runner", "reviewer", "operator"])
+        self.assertTrue(all(row["artifact_sha256"] == "a" * 64 for row in revisions))
+        self.assertEqual(revisions[3]["regression_criteria_sha256"], "b" * 64)
+        self.assertEqual(revisions[3]["regression_evidence_sha256"], "c" * 64)
+        self.assertEqual(revisions[3]["approved_at"], revisions[2]["changed_at"])
+        self.assertEqual(revisions[3]["activated_at"], revisions[3]["changed_at"])
+        self.assertEqual(revisions[3]["approved_by"], "reviewer")
+        model = self.registry.model("candidate")
+        self.assertFalse(_active(model))
+        self.assertTrue(_active(self.registry.model("local-model")))
+        execution = Execution("unpinned", "tenant-a", Feature.GENERAL_GUIDE, "candidate", None,
+                              "SYNTHETIC", Decimal(0))
+        self.registry.create_execution(execution)
+        policy = GatewayPolicy(self.registry)
+        caller = Caller("business-api", "tenant-a")
+        self.assertEqual(policy.authorize(caller, execution.execution_id).code, "MODEL_NOT_ACTIVE")
+        self.resource.table.items[("MODEL#candidate", "META")]["state"] = "ACTIVE"
+        self.assertEqual(policy.authorize(caller, execution.execution_id).code, "MODEL_NOT_ACTIVE")
+        self.assertEqual(self.registry.custom_model_review_revision("candidate", 4)["state"], "ACTIVATION_RECORDED")
+
+    def test_custom_model_review_fails_closed_on_bypass_and_unsuccessful_evidence(self):
+        trial = self._trial_model()
+        legacy = replace(trial, state="ACTIVE", approved_by="legacy-reviewer", regression_passed=True,
+                         approved_at=NOW, activated_at=NOW)
+        with self.assertRaises(ValueError):
+            self.registry.create_model(legacy)
+        with self.assertRaises(ValueError):
+            self.registry.register_custom_model(legacy, artifact_sha256="a" * 64, actor="registrar")
+        self.registry.register_custom_model(trial, artifact_sha256="a" * 64, actor="registrar")
+        with self.assertRaises(RegistryConflict):
+            self.registry.activate_custom_model("candidate", expected_version=1, reviewer="operator")
+        with self.assertRaises(RegistryConflict):
+            self._candidate_regression(artifact_sha256="d" * 64)
+        with self.assertRaises(ValueError):
+            self._candidate_regression(evidence_sha256="unvalidated report")
+        current = self.resource.table.items[("MODEL#candidate", "META")]
+        current["model_id"] = "mismatched"
+        with self.assertRaises(RegistryConflict):
+            self._candidate_regression()
+        self.assertIsNone(self.registry.custom_model_review_revision("mismatched", 2))
+        current["model_id"] = "candidate"
+        self.assertEqual(self._candidate_regression(passed=False), 2)
+        with self.assertRaises(RegistryConflict):
+            self.registry.approve_custom_model("candidate", expected_version=2, reviewer="reviewer")
+        self.assertIsNone(self.registry.custom_model_review_revision("candidate", 3))
+
+        history = self.resource.table.items[("MODEL#candidate", "META")]
+        self.resource.table.items[("MODEL#legacy", "META")] = {**history, "pk": "MODEL#legacy",
+            "model_id": "legacy", "state": "ACTIVE", "regression_passed": True, "approved_at": NOW.isoformat(),
+            "activated_at": NOW.isoformat(), "approved_by": "legacy-reviewer"}
+        del self.resource.table.items[("MODEL#legacy", "META")]["review_schema"]
+        self.assertTrue(_active(self.registry.model("legacy")))
+        with self.assertRaises(RegistryConflict):
+            self.registry.record_custom_model_regression("legacy", expected_version=2, actor="regression-runner",
+                artifact_sha256="a" * 64, criteria_sha256="b" * 64, evidence_sha256="c" * 64, passed=True)
+
+    def test_concurrent_custom_model_review_appends_only_the_winning_revision(self):
+        self.registry.register_custom_model(self._trial_model(), artifact_sha256="a" * 64, actor="registrar")
+        self._candidate_regression()
+
+        def approve_as_winner():
+            self.client.before_commit = None
+            self.registry.approve_custom_model("candidate", expected_version=2, reviewer="winning-reviewer")
+
+        self.client.before_commit = approve_as_winner
+        with self.assertRaises(RegistryConflict):
+            self.registry.approve_custom_model("candidate", expected_version=2, reviewer="stale-reviewer")
+        with self.assertRaises(RegistryConflict):
+            self.registry.approve_custom_model("candidate", expected_version=2, reviewer="winning-reviewer")
+        self.assertEqual(self.registry.model("candidate").approved_by, "winning-reviewer")
+        self.assertEqual(self.registry.custom_model_review_revision("candidate", 3)["changed_by"], "winning-reviewer")
+        self.assertIsNone(self.registry.custom_model_review_revision("candidate", 4))
+        shape = get_session().get_service_model("dynamodb").operation_model("TransactWriteItems").input_shape
+        for transaction in self.client.calls:
+            validate_parameters({"TransactItems": transaction}, shape)
 
     def test_active_principal_check_never_returns_authentication_record(self):
         for initialized in (False, True):

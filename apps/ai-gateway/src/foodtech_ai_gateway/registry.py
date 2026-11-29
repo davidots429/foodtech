@@ -21,7 +21,8 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from boto3.dynamodb.types import TypeSerializer
 
-from .policy import Budget, Consent, Credential, Execution, ExecutionSnapshot, Feature, GatewayPolicy, Model, Tier, UNCONFIGURED_TIER1
+from .policy import (Budget, Consent, Credential, Execution, ExecutionSnapshot, Feature, GatewayPolicy,
+                     LOCAL_FALLBACK_MODEL, Model, Tier, UNCONFIGURED_TIER1)
 from .combi_read_handoff import ReceivedCombiReads
 from .tonkatsu_read_handoff import ReceivedTonkatsuReads
 from .tonkatsu_transaction_conditions import TonkatsuTransactionConditions
@@ -82,6 +83,18 @@ def _model_fields(value: Model) -> dict[str, Any]:
     for name in ("approved_at", "activated_at"):
         fields[name] = _iso(fields[name])
     return fields
+
+
+def _model_review_key(model_id: str, revision: int) -> dict[str, str]:
+    if type(revision) is not int or not 1 <= revision < 2**63:
+        raise ValueError("invalid custom model revision")
+    return {**_key("MODELREVIEW", model_id), "sk": f"REVISION#{revision:019d}"}
+
+
+def _model_review_digest(value: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None:
+        raise ValueError("a lowercase SHA-256 digest is required")
+    return value
 
 
 def _time(value: str | None) -> datetime | None:
@@ -252,7 +265,112 @@ class DynamoRegistry:
     def create_model(self, value: Model) -> None:
         if value.model_id == UNCONFIGURED_TIER1:
             raise ValueError("reserved request marker is not a model")
+        if value.custom is not False:
+            raise ValueError("custom models require trial registration")
         self._put_new("MODEL", value.model_id, _model_fields(value))
+
+    def register_custom_model(self, value: Model, *, artifact_sha256: str, actor: str) -> int:
+        """Record one immutable candidate artifact under a new model identifier."""
+        self._check_model_review_scope()
+        if (not isinstance(value.model_id, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", value.model_id) is None
+                or value.model_id in {LOCAL_FALLBACK_MODEL, UNCONFIGURED_TIER1}
+                or value.custom is not True or value.state != "TRIAL"
+                or value.regression_passed is not False
+                or any(field is not None for field in (value.approved_at, value.approved_by, value.activated_at))):
+            raise ValueError("a new unapproved trial model is required")
+        if (not isinstance(value.tier, Tier) or type(value.local) is not bool
+                or value.provider not in {"ollama", "openai", "google", "anthropic"}
+                or value.local != (value.provider == "ollama")):
+            raise ValueError("invalid custom model provider or tier")
+        current = {**_key("MODEL", value.model_id), **_model_fields(value), "version": 1,
+                   "review_schema": 1, "artifact_sha256": _model_review_digest(artifact_sha256)}
+        return self._write_model_review(current, actor=actor, changed_at=_iso(datetime.now(timezone.utc)))
+
+    def record_custom_model_regression(self, model_id: str, *, expected_version: int, actor: str,
+                                       artifact_sha256: str, criteria_sha256: str,
+                                       evidence_sha256: str, passed: bool) -> int:
+        """Record one assessment. An unsuccessful candidate requires a new registration."""
+        artifact = _model_review_digest(artifact_sha256)
+        criteria = _model_review_digest(criteria_sha256)
+        evidence = _model_review_digest(evidence_sha256)
+        if type(passed) is not bool:
+            raise ValueError("a boolean regression result is required")
+        current = self._custom_model_for_review(model_id, expected_version, "TRIAL")
+        if current["artifact_sha256"] != artifact:
+            raise RegistryConflict("regression evidence belongs to a different model artifact")
+        return self._write_model_review({**current, "version": expected_version + 1,
+            "state": "REGRESSION_PASSED" if passed else "REGRESSION_FAILED", "regression_passed": passed,
+            "regression_criteria_sha256": criteria, "regression_evidence_sha256": evidence},
+            actor=actor, changed_at=_iso(datetime.now(timezone.utc)), previous=current)
+
+    def approve_custom_model(self, model_id: str, *, expected_version: int, reviewer: str) -> int:
+        """Record the decision of a reviewer authenticated by the calling boundary."""
+        current = self._custom_model_for_review(model_id, expected_version, "REGRESSION_PASSED")
+        _model_review_digest(current.get("regression_criteria_sha256"))
+        _model_review_digest(current.get("regression_evidence_sha256"))
+        if current.get("regression_passed") is not True:
+            raise RegistryConflict("passed regression evidence is required for approval")
+        now = _iso(datetime.now(timezone.utc))
+        return self._write_model_review({**current, "version": expected_version + 1, "state": "APPROVED",
+            "approved_by": reviewer, "approved_at": now}, actor=reviewer, changed_at=now, previous=current)
+
+    def activate_custom_model(self, model_id: str, *, expected_version: int, reviewer: str) -> int:
+        """Record activation for the reviewed revision, pending runtime artifact pinning."""
+        current = self._custom_model_for_review(model_id, expected_version, "APPROVED")
+        _model_review_digest(current.get("regression_criteria_sha256"))
+        _model_review_digest(current.get("regression_evidence_sha256"))
+        if current.get("regression_passed") is not True or not current.get("approved_by") or not current.get("approved_at"):
+            raise RegistryConflict("explicit approval of passed evidence is required for activation")
+        now = _iso(datetime.now(timezone.utc))
+        # The dispatcher only accepts ACTIVE. A provider alias alone cannot enforce the reviewed digest.
+        return self._write_model_review({**current, "version": expected_version + 1,
+            "state": "ACTIVATION_RECORDED", "activated_at": now}, actor=reviewer, changed_at=now, previous=current)
+
+    def custom_model_review_revision(self, model_id: str, revision: int) -> dict[str, Any] | None:
+        self._check_model_review_scope()
+        return self.table.get_item(Key=_model_review_key(model_id, revision), ConsistentRead=True).get("Item")
+
+    def _check_model_review_scope(self) -> None:
+        if self._customer_chat_only or self._claim_worker:
+            raise RegistryConflict("record is outside the execution registry scope")
+
+    def _custom_model_for_review(self, model_id: str, expected_version: int, state: str) -> dict[str, Any]:
+        self._check_model_review_scope()
+        _model_review_key(model_id, expected_version)
+        current = self._get("MODEL", model_id)
+        if (not current or current.get("review_schema") != 1 or current.get("custom") is not True
+                or current.get("model_id") != model_id
+                or current.get("version") != expected_version or current.get("state") != state):
+            raise RegistryConflict("custom model review revision or state changed")
+        _model_review_digest(current.get("artifact_sha256"))
+        return current
+
+    def _write_model_review(self, current: dict[str, Any], *, actor: str, changed_at: str,
+                            previous: dict[str, Any] | None = None) -> int:
+        if not isinstance(actor, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", actor) is None:
+            raise ValueError("an opaque review actor identifier is required")
+        revision = current["version"]
+        model_id = current["model_id"]
+        history = {**current, **_model_review_key(model_id, revision),
+                   "changed_by": actor, "changed_at": changed_at}
+        put = {"TableName": self.table_name, "Item": self._av(current),
+               "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "NONE"}
+        if previous is not None:
+            put.update(ConditionExpression="#version = :version AND #state = :state AND "
+                           "review_schema = :schema AND artifact_sha256 = :artifact",
+                       ExpressionAttributeNames={"#version": "version", "#state": "state"},
+                       ExpressionAttributeValues=self._av({":version": previous["version"],
+                           ":state": previous["state"], ":schema": previous["review_schema"],
+                           ":artifact": previous["artifact_sha256"]}))
+        items = [{"Put": put}, {"Put": {"TableName": self.table_name, "Item": self._av(history),
+            "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "NONE"}}]
+        try:
+            self.client.transact_write_items(TransactItems=items,
+                ClientRequestToken=_transaction_token(self.table_name, "custom-model-review", model_id, items))
+        except self.client.exceptions.TransactionCanceledException as error:
+            raise RegistryConflict("custom model review did not commit") from error
+        return revision
 
     def create_credential(self, value: Credential, *, vault_ref: str) -> None:
         if not vault_ref or not vault_ref.startswith("vault:"):
@@ -539,6 +657,9 @@ class DynamoRegistry:
         if not item:
             return None
         fields = {name: item.get(name) for name in Model.__dataclass_fields__}
+        if "review_schema" in item and fields["state"] == "ACTIVE":
+            # A direct write must not make an artifact-reviewed model eligible through a mutable alias.
+            fields["state"] = "DISPATCH_BLOCKED"
         fields["tier"] = Tier(fields["tier"])
         fields["approved_at"] = _time(fields["approved_at"])
         fields["activated_at"] = _time(fields["activated_at"])
