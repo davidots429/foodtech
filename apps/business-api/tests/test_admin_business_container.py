@@ -1,0 +1,174 @@
+import importlib.util
+import os
+from pathlib import Path
+import time
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import httpx
+
+from foodtech_business_api import auth, serve_admin_business_api as admin, tier
+from foodtech_business_api.auth_store import DynamoAuthStore, LoginFlow, MemoryStore, Session
+from foodtech_business_api.tier_store import MemoryTierStore
+
+ENV = {
+    "FOODTECH_STAGE": "dev",
+    "FOODTECH_ENVIRONMENT": "dev",
+    "FOODTECH_PRINCIPAL_PROVISIONING_ENABLED": "true",
+    "FOODTECH_AUTH_TABLE": "foodtech-auth-sessions-dev",
+    "FOODTECH_TIER_TABLE": "foodtech-tier-requests-dev",
+    "FOODTECH_AUTH_REFRESH_KEY_ARN": "arn:aws:kms:ap-southeast-2:123456789012:key/12345678-1234-1234-1234-123456789012",
+    "FOODTECH_COGNITO_ISSUER": "https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_Fixture",
+    "FOODTECH_COGNITO_DOMAIN": "https://login.example.test",
+    "FOODTECH_CUSTOMER_CLIENT_ID": "customer123",
+    "FOODTECH_ADMIN_CLIENT_ID": "admin123",
+    "FOODTECH_ADMIN_WEB": "https://admin.example.test",
+}
+class AdminContainerTests(unittest.TestCase):
+    def test_startup_uses_only_secure_admin_configuration(self):
+        broken = [
+            {"FOODTECH_STAGE": "prod"},
+            {"FOODTECH_SECURE_COOKIES": "false"},
+            {"FOODTECH_CUSTOMER_CLIENT_ID": "admin123"},
+            {"FOODTECH_CUSTOMER_CLIENT_ID": ""},
+            {"FOODTECH_COGNITO_ISSUER": "https://login.example.test/pool"},
+            {"FOODTECH_COGNITO_DOMAIN": "https://login.example.test/path"},
+            {"FOODTECH_ADMIN_WEB": "https://guest@admin.example.test"},
+            {"FOODTECH_AUTH_TABLE": ""},
+            {"FOODTECH_TIER_TABLE": "wrong-dev"},
+            {"FOODTECH_AUTH_REFRESH_KEY_ARN": ""},
+            {"FOODTECH_PRINCIPAL_PROVISIONING_ENABLED": "false"},
+        ]
+        with patch.object(admin.uvicorn, "run") as run:
+            for changes in broken:
+                with (self.subTest(changes=changes), patch.dict(os.environ, ENV | changes, clear=True),
+                      self.assertRaises(SystemExit)):
+                    admin.main()
+            run.assert_not_called()
+            with patch.dict(os.environ, ENV, clear=True):
+                admin.main()
+            run.assert_called_once_with(admin.app, host="0.0.0.0", port=8080, ws="none",
+                                        proxy_headers=False, access_log=False)
+
+    def test_entrypoint_selects_admin_launcher(self):
+        path = Path(__file__).resolve().parents[3] / "infra/containers/ai_service_entrypoint.py"
+        spec = importlib.util.spec_from_file_location("service_entrypoint", path)
+        entrypoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entrypoint)
+        with (patch.dict(os.environ, {"FOODTECH_SERVICE": "admin-business-api"}, clear=True),
+              patch.object(entrypoint.os, "execvpe") as execvpe,
+              patch.object(entrypoint.tempfile, "mkdtemp") as make_directory):
+            entrypoint.main()
+        self.assertEqual(execvpe.call_args.args[1], ["python", "-m", "foodtech_business_api.serve_admin_business_api"])
+        make_directory.assert_not_called()
+
+    def test_admin_flow_and_session_keys_cannot_alias_customer_or_legacy(self):
+        with patch("boto3.resource"):
+            isolated = DynamoAuthStore("table", admin_namespace=True)
+        isolated.table = Mock()
+        isolated.table.get_item.return_value = {}
+        isolated.table.delete_item.return_value = {}
+        token = "a" * 43
+        self.assertIsNone(isolated.take_flow(token))
+        self.assertIsNone(isolated.read_session(token))
+        isolated.delete_session(token)
+        reads = [call.kwargs["Key"]["pk"] for call in isolated.table.method_calls]
+        self.assertEqual(reads, [f"ADMIN#FLOW#{token}", f"ADMIN#SESSION#{token}", f"ADMIN#SESSION#{token}"])
+        isolated.table.reset_mock()
+        isolated.delete_session(f"CUSTOMER#SESSION#{token}")
+        self.assertIsNone(isolated.take_flow(f"FLOW#{token}"))
+        isolated.table.assert_not_called()
+        self.assertEqual(isolated.table.method_calls, [])
+        with self.assertRaises(ValueError):
+            isolated.save_flow(token, LoginFlow("customer", "state", "verifier", 1))
+        with self.assertRaises(ValueError):
+            isolated.save_session(token, Session("customer", "subject", None, "csrf", 1, 0))
+
+
+class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store = MemoryStore()
+        self.store.principals["demo-admin"] = {"epoch": 0, "suspended": False}
+        self.enterContext(patch.dict(os.environ, ENV, clear=True))
+        self.enterContext(patch.object(admin.app.state, "admin_auth_store", return_value=self.store))
+        self.enterContext(patch.object(auth, "_cognito_access", return_value=True))
+
+        async def run_in_memory(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        self.enterContext(patch("asyncio.to_thread", side_effect=run_in_memory))
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=admin.app), base_url=ENV["FOODTECH_ADMIN_WEB"],
+        ))
+
+    async def test_minimum_admin_surface_only(self):
+        self.assertEqual((await self.client.get("/healthz")).status_code, 200)
+        paths = [
+            ("GET", "/api/auth/customer/signup"), ("GET", "/api/auth/admin/login"),
+            ("GET", "/api/auth/admin/callback"), ("GET", "/api/customer/me"),
+            ("POST", "/api/admin/users/demo-admin/suspend"),
+            ("POST", "/api/admin/users/demo-admin/revoke-admin"),
+            ("GET", "/api/auth/admin/password"), ("GET", "/api/admin/tier-requests/pending/"),
+            ("GET", "/api/internal/jobs"), ("GET", "/docs"),
+        ]
+        for method, path in paths:
+            with self.subTest(method=method, path=path):
+                self.assertEqual((await self.client.request(method, path)).status_code, 404)
+        self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
+        self.store.save_session("customer-cookie", Session("customer", "demo-admin", None, "csrf", int(time.time()) + 60, 0))
+        self.client.cookies.set(auth.SESSION_COOKIE, "customer-cookie")
+        self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
+        self.assertIn("customer-cookie", self.store.sessions)
+
+    async def test_direct_totp_refresh_tier_review_and_logout_use_admin_settings(self):
+        claims = [{"sub": "demo-admin", "email": "demo@example.test"},
+                  {"sub": "demo-admin", "exp": time.time() + 2000, "cognito:groups": ["foodtech-admin"]}]
+        cipher = Mock()
+        cipher.seal.return_value = b"ciphertext"
+        cipher.open.side_effect = lambda *_: bytearray(b"refresh-token")
+        with (patch.object(auth, "_admin_password_auth", return_value={
+                    "ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "challenge",
+                }) as password,
+              patch.object(auth, "_admin_totp_auth", return_value={
+                    "AuthenticationResult": {"IdToken": "id", "AccessToken": "access", "RefreshToken": "refresh-token"},
+                }) as totp,
+              patch.object(auth, "_claims", side_effect=claims * 2),
+              patch.object(auth, "_refresh_cipher", return_value=cipher),
+              patch.object(auth, "_cognito_refresh", return_value={"IdToken": "new-id", "AccessToken": "new-access"}) as refresh,
+              patch.object(auth, "_cognito_revoke") as revoke):
+            self.assertEqual((await self.client.post("/api/auth/admin/password", json={
+                "username": "demo@example.test", "password": "fixture-password",
+            })).status_code, 200)
+            self.assertEqual((await self.client.post("/api/auth/admin/totp", json={"code": "123456"})).status_code, 200)
+            password.assert_called_once_with("admin123", "demo@example.test", "fixture-password")
+            totp.assert_called_once_with("admin123", "demo@example.test", "challenge", "123456")
+            me = (await self.client.get("/api/admin/me")).json()
+            self.assertEqual(me["surface"], "admin")
+            headers = {"X-CSRF-Token": me["csrf"]}
+            self.assertEqual((await self.client.post("/api/admin/session/refresh")).status_code, 403)
+            self.assertEqual((await self.client.post("/api/admin/session/refresh", headers=headers)).status_code, 200)
+            refresh.assert_called_once_with("admin123", "refresh-token")
+
+            store = MemoryTierStore()
+            application = {"application_id": str(uuid4()), "subject": "fixture-customer", "business_name": "시험 식당",
+                           "business_number_last4": "7890", "submitted_at": "2026-11-01T00:00:00Z",
+                           "status": "REQUESTED", "tier": "FREE", "version": 1}
+            store.submit("fixture-customer", application)
+            with patch.object(tier, "get_tier_store", return_value=store):
+                pending = await self.client.get("/api/admin/tier-requests/pending")
+                self.assertEqual(len(pending.json()["applications"]), 1)
+                decision = f"/api/admin/tier-requests/fixture-customer/{application['application_id']}/decision"
+                self.assertEqual((await self.client.post(decision, json={"decision": "APPROVED_FOR_DEMO"})).status_code, 403)
+                accepted = await self.client.post(decision, headers=headers, json={"decision": "APPROVED_FOR_DEMO"})
+                self.assertEqual(accepted.status_code, 200)
+                self.assertEqual(accepted.json()["application"]["status"], "APPROVED_FOR_DEMO")
+
+            result = await self.client.post("/api/admin/logout", headers=headers)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(parse_qs(urlsplit(result.json()["logoutUrl"]).query), {
+                "client_id": ["admin123"], "logout_uri": [ENV["FOODTECH_ADMIN_WEB"]],
+            })
+            revoke.assert_called_once_with("admin123", "refresh-token")
+            self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
