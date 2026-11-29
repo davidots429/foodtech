@@ -56,6 +56,7 @@ import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
 import { AiClaimPrivateFoundationStack } from "./ai-claim-private-foundation.js";
 import { AiClaimIntakeTlsStack, claimIntakeTlsName } from "./ai-claim-intake-tls.js";
+import { CustomerWebIngressStack } from "./customer-web-ingress.js";
 import { AiClaimWorkerTaskStack } from "./ai-claim-worker-task.js";
 import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
@@ -97,6 +98,11 @@ if (app.node.tryGetContext("provisionAiClaimIntakeNetwork") === "true") {
   const network = new AiClaimIntakeNetworkStack(app, `FoodtechAiClaimIntakeNetwork-${stage}`, { env }, stage);
   Tags.of(network).add("Project", "foodtech");
   Tags.of(network).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionCustomerWebIngress") === "true") {
+  const ingress = new CustomerWebIngressStack(app, `FoodtechCustomerWebIngress-${stage}`, { env }, stage);
+  Tags.of(ingress).add("Project", "foodtech");
+  Tags.of(ingress).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionAiClaimQueue") === "true") {
   const stack = new AiClaimQueueStack(app, `FoodtechAiClaimQueue-${stage}`, { env }, stage);

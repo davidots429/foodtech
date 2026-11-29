@@ -341,6 +341,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true --output /tmp/foodtech-ai-claim-private-foundation > /dev/null
           python3 ../../tests/config/check_ai_claim_private_foundation.py /tmp/foodtech-ai-claim-private-foundation/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
+      - name: Check customer HTTPS listener and separate edge subnets
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerWebIngress-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionCustomerWebIngress=true -c provisionAiClaimPrivateFoundation=true -c includeCustomerWebIngress=true --output /tmp/foodtech-customer-web-ingress-cdk > /dev/null
+          python3 ../../tests/config/check_customer_web_ingress.py /tmp/foodtech-customer-web-ingress-cdk/FoodtechCustomerWebIngress-dev.template.json /tmp/foodtech-customer-web-ingress-cdk/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-ai-claim-private-foundation/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
       - name: Check private AI claim intake network and DNS
         working-directory: infra/cdk
         run: |
