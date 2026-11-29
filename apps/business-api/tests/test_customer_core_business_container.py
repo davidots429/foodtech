@@ -133,6 +133,61 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
 
 
 class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthetic_example_is_read_only_and_identical_for_distinct_customer_accounts(self):
+        self.enterContext(patch.dict(os.environ, SECURE_DEV, clear=True))
+        principals = {subject: {"epoch": 4} for subject in (SUBJECT, EXECUTION)}
+        now = int(time.time())
+        sessions = {
+            "A" * 43: Session("customer", SUBJECT, "one@example.test", "csrf-a", now + 300, 4),
+            "B" * 43: Session("customer", EXECUTION, "two@example.test", "csrf-b", now + 300, 4),
+            "C" * 43: Session("admin", SUBJECT, None, "csrf-c", now + 300, 4),
+        }
+        authentication = Mock()
+        authentication.read_session.side_effect = sessions.get
+        authentication.principal_record.side_effect = principals.get
+        self.enterContext(patch.object(core.business_app.state, "customer_auth_store", return_value=authentication))
+        self.enterContext(patch.object(auth, "_checked_cognito_access", new_callable=AsyncMock, return_value=True))
+        tenant_cooking = self.enterContext(patch.object(core, "get_cooking_store"))
+        tenant_tiers = self.enterContext(patch.object(auth, "get_tier_store"))
+
+        async def call_mock(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        self.enterContext(patch.object(auth.asyncio, "to_thread", new=call_mock))
+        path = "/api/customer/example"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                     base_url="https://customer.example.test") as client:
+            self.assertEqual((await client.get(path)).status_code, 401)
+            client.cookies.set(auth.SESSION_COOKIE, "C" * 43)
+            self.assertEqual((await client.get(path)).status_code, 401)
+            copies = []
+            for token in ("A" * 43, "B" * 43):
+                client.cookies.set(auth.SESSION_COOKIE, token)
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                copies.append(response.content)
+                self.assertEqual((await client.post(path, json={"observations": []})).status_code, 405)
+            self.assertEqual(copies[0], copies[1])
+            principals[EXECUTION]["epoch"] += 1
+            self.assertEqual((await client.get(path)).status_code, 401)
+            authentication.delete_session.assert_called_once_with("B" * 43)
+        tenant_cooking.assert_not_called()
+        tenant_tiers.assert_not_called()
+
+        fixture = json.loads((ROOT / "fixtures/tonkatsu-process-high-v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["provenance"], "SYNTHETIC")
+        self.assertEqual(json.loads(copies[0]), {
+            "source": "SYNTHETIC", "readOnly": True, "title": "예시 조리 데이터",
+            "message": "고객별 작업과 분리된 읽기 전용 시연 자료입니다.", "menu": "돈까스",
+            "observations": [{"sequence": row["sequenceNumber"],
+                              "elapsed_seconds": row["measurements"]["elapsedSeconds"],
+                              "oil_temperature_c": row["measurements"]["temperatureCelsius"]} for row in fixture["records"]],
+            "expected_process": {"status": fixture["expected"]["processStatus"],
+                                 "temperature_status": fixture["expected"]["temperatureStatus"],
+                                 "failure_sequence": fixture["expected"]["failureAtSequence"]},
+        })
+
     async def test_chat_uses_customer_session_epoch_and_only_the_configured_chat_transport(self):
         session = Session("customer", SUBJECT, None, "csrf", int(time.time()) + 300, 7)
         chat = Mock(invoke=AsyncMock(return_value={"state": "SUCCEEDED"}))
