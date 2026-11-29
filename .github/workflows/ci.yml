@@ -394,6 +394,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAdminPrivateTasks-dev --strict --no-lookups -c provisionAdminPrivateTasks=true --output /tmp/foodtech-admin-private-tasks > /dev/null
           python3 ../../tests/config/check_admin_private_tasks.py /tmp/foodtech-admin-private-tasks/FoodtechAdminPrivateTasks-dev.template.json 123456789012
+      - name: Check stopped private administrator ECS services and Cloud Map binding
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAdminPrivateTasks-dev FoodtechAdminPrivateServices-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAdminPrivateTasks=true -c provisionAdminPrivateServices=true -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includePrivateAdmin=true --output /tmp/foodtech-admin-private-services > /dev/null
+          python3 ../../tests/config/check_admin_private_services.py /tmp/foodtech-admin-private-services/FoodtechAdminPrivateServices-dev.template.json /tmp/foodtech-admin-private-services/FoodtechAdminPrivateTasks-dev.template.json /tmp/foodtech-admin-private-services/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
       - name: Check optional private administrator connectivity and endpoint policy parity
         working-directory: infra/cdk
         run: |

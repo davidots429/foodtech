@@ -635,6 +635,10 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 관리자 BFF의 `admin-api.ai-claim.foodtech.internal:8080`은 같은 VPC의 기존 사설 namespace에 실제 BFF를 별도로 등록해야 해석된다. 이 구성은 Cloud Map 등록, 서비스 시작, TLS 종료 또는 진입 경로를 정의하지 않는다. 실제 적용 검토에서 작업 정의 출력과 엔드포인트 입력의 일치, 권한 정책과 실제 역할의 허용·거부, 방화벽과 종료·정리를 별도로 확인한다.
 
+`provisionAdminPrivateServices=true`는 `FoodtechAdminPrivateServices-dev`에 BFF와 웹의 사설 ECS Service 및 Cloud Map 레코드를 정의한다. 기반 스택의 `VpcId`, `ClusterArn`, `BusinessSubnetId`, `IntakeSubnetId`와 관리자 보안 그룹 2개를 전달한다. 기존 사설 namespace의 `ClaimNamespaceId`, Task 스택이 출력한 정확한 `AdminApiTaskArn`·`AdminWebTaskArn` revision을 사용한다. 적용 전에 namespace와 Route 53 사설 영역이 같은 VPC에 연결되어 있는지, 이름 충돌이 없는지, 보안 그룹 소속과 실제 라우팅, Task 이미지·역할·환경 설정을 대조한다.
+
+두 서비스의 기본 실행 수는 0이고 최대 1이다. 사설 시험 시 `AdminApiDesiredCount=1`로 BFF를 먼저 기동하고 권한과 `admin-api.ai-claim.foodtech.internal:8080`을 대조한 뒤 `AdminWebDesiredCount=1`을 검토한다. `AdminWebProbeOrigin`은 별도 승인된 사설 Probe에 사용할 Web DNS 주소다. 이 스택은 Web 인바운드, 공인 IP, 로드 밸런서, HTTPS 종료, ECS Exec 권한을 만들지 않는다. 초기 Web 확인은 Task 자체 건강 상태를 사용한다. 승인된 사설 시험을 마치면 Web과 BFF 실행 수를 0으로 돌리고 실행 중인 Task와 등록된 인스턴스가 사라졌는지 확인한다.
+
 `provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 실행 수 0인 Service를 합성한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
