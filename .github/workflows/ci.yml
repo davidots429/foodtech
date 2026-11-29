@@ -610,6 +610,10 @@ jobs:
           docker run --rm --network none --entrypoint python foodtech-ci/${{ matrix.package }}:test \
             -c 'import importlib, sys; [importlib.import_module(name) for name in sys.argv[1:]]' "${modules[@]}"
 
+      - name: Verify deployed Claim Check commands stay disabled without configuration
+        if: matrix.package == 'foodtech-ai-gateway'
+        run: bash infra/scripts/check_ai_claim_gateway_image.sh foodtech-ci/foodtech-ai-gateway:test
+
       - name: Verify private TLS volume with the broker container user
         if: matrix.package == 'foodtech-business-api'
         run: |

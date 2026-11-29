@@ -85,6 +85,11 @@ jobs:
           output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-withdrawal-gateway:$TAG" -m foodtech_ai_gateway.withdrawal_reservation_worker 2>&1) || status=$?
           test "$status" -eq 2
           test "$output" = "Explicit valid external dispatch recovery scope and bounds required."
+      - name: Verify deployed Claim Check commands stay disabled without configuration
+        if: inputs.operation == 'publish'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+        run: bash infra/scripts/check_ai_claim_gateway_image.sh "foodtech-withdrawal-gateway:$TAG"
       - name: Obtain short-lived Withdrawal Gateway publishing credentials
         uses: aws-actions/configure-aws-credentials@v6.3.1
         if: inputs.operation == 'publish'

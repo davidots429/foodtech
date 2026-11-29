@@ -480,6 +480,7 @@ dependencies = [
     { name = "foodtech-contracts" },
     { name = "httpx" },
     { name = "litellm-core" },
+    { name = "openai" },
     { name = "uvicorn" },
 ]
 
@@ -492,6 +493,7 @@ requires-dist = [
     { name = "foodtech-contracts", editable = "packages/contracts" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "litellm-core", specifier = "==1.108.1" },
+    { name = "openai", specifier = "==3.46.0" },
     { name = "uvicorn", specifier = ">=0.35,<1" },
 ]
 
