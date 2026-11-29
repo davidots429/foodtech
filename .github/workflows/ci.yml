@@ -359,8 +359,8 @@ jobs:
       - name: Check scoped private image publication
         working-directory: infra/cdk
         run: |
-          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechTonkatsuBrokerPublishing-dev FoodtechTonkatsuGatewayPublishing-dev FoodtechTonkatsuOllamaPublishing-dev FoodtechWithdrawalGatewayPublishing-dev --strict --no-lookups -c provisionTonkatsuBrokerPublishing=true -c provisionTonkatsuGatewayPublishing=true -c provisionTonkatsuOllamaPublishing=true -c provisionWithdrawalGatewayPublishing=true --output /tmp/foodtech-tonkatsu-broker-publishing-cdk > /dev/null
-          python3 ../../tests/config/check_tonkatsu_broker_publishing.py /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuBrokerPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuGatewayPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuOllamaPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechWithdrawalGatewayPublishing-dev.template.json
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechTonkatsuBrokerPublishing-dev FoodtechTonkatsuGatewayPublishing-dev FoodtechTonkatsuOllamaPublishing-dev FoodtechWithdrawalGatewayPublishing-dev FoodtechAiClaimBusinessPublishing-dev --strict --no-lookups -c provisionTonkatsuBrokerPublishing=true -c provisionTonkatsuGatewayPublishing=true -c provisionTonkatsuOllamaPublishing=true -c provisionWithdrawalGatewayPublishing=true -c provisionAiClaimBusinessPublishing=true --output /tmp/foodtech-tonkatsu-broker-publishing-cdk > /dev/null
+          python3 ../../tests/config/check_tonkatsu_broker_publishing.py /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuBrokerPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuGatewayPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechTonkatsuOllamaPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechWithdrawalGatewayPublishing-dev.template.json /tmp/foodtech-tonkatsu-broker-publishing-cdk/FoodtechAiClaimBusinessPublishing-dev.template.json
       - name: Check isolated Tonkatsu source read access
         working-directory: infra/cdk
         run: |
@@ -518,6 +518,7 @@ jobs:
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_tonkatsu_trial_tls*.py' -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_ai_claim_intake_tls*.py' -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config -p test_ai_claim_business_entrypoint.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_trial_preflight.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_worker_policy_update.py -v
       - run: uv run --no-sync python -c "from foodtech_business_api.main import app as business; from foodtech_ai_gateway.main import app as gateway; assert business.title and gateway.title"
@@ -587,6 +588,17 @@ jobs:
         run: |
           docker run --rm --network none --read-only --entrypoint python foodtech-ci/${{ matrix.package }}:test \
             -c 'import pathlib, stat, tempfile; path = pathlib.Path("/run/foodtech-tls"); assert stat.S_IMODE(path.stat().st_mode) == 0o700; tempfile.TemporaryDirectory(dir=path).cleanup()'
+
+      - name: Verify the private Business API in the runtime image
+        if: matrix.package == 'foodtech-business-api'
+        run: |
+          set -euo pipefail
+          image="foodtech-ci/${{ matrix.package }}:test"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "$image" -c "from foodtech_business_api.main import app; assert '/api/customer/ai/executions/{execution_id}/events' in app.openapi()['paths']"
+          status=0
+          output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "$image" -m foodtech_business_api.serve_claim_business_api 2>&1) || status=$?
+          test "$status" -eq 1
+          test "$output" = "Private AI claim intake transport must be configured."
 
   mock-image:
     runs-on: ubuntu-latest

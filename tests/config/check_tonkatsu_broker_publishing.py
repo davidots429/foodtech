@@ -12,15 +12,19 @@ def validate(template, service="broker"):
     ecr_id, ecr = next((name, resource) for name, resource in resources.items()
                        if resource["Type"] == "AWS::ECR::Repository")
     assert ecr["DeletionPolicy"] == ecr["UpdateReplacePolicy"] == "Retain"
-    repository_name = "foodtech/ai-gateway" if service == "withdrawal" else f"foodtech/tonkatsu-{service}-dev"
+    repository_name = {"withdrawal": "foodtech/ai-gateway", "business-api": "foodtech/business-api"}.get(
+        service, f"foodtech/tonkatsu-{service}-dev",
+    )
     assert ecr["Properties"]["RepositoryName"] == repository_name
     assert ecr["Properties"]["ImageTagMutability"] == "IMMUTABLE"
     assert ecr["Properties"]["EncryptionConfiguration"] == {"EncryptionType": "AES256"}
     assert ecr["Properties"]["ImageScanningConfiguration"] == {"ScanOnPush": True}
     role_id, role = next((name, resource["Properties"]) for name, resource in resources.items()
                          if resource["Type"] == "AWS::IAM::Role")
-    role_name = ("foodtech-withdrawal-gateway-publish-dev" if service == "withdrawal"
-                 else f"foodtech-tonkatsu-{service}-publish-dev")
+    role_name = {
+        "withdrawal": "foodtech-withdrawal-gateway-publish-dev",
+        "business-api": "foodtech-claim-business-api-publish-dev",
+    }.get(service, f"foodtech-tonkatsu-{service}-publish-dev")
     assert role["RoleName"] == role_name and role["MaxSessionDuration"] == 3600
     assert "ManagedPolicyArns" not in role and "Policies" not in role
     assert role["AssumeRolePolicyDocument"]["Statement"] == [{
@@ -53,6 +57,6 @@ def validate(template, service="broker"):
 
 if __name__ == "__main__":
     validate(json.loads(Path(sys.argv[1]).read_text()))
-    for service, path in zip(("gateway", "ollama", "withdrawal"), sys.argv[2:]):
+    for service, path in zip(("gateway", "ollama", "withdrawal", "business-api"), sys.argv[2:]):
         validate(json.loads(Path(path).read_text()), service)
     print("Private publishing definitions verified")

@@ -571,3 +571,7 @@ Task는 공인 IP 없이 업무 API 그룹에서만 TCP 8443을 받는다. AWS �
 
 
 `infra/scripts/ai_claim_intake_tls_initialize.py --reviewed-plan <파일>`은 지정 개발 계정, 보호된 스택 템플릿 해시, 두 Secret과 각각의 KMS 키를 메타데이터로 대조한다. 계획에는 `request_id`, `template_sha256`, `stores`가 필요하다. `stores`의 `intake`와 `business-api` 항목에는 각 Secret `arn`과 KMS `key`를 지정한다. `--apply`는 검토된 요청에서만 사용한다. 이미 같은 요청으로 등록된 두 버전은 다시 대조하고, 통신 실패 시 실행이 살아 있는 동안 같은 UUID와 동일한 메모리 내 번들로만 재시도한다. 두 저장소에 쓰는 작업은 원자적이지 않으므로 단일 운영자가 순차 실행한다. 프로세스가 종료된 뒤 한쪽만 등록된 상태를 만나면 남은 번들을 재발급하지 않고 별도 복구 검토로 남긴다.
+
+`provisionAiClaimBusinessPublishing=true`는 전용 `FoodtechAiClaimBusinessPublishing-dev`의 불변 ECR 저장소 `foodtech/business-api`와 main 전용 게시 역할을 정의한다. 수동 게시의 기본 모드는 공개 OIDC 확인이며 실제 게시 모드는 검토한 main 전체 SHA, 전용 역할 및 저장소 설정을 대조한다. AWS 자격증명을 얻기 전에 네트워크 없는 컨테이너에서 고객 외부 AI 라우트와 미설정 시 시작 차단을 검사한다.
+
+업무 API 이미지는 `FOODTECH_SERVICE=claim-business-api`에서 8080으로 시작한다. 외부 Gateway 모드와 `https://intake.ai-claim.foodtech.internal:8443` origin을 요구하고, 입력된 서버 인증서와 클라이언트 인증서·키를 런타임 파일로 변환한다. Task 정의에는 검토한 이미지 digest·Secret 버전·업무 및 실행 역할을 연결해야 한다. 게시 스택은 Task나 접수용 VPC를 생성하지 않는다.

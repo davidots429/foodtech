@@ -38,6 +38,14 @@ def service_settings():
             tonkatsu_tls_paths("INFERENCE_SERVER_CERT", "INFERENCE_SERVER_KEY",
                                "INFERENCE_CLIENT_CA", "INFERENCE_CLIENT_CERT"),
         ),
+        "claim-business-api": (
+            "foodtech_business_api.serve_claim_business_api",
+            {
+                "FOODTECH_CLAIM_INTAKE_SERVER_CERT_PEM": "FOODTECH_EXTERNAL_GATEWAY_SERVER_CERT",
+                "FOODTECH_CLAIM_INTAKE_CLIENT_CERT_PEM": "FOODTECH_EXTERNAL_GATEWAY_CLIENT_CERT",
+                "FOODTECH_CLAIM_INTAKE_CLIENT_KEY_PEM": "FOODTECH_EXTERNAL_GATEWAY_CLIENT_KEY",
+            },
+        ),
         "tonkatsu-business-api": (
             "foodtech_business_api.serve_tonkatsu_business_api",
             {
@@ -96,7 +104,8 @@ def main() -> None:
         materials[path_name] = material
 
     if materials:
-        directory = tempfile.mkdtemp(prefix="foodtech-tls-")
+        volume = "/run/foodtech-tls" if service == "claim-business-api" else None
+        directory = tempfile.mkdtemp(prefix="foodtech-tls-", dir=volume)
         os.chmod(directory, 0o700)
     for path_name, material in materials.items():
         path = os.path.join(directory, path_name.lower())
