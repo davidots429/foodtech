@@ -27,6 +27,10 @@ def service_settings():
                 "FOODTECH_GATEWAY_BUSINESS_CA",
             ), strict=True)),
         ),
+        "customer-chat-gateway": (
+            "foodtech_ai_gateway.serve_customer_chat",
+            chat_tls_paths("SERVER_CERT", "SERVER_KEY", "CLIENT_CA", "CLIENT_CERT"),
+        ),
         "ai-claim-worker": ("foodtech_ai_gateway.run_claim_worker", {}),
         "ai-claim-sweeper": ("foodtech_ai_gateway.run_claim_sweeper", {}),
         "customer-core-business-api": ("foodtech_business_api.serve_customer_core_api", {}),
@@ -76,6 +80,10 @@ def tonkatsu_tls_paths(*names: str) -> dict[str, str]:
     return {f"FOODTECH_TONKATSU_{name}_PEM": f"FOODTECH_TONKATSU_{name}" for name in names}
 
 
+def chat_tls_paths(*names: str) -> dict[str, str]:
+    return {f"FOODTECH_CUSTOMER_CHAT_{name}_PEM": f"FOODTECH_CUSTOMER_CHAT_{name}" for name in names}
+
+
 def main() -> None:
     service = os.environ["FOODTECH_SERVICE"]
     module, paths = service_settings()[service]
@@ -90,12 +98,19 @@ def main() -> None:
         registration = os.environ.get("FOODTECH_PRIVATE_REGISTRATION_ENABLED", "false")
         if registration not in ("false", "true"):
             raise ValueError("Invalid private credential registration mode")
+        chat = os.environ.get("FOODTECH_CUSTOMER_CHAT_ENABLED", "false")
+        if chat not in ("false", "true"):
+            raise ValueError("Invalid customer chat mode")
+        if chat == "true":
+            paths.update(chat_tls_paths("SERVER_CERT", "CLIENT_CERT", "CLIENT_KEY"))
         if registration == "true":
             paths.update({f"{name}_PEM": name for name in (
                 "FOODTECH_REGISTRATION_PINNED_SERVER_CERT",
                 "FOODTECH_REGISTRATION_CORE_CLIENT_CERT",
                 "FOODTECH_REGISTRATION_CORE_CLIENT_KEY",
             )})
+    if service == "customer-chat-gateway" and os.environ.get("FOODTECH_CUSTOMER_CHAT_ENABLED") != "true":
+        raise ValueError("Customer chat Gateway disabled")
     if probe == "true":
         needed = {
             "tonkatsu-business-api": ("BROKER_SERVER_CERT", "BFF_CERT", "BFF_KEY", "GATEWAY_RECORDS_SERVER_CERT",
@@ -115,7 +130,7 @@ def main() -> None:
         materials[path_name] = material
 
     if materials:
-        volume = "/run/foodtech-tls" if service in {"claim-business-api", "customer-core-business-api"} else None
+        volume = "/run/foodtech-tls" if service in {"claim-business-api", "customer-core-business-api", "customer-chat-gateway"} else None
         directory = tempfile.mkdtemp(prefix="foodtech-tls-", dir=volume)
         os.chmod(directory, 0o700)
     for path_name, material in materials.items():

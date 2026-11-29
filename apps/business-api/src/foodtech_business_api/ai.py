@@ -556,20 +556,34 @@ async def _invoke_local(tenant_id: str, prompt: str | None = None, *, messages: 
 async def local_guidance(request: Request, body: GuidanceRequest) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
+    if hasattr(request.app.state, "customer_local_chat"):
+        raise HTTPException(503, "AI_TEMPORARILY_UNAVAILABLE")
     return await _invoke_local(session.subject, body.prompt)
 
 
 @router.post("/chat")
-async def local_chat(request: Request, body: ChatRequest) -> dict:
+async def local_chat(request: Request, body: ChatRequest):
     session = await _session(request, "customer")
     _csrf(request, session)
     if sum(len(message.content) for message in body.messages) > 3400:
         raise HTTPException(422, "대화가 너무 깁니다. 이전 대화를 지우고 다시 질문해 주세요.")
-    return await _invoke_local(session.subject, messages=[message.model_dump() for message in body.messages])
+    messages = [message.model_dump() for message in body.messages]
+    state = request.app.state
+    if hasattr(state, "customer_local_chat"):
+        chat = state.customer_local_chat
+        if chat is None:
+            raise HTTPException(503, "AI_TEMPORARILY_UNAVAILABLE")
+        result = await chat.invoke(subject=session.subject, epoch=session.epoch, messages=messages)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    return await _invoke_local(session.subject, messages=messages)
 
 
 @router.post("/cooking-chat")
 async def cooking_chat(request: Request, body: CookingChatRequest) -> dict:
+    if hasattr(request.app.state, "customer_local_chat"):
+        session = await _session(request, "customer")
+        _csrf(request, session)
+        raise HTTPException(503, "AI_TEMPORARILY_UNAVAILABLE")
     from .cooking import _jeyuk_feed_safety_current, _read, _store_call
     session, store, pk, job, pointer = await _read(request, str(body.job_id), write=True)
     derived = await _store_call(store, store.latest_process_result, pk)

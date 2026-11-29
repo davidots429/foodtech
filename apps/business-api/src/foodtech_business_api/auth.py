@@ -532,6 +532,9 @@ async def me(surface: str, request: Request) -> Response:
     capabilities = {"combi_source_mode": combi_source_mode()} if (
         surface == "customer" and combi_source_mode is not None
     ) else {}
+    if surface == "customer" and hasattr(request.app.state, "customer_local_chat"):
+        capabilities["local_chat_enabled"] = request.app.state.customer_local_chat is not None
+        capabilities["cooking_chat_enabled"] = False
     response = JSONResponse({"email": session.email, "surface": session.surface, "csrf": session.csrf,
             "tier": tier, "refresh_available": bool(session.refresh_ciphertext),
             "expires_in": max(0, int((session.access_expires or session.expires) - time.time())), **capabilities})

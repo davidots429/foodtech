@@ -13,6 +13,7 @@ import "./style.css";
 type Session = {
   email: string | null; surface: "customer"; csrf: string; refresh_available: boolean; expires_in: number;
   tier: "FREE" | "DEMO_PAID"; combi_source_mode?: "FILE_ONLY" | "DISABLED";
+  local_chat_enabled?: boolean; cooking_chat_enabled?: boolean;
 };
 type Example = { source: "SYNTHETIC"; readOnly: true; title: string; message: string };
 const notice = "실제 과금이 발생하지 않으며 사업자 진위 조회를 수행하지 않는 비영리 시연 기능입니다.";
@@ -110,9 +111,12 @@ function App() {
       <section className="account-summary"><div><h2>계정</h2><p>{session.email ?? "고객"}님 · {session.tier === "DEMO_PAID" ? "시연용 유료 티어 · 00원" : "무료 티어"}</p>{session.tier === "DEMO_PAID" && <p>{notice}</p>}</div>
         <button onClick={logout}>로그아웃</button>
         {example && <div className="card"><h3>{example.title}</h3><p>{example.message}</p><small>합성 예시 · 읽기 전용</small></div>}
-        <p className="small">조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다.</p></section>
-      <LocalChat csrf={session.csrf} />
-      <CookingWorkspace csrf={session.csrf} />
+        {session.local_chat_enabled !== false && <p className="small">조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다.</p>}
+      </section>
+      {session.local_chat_enabled === false ? <section><h2>AI 조리 상담</h2>
+        <p>현재 이 시연 환경에서는 채팅을 사용할 수 없습니다.</p>
+      </section> : <LocalChat csrf={session.csrf} />}
+      <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled} />
       {session.combi_source_mode !== "DISABLED" && <CombiMeal csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
       <CredentialEnrollment csrf={session.csrf} onRegistered={setCredentialId} />
       <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}

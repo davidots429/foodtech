@@ -67,9 +67,16 @@ class Execution:
     jeyuk_source_revision: int | None = None
     prior_source_revision: int | None = None
     combi_binding: CombiExecutionBinding | None = None
+    chat_auth_epoch: int | None = None
 
     def __post_init__(self):
         validate_combi_execution(self)
+        if self.chat_auth_epoch is not None and (
+            type(self.chat_auth_epoch) is not int or not 0 <= self.chat_auth_epoch < 2**63
+            or self.feature != Feature.GENERAL_GUIDE or self.model_id != "llama3.1:8b"
+            or self.credential_id is not None or self.estimated_cost_usd != 0
+        ):
+            raise ValueError("invalid customer chat binding")
 
 
 @dataclass(frozen=True)
