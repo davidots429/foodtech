@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { loadSession, useSessionRefresh } from "./useSessionRefresh";
+import { isRefreshRequired, loadSession, SESSION_REFRESH_PENDING, useSessionRefresh } from "./useSessionRefresh";
 import { CookingWorkspace } from "./CookingWorkspace";
 import { CombiMeal } from "./CombiMeal";
 import { CredentialEnrollment } from "./CredentialEnrollment";
@@ -75,7 +75,10 @@ function App() {
         lifetime.current = { csrf: current.csrf, controller: new AbortController() };
         setSession(current);
       })
-      .catch(() => { if (!controller.signal.aborted) setError("인증 서버에 연결할 수 없습니다."); })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setError(error instanceof Error && error.message === SESSION_REFRESH_PENDING
+          ? SESSION_REFRESH_PENDING : "인증 서버에 연결할 수 없습니다.");
+      })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => {
       controller.abort();
@@ -94,6 +97,7 @@ function App() {
     fetch("/api/customer/example", { credentials: "same-origin", cache: "no-store", signal })
       .then(async (response) => {
         if (signal.aborted) return;
+        if (isRefreshRequired(response)) { setError(SESSION_REFRESH_PENDING); return; }
         if (response.status === 401 || response.status === 403) { endSession(current.csrf); return; }
         if (!response.ok) throw new Error();
         const data = await response.json() as Example;
@@ -147,6 +151,7 @@ function App() {
         body: verify ? JSON.stringify({ code: totpCode }) : undefined,
       });
       if (signal.aborted) return;
+      if (isRefreshRequired(response)) { setTotpStatus(SESSION_REFRESH_PENDING); return; }
       if (response.status === 401 || response.status === 403) { endSession(current.csrf); return; }
       if (!response.ok) {
         setTotpStatus(verify ? "코드를 확인하지 못했습니다. 인증 앱의 새 코드를 입력해 주세요."

@@ -2,19 +2,32 @@ import { useEffect } from "react";
 
 type RefreshSession = { csrf: string; refresh_available: boolean; expires_in: number };
 
+export const SESSION_REFRESH_PENDING = "세션 갱신이 필요합니다. 잠시 후 다시 시도해 주세요.";
+
+export function isRefreshRequired(response: Response): boolean {
+  return response.status === 401 && response.headers.get("X-Foodtech-Session-State") === "refresh-required";
+}
+
 /** Recover a refreshable session after a page reload; the token stays on the server. */
 export async function loadSession(surface: "customer" | "admin", signal?: AbortSignal): Promise<Response> {
   const path = `/api/${surface}`;
-  const me = await fetch(`${path}/me`, { credentials: "same-origin", signal });
+  async function fetchSession(resource: string, options?: RequestInit): Promise<Response> {
+    const response = await fetch(`${path}${resource}`, { credentials: "same-origin", signal, ...options });
+    if (response.status === 409 || response.status === 429 || response.status >= 500) {
+      throw new Error(SESSION_REFRESH_PENDING);
+    }
+    return response;
+  }
+  const me = await fetchSession("/me");
   if (me.status !== 401) return me;
-  const context = await fetch(`${path}/session/refresh-context`, { credentials: "same-origin", cache: "no-store", signal });
+  const context = await fetchSession("/session/refresh-context", { cache: "no-store" });
   if (!context.ok) return me;
   const value: { csrf?: unknown } = await context.json();
   if (typeof value.csrf !== "string" || !value.csrf) return me;
-  const refreshed = await fetch(`${path}/session/refresh`, {
-    method: "POST", credentials: "same-origin", signal, headers: { "X-CSRF-Token": value.csrf },
+  const refreshed = await fetchSession("/session/refresh", {
+    method: "POST", headers: { "X-CSRF-Token": value.csrf },
   });
-  return refreshed.ok ? fetch(`${path}/me`, { credentials: "same-origin", signal }) : me;
+  return refreshed.ok ? fetchSession("/me") : me;
 }
 
 /** Refresh only when configured; the server retains the refresh token. */

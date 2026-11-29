@@ -1,13 +1,16 @@
 import time
 import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
+from botocore.exceptions import ClientError, ReadTimeoutError
+from fastapi import HTTPException
 
 from foodtech_business_api import auth
 from foodtech_business_api.auth_store import MemoryStore, Session
 from foodtech_business_api.main import app
+from foodtech_business_api.session_token_cipher import SessionTokenTemporarilyUnavailable
 
 
 ENV = {
@@ -75,7 +78,12 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired_access_may_only_use_refresh_path(self):
         self.store.sessions['session-id'].access_expires = int(time.time()) - 1
-        self.assertEqual((await self.client.get('/api/customer/me')).status_code, 401)
+        for method, path in (('GET', '/api/customer/me'), ('GET', '/api/customer/example'),
+                             ('POST', '/api/customer/mfa/totp/start')):
+            expired = await self.client.request(method, path)
+            self.assertEqual(expired.status_code, 401)
+            self.assertEqual(expired.headers['x-foodtech-session-state'], 'refresh-required')
+            self.assertEqual(expired.headers['cache-control'], 'no-store')
         context = await self.client.get('/api/customer/session/refresh-context')
         self.assertEqual(context.status_code, 200)
         self.assertEqual(context.headers['cache-control'], 'no-store')
@@ -86,6 +94,65 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             result = await self.client.post('/api/customer/session/refresh', headers={'X-CSRF-Token': 'csrf'})
         self.assertEqual(result.status_code, 200)
         self.assertEqual((await self.client.get('/api/customer/me')).status_code, 200)
+
+    async def test_expired_access_marker_excludes_revoked_and_nonrefreshable_accounts(self):
+        self.store.sessions['session-id'].access_expires = int(time.time()) - 1
+        self.store.sessions['session-id'].refresh_deadline = int(time.time()) - 1
+        response = await self.client.get('/api/customer/me')
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn('x-foodtech-session-state', response.headers)
+        self.store.sessions['session-id'].refresh_deadline = int(time.time()) + 800
+        self.store.suspend_user('subject')
+        response = await self.client.get('/api/customer/me')
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn('x-foodtech-session-state', response.headers)
+
+    async def test_kms_throttle_before_exchange_keeps_session_and_refresh_lease(self):
+        cipher = FakeCipher()
+        headers = {'X-CSRF-Token': 'csrf'}
+        path = '/api/customer/session/refresh'
+        with (patch.object(auth, '_refresh_cipher', return_value=cipher),
+              patch.object(cipher, 'open', side_effect=SessionTokenTemporarilyUnavailable()),
+              patch.object(auth, '_cognito_refresh') as exchange):
+            temporary = await self.client.post(path, headers=headers)
+            exchange.assert_not_called()
+        self.assertEqual(temporary.status_code, 503)
+        self.assertEqual(temporary.headers['retry-after'], '30')
+        self.assertEqual(temporary.headers['cache-control'], 'no-store')
+        self.assertEqual(self.store.sessions['session-id'].refresh_ciphertext, b'encrypted')
+        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 409)
+
+    async def test_explicit_exchange_throttle_is_retryable_without_sdk_replay(self):
+        error = ClientError({'Error': {'Code': 'TooManyRequestsException'}}, 'GetTokensFromRefreshToken')
+        with patch.object(auth.boto3, 'client') as factory, patch.object(auth, '_cognito_revoke') as revoke:
+            factory.return_value.get_tokens_from_refresh_token.side_effect = error
+            response = await self.client.post('/api/customer/session/refresh', headers={'X-CSRF-Token': 'csrf'})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(factory.call_args.kwargs['config'].retries['total_max_attempts'], 1)
+            factory.return_value.get_tokens_from_refresh_token.assert_called_once()
+            revoke.assert_not_called()
+        self.assertEqual(self.store.sessions['session-id'].refresh_version, 0)
+
+    async def test_ambiguous_exchange_is_terminal(self):
+        error = ReadTimeoutError(endpoint_url='https://cognito.example.test')
+        with patch.object(auth, '_cognito_refresh', side_effect=error) as exchange:
+            response = await self.client.post('/api/customer/session/refresh', headers={'X-CSRF-Token': 'csrf'})
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn('x-foodtech-session-state', response.headers)
+        exchange.assert_called_once()
+
+    async def test_authority_read_failure_after_exchange_is_terminal_and_revokes_orphan(self):
+        tokens = {'IdToken': 'new-id', 'AccessToken': 'new-access', 'RefreshToken': 'new-refresh'}
+        claims = [{'sub': 'subject'}, {'sub': 'subject', 'exp': time.time() + 400}]
+        authority = AsyncMock(side_effect=[True, HTTPException(503, 'Unavailable')])
+        with (patch.object(auth, '_checked_cognito_access', authority),
+              patch.object(auth, '_cognito_refresh', return_value=tokens), patch.object(auth, '_claims', side_effect=claims),
+              patch.object(auth, '_cognito_revoke') as revoke):
+            response = await self.client.post('/api/customer/session/refresh', headers={'X-CSRF-Token': 'csrf'})
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn('x-foodtech-session-state', response.headers)
+        self.assertEqual(self.store.sessions['session-id'].refresh_version, 0)
+        revoke.assert_called_once_with('customer', 'new-refresh')
 
     async def test_context_rejects_revoked_or_nonrefreshable_sessions(self):
         self.store.sessions['session-id'].refresh_ciphertext = None

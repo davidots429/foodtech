@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isRefreshRequired, SESSION_REFRESH_PENDING } from "./useSessionRefresh";
 
 type Message = { role: "user" | "assistant"; content: string; contextVersion?: number; contextView?: string };
 type Outcome = { execution_id: string; state: string; response_text: string | null; error_code: string | null;
@@ -37,6 +38,7 @@ export function LocalChat({ csrf, jobId, onSessionEnded }: {
         body: JSON.stringify(jobId ? { job_id: jobId, messages: context } : { messages: context }),
       });
       if (signal.aborted) return;
+      if (isRefreshRequired(response)) throw new Error(SESSION_REFRESH_PENDING);
       if (response.status === 401) { onSessionEnded(csrf); return; }
       if (!response.ok) {
         const errorBody = await response.json().catch(() => ({})) as { detail?: unknown };
