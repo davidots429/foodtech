@@ -25,7 +25,7 @@ class CollectionPublisherTests(unittest.TestCase):
             'GITHUB_REPOSITORY_OWNER_ID': publish.common.OWNER_ID, 'GITHUB_REF': 'refs/heads/main',
             'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_SHA': 'a' * 40, 'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '1',
             'PUBLISH_ROLE_ARN': 'arn:aws:iam::123456789012:role/foodtech-collection-publish-dev',
-            'PUBLISH_ACCOUNT_ID': '123456789012'}
+            'PUBLISH_ACCOUNT_ID': '123456789012', 'EXPECTED_SOURCE_SHA': 'a' * 40}
         self.repository = {'registryId': '123456789012', 'repositoryName': 'foodtech/collection-dev',
             'repositoryUri': '123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/collection-dev',
             'repositoryArn': 'arn:aws:ecr:ap-southeast-2:123456789012:repository/foodtech/collection-dev',
@@ -43,6 +43,11 @@ class CollectionPublisherTests(unittest.TestCase):
         self.assertNotEqual(first['image_tag'], second['image_tag'])
         for invalid in ('latest', digest + '\n', 'sha256:bad'):
             with self.assertRaises(ValueError): publish.manifest(self.env, invalid)
+
+    def test_publish_requires_the_exact_reviewed_source(self):
+        for unreviewed in (None, '', 'a' * 7, 'b' * 40):
+            with self.subTest(unreviewed=unreviewed), self.assertRaises(ValueError):
+                publish.target({**self.env, 'EXPECTED_SOURCE_SHA': unreviewed})
 
     def test_foreign_role_branch_account_or_injected_tag_is_rejected(self):
         for key, value in [('PUBLISH_ROLE_ARN', 'arn:aws:iam::123456789012:role/foodtech-maintenance-publish-dev'),
@@ -89,12 +94,17 @@ class CollectionPublisherTests(unittest.TestCase):
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         job, = workflow['jobs'].values()
         self.assertEqual(job['permissions'], {'contents': 'read', 'id-token': 'write'})
+        self.assertEqual(job['env']['EXPECTED_SOURCE_SHA'], '${{ inputs.expected_sha }}')
         steps = job['steps']
+        target = next(i for i, s in enumerate(steps) if s.get('id') == 'target')
         build = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('docker/build-push-action@'))
         guards = next(i for i, s in enumerate(steps) if s.get('name', '').startswith('Verify installed protocols'))
         credentials = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('aws-actions/configure-aws-credentials@'))
         verify_repo = next(i for i, s in enumerate(steps) if s.get('name', '').startswith('Verify reviewed repository'))
         push = next(i for i, s in enumerate(steps) if s.get('name', '').startswith('Publish immutable'))
+        self.assertLess(target, build)
+        self.assertEqual(steps[target]['if'], "inputs.operation == 'publish'")
+        self.assertIn('collection_publish.py target', steps[target]['run'])
         self.assertLess(build, guards);self.assertLess(guards, credentials)
         self.assertLess(credentials, verify_repo);self.assertLess(verify_repo, push)
         self.assertEqual(steps[build]['with']['push'], 'false')

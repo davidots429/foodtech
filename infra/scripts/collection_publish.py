@@ -12,6 +12,8 @@ WORKFLOW = common.REPOSITORY + '/.github/workflows/publish-collection-image.yml@
 
 def target(env):
     sha = common.context(env)
+    if env.get('EXPECTED_SOURCE_SHA') != sha:
+        raise ValueError('source commit differs from the reviewed commit')
     role = re.fullmatch(r'arn:aws:iam::([0-9]{12}):role/foodtech-collection-publish-dev', env.get('PUBLISH_ROLE_ARN', ''))
     if not role or role[1] != env.get('PUBLISH_ACCOUNT_ID'):
         raise ValueError('reviewed collection publishing identity required')

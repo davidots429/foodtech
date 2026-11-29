@@ -9,6 +9,10 @@ on:
         default: inspect
         type: choice
         options: [inspect, publish]
+      expected_sha:
+        description: Full reviewed main commit SHA required for publication
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ jobs:
       PUBLISH_ROLE_ARN: ${{ vars.FOODTECH_COLLECTION_PUBLISH_ROLE_ARN }}
       PUBLISH_ACCOUNT_ID: ${{ vars.FOODTECH_AWS_ACCOUNT_ID }}
       OPERATION: ${{ inputs.operation }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
     steps:
       - name: Require manual trusted main context
         run: |
