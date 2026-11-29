@@ -591,3 +591,7 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 `provisionCustomerWebRuntime=true`는 고정 고객 웹 이미지의 Task와 사설 Fargate Service를 정의한다. 실행 역할은 고객 웹 ECR pull과 전용 로그만 허용하며 애플리케이션 Task 역할은 없다. 비루트 컨테이너의 읽기 전용 파일시스템에 쓰기 가능한 임시 `/tmp`를 연결한다. 실행 수 기본값은 0이다.
 
 `includeCustomerWebProxy=true`인 AI Claim 기반 스택의 고객 프록시 그룹을 사용한다. 해당 그룹에는 AWS 엔드포인트 및 이미지 계층 접근을 부여한다. 기존 고객 API의 사설 DNS·포트·보안 그룹, 동일 VPC의 HTTPS 종료 계층 그룹과 기존 ALB IP Target Group을 전달한다. Target Group은 HTTP 8080, `/healthz`, 성공 코드 204를 사용한다. 외부 AI 연결은 `FoodtechAiClaimBusinessNetwork-dev`에서 같은 프록시 그룹으로 연결한다. HTTPS 리스너를 만들거나 서비스를 실행하는 작업에는 별도 검토가 필요하다.
+
+`includeAiClaimWorkerEgress=true`는 수동 실행용 AI Claim Worker의 별도 사설 서브넷과 보안 그룹을 추가한다. Worker는 공인 IP 없이 `ClaimWorkerSubnetId`, `ClaimWorkerSecurityGroupId`와 검토된 Task revision을 사용한다. Worker 서브넷만의 기본 경로는 NAT이며 기존 Cognito NAT가 있으면 재사용한다. S3·DynamoDB Gateway Endpoint는 Worker 경로에도 연결하며 ECR·SQS·KMS·로그는 기존 사설 인터페이스 엔드포인트를 사용한다.
+
+외부 IPv4 TCP 443 송신 후보는 Worker 그룹에만 추가한다. 이 네트워크 규칙은 공급자 도메인을 제한하지 않는다. 실제 적용 전 외부 시험의 공급자 계정·데이터·실행 횟수, HTTPS 송신 범위와 NAT 비용·정리를 함께 검토한다. 이 옵션은 ECS Service, 예약 또는 자동 실행을 생성하지 않는다.

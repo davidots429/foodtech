@@ -2,6 +2,7 @@ import { CfnOutput, CfnParameter, CfnRule, Fn, Stack, StackProps, Token } from "
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
+import { addClaimWorkerSubnet } from "./ai-claim-worker-network.js";
 import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
@@ -61,7 +62,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       addCustomerIngressSubnets(this, vpc);
     }
     const privateSubnet = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
-    const gatewaySubnets = [privateSubnet];
+    const gatewaySubnets: ec2.SubnetSelection[] = [privateSubnet];
     if (cognitoAccess) gatewaySubnets.push({ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS });
     const group = (name: string, description: string) => {
       const resource = new ec2.CfnSecurityGroup(this, name, {
@@ -95,6 +96,17 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (cognitoAccess) {
       business.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "AWS Cognito regional public HTTPS via NAT");
       new CfnOutput(this, "BusinessSubnetId", { value: vpc.privateSubnets[0].subnetId });
+    }
+
+    if (this.node.tryGetContext("includeAiClaimWorkerEgress") === "true") {
+      const workerSubnet = addClaimWorkerSubnet(this, vpc, cognitoAccess);
+      const worker = group("ClaimWorker", "Dedicated external AI claim Worker");
+      connectEndpoints(worker);
+      worker.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Reviewed external AI provider HTTPS via NAT");
+      worker.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+      gatewaySubnets.push({ subnets: [workerSubnet] });
+      new CfnOutput(this, "ClaimWorkerSubnetId", { value: workerSubnet.subnetId });
+      new CfnOutput(this, "ClaimWorkerSecurityGroupId", { value: worker.securityGroupId });
     }
 
     const allow = (actions: string[], resources: string[]) => new iam.PolicyStatement({
