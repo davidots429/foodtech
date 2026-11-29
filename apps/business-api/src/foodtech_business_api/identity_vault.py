@@ -1,7 +1,6 @@
 """Internal identity-to-Capsule linkage and guarded deletion snapshot.
 
-No public API, authentication, scoped IAM role, at-rest key policy, Vault
-writer policy or durable provisioning recovery is provided by this component.
+The internal caller supplies the authenticated owner and current account epoch.
 """
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -13,10 +12,16 @@ from .subject_identity import valid_subject
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+from botocore.exceptions import ClientError, ConnectionClosedError, ReadTimeoutError
 
 from .capsule_writer import CapsuleWriter
 from .guarded_deletion import VaultSnapshot
-from .account_withdrawal import WithdrawalConflict, deleting_withdrawal
+from .account_withdrawal import (LEGACY_WITHDRAWAL_TRIAL_MARKER, SYNTHETIC_EXPIRY_MARKER,
+                                 WithdrawalConflict, deleting_withdrawal)
+
+
+_UNCERTAIN_COMMIT_CODES = {"InternalServerError", "TransactionCanceledException",
+                           "TransactionInProgressException"}
 
 
 class IdentityVaultConflict(Exception):
@@ -66,6 +71,9 @@ class IdentityVault:
 
     def commit(self, *, authenticated_subject: str, prepared: PreparedIdentity) -> None:
         """Link auth, random Vault record and Capsule in a single transaction."""
+        self._commit(authenticated_subject, prepared, require_active=False)
+
+    def _commit(self, authenticated_subject, prepared, *, require_active):
         if not isinstance(prepared, PreparedIdentity) or prepared.subject != authenticated_subject:
             raise ValueError("identity owner mismatch")
         self._identity(authenticated_subject, prepared.request_id, prepared.expected_epoch)
@@ -78,19 +86,65 @@ class IdentityVault:
         vault = {"pk": prepared.vault_id, "sk": "META", "internal_user_id": prepared.internal_id,
                  "capsule_locator": prepared.locator, "provision_request_id": prepared.request_id,
                  "state": "ACTIVE", "revision": 1}
+        condition = ("attribute_exists(pk) AND attribute_not_exists(vault_id) AND attribute_not_exists(deletion_lock_request) "
+                     "AND (attribute_not_exists(suspended) OR suspended = :no)")
+        update = "SET vault_id = :vault"
+        values = {":vault": prepared.vault_id, ":no": False, ":expected": prepared.expected_epoch}
+        if require_active:
+            condition += (" AND #epoch = :expected AND (attribute_not_exists(withdrawal_status) "
+                          "OR (withdrawal_status = :canceled AND suspended = :no))"
+                          f" AND attribute_not_exists({SYNTHETIC_EXPIRY_MARKER})"
+                          f" AND attribute_not_exists({LEGACY_WITHDRAWAL_TRIAL_MARKER})")
+            values[":canceled"] = "CANCELED"
+        else:
+            update += ", #epoch = if_not_exists(#epoch, :zero)"
+            condition += " AND ((attribute_not_exists(#epoch) AND :expected = :zero) OR #epoch = :expected)"
+            values[":zero"] = 0
         self.client.transact_write_items(ClientRequestToken=prepared.request_id, TransactItems=[
             {"Update": {"TableName": self.auth_table, "Key": self._item({"pk": f"USER#{authenticated_subject}"}),
-                        "UpdateExpression": "SET vault_id = :vault, #epoch = if_not_exists(#epoch, :zero)",
-                        "ConditionExpression": "attribute_exists(pk) AND attribute_not_exists(vault_id) AND attribute_not_exists(deletion_lock_request) "
-                                               "AND (attribute_not_exists(suspended) OR suspended = :no) "
-                                               "AND ((attribute_not_exists(#epoch) AND :expected = :zero) OR #epoch = :expected)",
+                        "UpdateExpression": update,
+                        "ConditionExpression": condition,
                         "ExpressionAttributeNames": {"#epoch": "epoch"},
-                        "ExpressionAttributeValues": self._item({":vault": prepared.vault_id, ":zero": 0,
-                                                                    ":no": False, ":expected": prepared.expected_epoch})}},
+                        "ExpressionAttributeValues": self._item(values)}},
             {"Put": {"TableName": self.vault_table, "Item": self._item(vault),
                      "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}},
             prepared.capsule_action,
         ])
+
+    def _read(self, table, key):
+        raw = self.client.get_item(TableName=table, Key=self._item(key), ConsistentRead=True).get("Item")
+        return {name: self.deserializer.deserialize(value) for name, value in raw.items()} if raw else None
+
+    @staticmethod
+    def _active_principal(value, subject, epoch):
+        return (
+            value is not None and value.get("pk") == f"USER#{subject}" and
+            isinstance(value.get("epoch"), Decimal) and value["epoch"].is_finite() and value["epoch"] == epoch and
+            value.get("suspended", False) is False and "deletion_lock_request" not in value and
+            SYNTHETIC_EXPIRY_MARKER not in value and LEGACY_WITHDRAWAL_TRIAL_MARKER not in value and
+            ("withdrawal_status" not in value or
+             (value["withdrawal_status"] == "CANCELED" and value.get("suspended") is False))
+        )
+
+    def ensure_linked(self, *, authenticated_subject: str, expected_epoch: int) -> None:
+        """Establish or verify a live account link, returning no private identifiers."""
+        self._identity(authenticated_subject, str(UUID(int=0)), expected_epoch)
+        principal = self._read(self.auth_table, {"pk": f"USER#{authenticated_subject}"})
+        if not self._active_principal(principal, authenticated_subject, expected_epoch):
+            raise IdentityVaultConflict("identity linkage is unavailable or changed")
+        if "vault_id" not in principal:
+            prepared = self.prepare(authenticated_subject=authenticated_subject,
+                                    request_id=str(uuid4()), expected_epoch=expected_epoch)
+            try:
+                self._commit(authenticated_subject, prepared, require_active=True)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] not in _UNCERTAIN_COMMIT_CODES:
+                    raise
+            except (ConnectionClosedError, ReadTimeoutError):
+                pass
+        # Read the committed winner even if its response or the prepared request was lost.
+        _, internal_id = self._resolve(authenticated_subject, expected_epoch, None, require_active=True)
+        internal_id[:] = b"\x00" * len(internal_id)
 
     def resolve_deletion(self, *, authenticated_subject: str, expected_epoch: int,
                          withdrawal_request_id: str | None = None) -> tuple[VaultSnapshot, bytearray]:
@@ -102,40 +156,43 @@ class IdentityVault:
         self._identity(authenticated_subject, str(UUID(int=0)), expected_epoch)
         if withdrawal_request_id is not None:
             self._identity(authenticated_subject, withdrawal_request_id, expected_epoch)
-        auth_key = self._item({"pk": f"USER#{authenticated_subject}"})
-        def get(table, key):
-            raw = self.client.get_item(TableName=table, Key=self._item(key), ConsistentRead=True).get("Item")
-            return {name: self.deserializer.deserialize(value) for name, value in raw.items()} if raw else None
+        return self._resolve(authenticated_subject, expected_epoch, withdrawal_request_id, require_active=False)
+
+    def _resolve(self, authenticated_subject, expected_epoch, withdrawal_request_id, *, require_active):
+        auth_key = {"pk": f"USER#{authenticated_subject}"}
+
         def valid_principal(value):
             if not value or "deletion_lock_request" in value or \
                     not isinstance(value.get("epoch"), Decimal) or not value["epoch"].is_finite() or \
                     value["epoch"] != expected_epoch or not isinstance(value.get("vault_id"), str):
                 return False
+            if require_active:
+                return self._active_principal(value, authenticated_subject, expected_epoch)
             if withdrawal_request_id is not None:
                 deleting_withdrawal(value, request_id=withdrawal_request_id, now=int(time.time()))
                 return True
             return 'withdrawal_status' not in value and ("suspended" not in value or value["suspended"] is False)
         try:
-            first_raw = self.client.get_item(TableName=self.auth_table, Key=auth_key, ConsistentRead=True).get("Item")
-            first = {name: self.deserializer.deserialize(value) for name, value in first_raw.items()} if first_raw else None
+            first = self._read(self.auth_table, auth_key)
             if not valid_principal(first) or str(UUID(first["vault_id"])) != first["vault_id"]:
                 raise ValueError
-            vault = get(self.vault_table, {"pk": first["vault_id"], "sk": "META"})
+            vault = self._read(self.vault_table, {"pk": first["vault_id"], "sk": "META"})
             if not vault or vault.get("pk") != first["vault_id"] or vault.get("sk") != "META" or \
                     vault.get("state") != "ACTIVE" or "deletion_request_id" in vault or \
                     str(UUID(vault.get("internal_user_id"))) != vault.get("internal_user_id"):
                 raise ValueError
+            if require_active and str(UUID(vault.get("provision_request_id"))) != vault["provision_request_id"]:
+                raise ValueError
             locator = vault.get("capsule_locator")
             self.capsule._locator(locator)
-            capsule = get(self.capsule_table, {"pk": locator, "sk": "META"})
+            capsule = self._read(self.capsule_table, {"pk": locator, "sk": "META"})
             if not capsule or capsule.get("pk") != locator or capsule.get("sk") != "META" or \
                     capsule.get("state") != "ACTIVE" or "deletion_request_id" in capsule:
                 raise ValueError
             for value in (vault.get("revision"), capsule.get("revision")):
                 if not isinstance(value, Decimal) or not value.is_finite() or not 1 <= value < 2**63 - 1 or value != int(value):
                     raise ValueError
-            last_raw = self.client.get_item(TableName=self.auth_table, Key=auth_key, ConsistentRead=True).get("Item")
-            last = {name: self.deserializer.deserialize(value) for name, value in last_raw.items()} if last_raw else None
+            last = self._read(self.auth_table, auth_key)
             if not valid_principal(last) or last != first:
                 raise ValueError
             return (VaultSnapshot(authenticated_subject, first["vault_id"], int(vault["revision"]), locator,
