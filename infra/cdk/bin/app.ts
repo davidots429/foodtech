@@ -539,7 +539,11 @@ if (app.node.tryGetContext("provisionStandardizationRuntime") === "true") {
 class AuthSessionsStack extends Stack {
   constructor(scope: Construct, id: string, props: StackProps) {
     super(scope, id, props);
-    new dynamodb.Table(this, "AuthSessions", {
+    const dueMode = this.node.tryGetContext("includeWithdrawalDueIndex") ?? "false";
+    if (dueMode !== "false" && (dueMode !== "true" || stage !== "dev" || this.region !== "ap-southeast-2")) {
+      throw new Error("Withdrawal due index requires an explicit Sydney development opt-in");
+    }
+    const table = new dynamodb.Table(this, "AuthSessions", {
       tableName: `foodtech-auth-sessions-${stage}`,
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -547,6 +551,15 @@ class AuthSessionsStack extends Stack {
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
       removalPolicy: RemovalPolicy.RETAIN,
     });
+    if (dueMode === "true") {
+      table.addGlobalSecondaryIndex({
+        indexName: "WithdrawalDue",
+        partitionKey: { name: "withdrawal_dispatch_state", type: dynamodb.AttributeType.STRING },
+        sortKey: { name: "withdrawal_deadline", type: dynamodb.AttributeType.NUMBER },
+        projectionType: dynamodb.ProjectionType.INCLUDE,
+        nonKeyAttributes: ["withdrawal_request_id"],
+      });
+    }
   }
 }
 

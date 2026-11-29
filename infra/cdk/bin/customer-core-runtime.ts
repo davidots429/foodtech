@@ -253,7 +253,7 @@ export class CustomerCoreRuntimeStack extends Stack {
         ...scopedKeys([user]),
         "ForAllValues:StringEquals": { "dynamodb:Attributes": [
           "pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id",
-          "withdrawal_requested_at", "withdrawal_deadline", "withdrawal_epoch",
+          "withdrawal_requested_at", "withdrawal_deadline", "withdrawal_epoch", "withdrawal_dispatch_state",
         ] },
         Null: {
           "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false", "dynamodb:EnclosingOperation": "true",

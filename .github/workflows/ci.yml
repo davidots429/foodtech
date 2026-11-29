@@ -564,6 +564,13 @@ jobs:
           python3 ../../tests/config/check_withdrawal_chat_recovery_task.py /tmp/foodtech-withdrawal-chat-recovery-cdk/FoodtechWithdrawalChatRecoveryTask-dev.template.json
           if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalChatRecoveryTask-dev --strict --no-lookups -c provisionWithdrawalChatRecoveryTask=true -c withdrawalChatRecoveryImage=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/ai-gateway:latest --output /tmp/foodtech-withdrawal-chat-recovery-rejected > /tmp/foodtech-withdrawal-chat-recovery-rejected.log 2>&1; then exit 1; fi
           python3 -c "from pathlib import Path; assert 'withdrawalChatRecoveryImage must be the reviewed immutable Gateway image' in Path('/tmp/foodtech-withdrawal-chat-recovery-rejected.log').read_text()"
+      - name: Check opt-in withdrawal due index preserves the authentication table
+        working-directory: infra/cdk
+        run: |
+          for mode in false true; do
+            CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAuthSessions-dev --strict --no-lookups -c includeWithdrawalDueIndex="$mode" --output "/tmp/foodtech-withdrawal-due-$mode" > /dev/null
+          done
+          python3 ../../tests/config/check_withdrawal_due_index.py /tmp/foodtech-withdrawal-due-{false,true}/FoodtechAuthSessions-dev.template.json
       - name: Check isolated synthetic withdrawal expiry task
         working-directory: infra/cdk
         run: |
