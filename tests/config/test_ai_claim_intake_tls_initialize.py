@@ -1,6 +1,9 @@
 """Exercise the reviewed initialization path without calling AWS."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,10 +12,12 @@ from uuid import uuid4
 from botocore.exceptions import ReadTimeoutError
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "infra" / "scripts"), *sys.path]):
-    import ai_claim_intake_tls_initialize as tool
+    import ai_claim_intake_tls_initialize as claim
+    import credential_registration_tls_initialize as registration
+    import paired_tls_initialize as tool
 
 
-class ClaimTlsInitializationTests(unittest.TestCase):
+class PairInitializationCases:
     def setUp(self):
         self.request_id = str(uuid4())
         self.plan = {
@@ -20,11 +25,11 @@ class ClaimTlsInitializationTests(unittest.TestCase):
             "stores": {role: {
                 "arn": f"arn:aws:secretsmanager:{tool.REGION}:{tool.ACCOUNT}:secret:{name}-A1b2c3",
                 "key": f"arn:aws:kms:{tool.REGION}:{tool.ACCOUNT}:key/{uuid4()}",
-            } for role, _, name in tool.STORES},
+            } for role, _, name in self.pair.stores},
         }
-        self.stages = ["AWSCURRENT", "foodtech-claim-intake-trial-" + self.request_id]
+        self.stages = ["AWSCURRENT", self.pair.candidate_prefix + self.request_id]
         self.progress = {"attempted_secret_writes": 0, "acknowledged_secret_writes": 0, "observed_secret_versions": 0}
-        self.targets = {store.arn: store for store in tool.reviewed_plan(self.plan)}
+        self.targets = {store.arn: store for store in tool.reviewed_plan(self.plan, self.pair)}
         self.versions = {}
         self.sdk, self.client = Mock(), Mock()
         self.sdk.client.return_value = self.client
@@ -52,8 +57,8 @@ class ClaimTlsInitializationTests(unittest.TestCase):
             return store.arn in self.versions
 
         with patch.object(tool, "_verify_stack") as stack, patch.object(tool, "verify_store", side_effect=verify):
-            result = tool.initialize(self.sdk, self.plan, self.progress, apply=apply)
-            self.assertEqual(stack.call_args.args[1:3], (tool.STACK, self.plan["template_sha256"]))
+            result = tool.initialize(self.sdk, self.plan, self.progress, self.pair, apply=apply)
+            self.assertEqual(stack.call_args.args[1:3], (self.pair.stack, self.plan["template_sha256"]))
             return result
 
     def test_inspection_never_reads_payload_or_writes(self):
@@ -103,6 +108,62 @@ class ClaimTlsInitializationTests(unittest.TestCase):
             self.initialize(apply=True)
         self.client.put_secret_value.assert_not_called()
         self.client.get_secret_value.assert_not_called()
+
+
+class ClaimTlsInitializationTests(PairInitializationCases, unittest.TestCase):
+    pair = claim.PAIR
+
+
+class RegistrationTlsInitializationTests(PairInitializationCases, unittest.TestCase):
+    pair = registration.PAIR
+
+    def test_registration_targets_are_bound_to_the_development_tls_stack(self):
+        self.assertEqual(self.pair.stack, "FoodtechCredentialRegistrationTls-dev")
+        self.assertEqual([(target.role, target.prefix, target.name) for target in self.targets.values()], [
+            ("registration", "Registration", "foodtech/credential-registration-dev/tls"),
+            ("customer-core", "CustomerCore", "foodtech/customer-core-registration-dev/tls"),
+        ])
+        for misplaced in ("foodtech/ai-claim-intake-dev/tls", "foodtech/customer-core-registration-dev/tls"):
+            with self.subTest(secret=misplaced), self.assertRaises(ValueError):
+                stores = {**self.plan["stores"], "registration": {
+                    **self.plan["stores"]["registration"],
+                    "arn": f"arn:aws:secretsmanager:{tool.REGION}:{tool.ACCOUNT}:secret:{misplaced}-A1b2c3",
+                }}
+                tool.reviewed_plan({**self.plan, "stores": stores}, self.pair)
+        other_account = self.plan["stores"]["registration"]["arn"].replace(tool.ACCOUNT, "123456789012")
+        stores = {**self.plan["stores"], "registration": {**self.plan["stores"]["registration"], "arn": other_account}}
+        with self.assertRaises(ValueError):
+            tool.reviewed_plan({**self.plan, "stores": stores}, self.pair)
+
+    def test_registers_only_the_known_fields_and_returns_metadata(self):
+        result = self.initialize(apply=True)
+        server, client = self.versions.values()
+        self.assertEqual(set(server), {"server_cert_pem", "server_key_pem", "business_ca_pem"})
+        self.assertEqual(set(client), {"server_cert_pem", "client_cert_pem", "client_key_pem"})
+        self.assertEqual(server["server_cert_pem"], client["server_cert_pem"])
+        self.assertEqual(set(result), {
+            "mode", "request_id", "recovered_existing", "expires_at", "leaf_fingerprints_sha256",
+        })
+        self.assertNotIn("BEGIN", json.dumps(result))
+
+    def test_cli_defaults_to_inspection_and_redacts_failures(self):
+        output, error = StringIO(), StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output), redirect_stderr(error):
+            plan_path = Path(directory) / "reviewed.json"
+            plan_path.write_text(json.dumps(self.plan))
+            arguments = ["--reviewed-plan", str(plan_path)]
+            with patch.object(tool, "verify_operator_environment"), patch.object(tool, "VerifiedOperator",
+                    return_value=self.sdk), patch.object(tool, "initialize") as run:
+                run.return_value = {"mode": "inspect", "values_read": False}
+                self.assertEqual(registration.main(arguments), 0)
+                self.assertFalse(run.call_args.kwargs["apply"])
+
+                run.side_effect = ValueError("synthetic detail that must never appear")
+                self.assertEqual(registration.main([*arguments, "--apply"]), 1)
+                self.assertTrue(run.call_args.kwargs["apply"])
+        self.assertEqual(json.loads(output.getvalue()), {"mode": "inspect", "values_read": False})
+        self.assertNotIn("synthetic detail", error.getvalue())
+        self.assertEqual(json.loads(error.getvalue())["failure_type"], "ValueError")
 
 
 if __name__ == "__main__":
