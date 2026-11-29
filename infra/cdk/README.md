@@ -645,6 +645,10 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 `provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 실행 수 0인 Service를 합성한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
 
+`customerCoreRuntimeMode=access-only`를 함께 지정하면 같은 스택에서 실행 역할과 업무 역할, 각 인라인 정책, 7일 보존 로그만 검토할 수 있다. 기존 Cognito `UserPoolId`와 `AuthRefreshKeyArn`을 전달한다. 조리 및 Combi 파일 권한은 기존 옵션으로 선택할 수 있다. 채팅과 자격증명 등록 TLS는 서비스 단계에서 별도로 검토한다.
+
+기본 `service` 모드로 전환할 때에는 두 입력에 `UsePreviousValue`를 지정하고 검토한 조리 및 Combi 옵션을 유지한다. 실제 이미지, HTTPS 주소, Cognito, VPC와 사설 namespace 입력을 사용하고 역할·정책·로그 교체 없이 Task 정의, Cloud Map Service, 실행 수 0인 ECS Service만 추가되는지 변경 세트에서 확인한다. 서비스 전환을 되돌릴 때에는 별도 철거 변경 세트에서 이 세 리소스의 제거를 검토한다.
+
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
 
 고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.
