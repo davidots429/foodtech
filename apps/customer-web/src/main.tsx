@@ -13,7 +13,7 @@ import "./style.css";
 type Session = {
   email: string | null; surface: "customer"; csrf: string; refresh_available: boolean; expires_in: number;
   tier: "FREE" | "DEMO_PAID"; combi_source_mode?: "FILE_ONLY" | "DISABLED";
-  local_chat_enabled?: boolean; cooking_chat_enabled?: boolean;
+  local_chat_enabled?: boolean; cooking_chat_enabled?: boolean; cooking_source_mode?: "PREBOUND" | "DISABLED";
 };
 type Example = {
   source: "SYNTHETIC"; readOnly: true; title: string; message: string; menu?: string;
@@ -208,7 +208,10 @@ function App() {
       {session.local_chat_enabled === false ? <section><h2>AI 조리 상담</h2>
         <p>현재 이 시연 환경에서는 채팅을 사용할 수 없습니다.</p>
       </section> : <LocalChat csrf={session.csrf} onSessionEnded={endSession} />}
-      <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled} onSessionEnded={endSession} />
+      {session.cooking_source_mode === "DISABLED" ? <section><h2>조리작업</h2>
+        <p>현재 이 시연 환경에서는 조리작업 저장소를 사용할 수 없습니다.</p>
+      </section> : <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled}
+        preboundSourcesOnly={session.cooking_source_mode === "PREBOUND"} onSessionEnded={endSession} />}
       {session.combi_source_mode !== "DISABLED" && <CombiMeal csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
       <CredentialEnrollment csrf={session.csrf} onRegistered={changeCredential} />
       <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}

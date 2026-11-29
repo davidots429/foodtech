@@ -13,7 +13,8 @@ import { TonkatsuBatch } from "./TonkatsuBatch";
 import { TonkatsuInitialContext } from "./TonkatsuInitialContext";
 import { JeyukFeeds } from "./JeyukFeeds";
 
-type Props = { csrf: string; cookingChatEnabled?: boolean; onSessionEnded: (csrf: string) => void };
+type Props = { csrf: string; cookingChatEnabled?: boolean; preboundSourcesOnly?: boolean;
+  onSessionEnded: (csrf: string) => void };
 type ScoreForm = Record<ScoreKey, number | "">;
 type ObservationForm = Record<ScoreKey, string>;
 type Comparison = {
@@ -205,7 +206,7 @@ function scoreLabel(value: number): string {
   return ["", "매우 나쁨", "나쁨", "보통", "좋음", "매우 좋음"][value] ?? "";
 }
 
-export function CookingWorkspace({ csrf, cookingChatEnabled = true, onSessionEnded }: Props) {
+export function CookingWorkspace({ csrf, cookingChatEnabled = true, preboundSourcesOnly = false, onSessionEnded }: Props) {
   const [job, setJob] = useState<CookingJob | null>(null);
   const [current, setCurrent] = useState<CurrentAssessment | null>(null);
   const [processView, setProcessView] = useState<ProcessAssessmentView | null>(null);
@@ -903,12 +904,13 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true, onSessionEnd
               key={`${job.job_id}-${job.tonkatsu_batch_version ?? 0}`} job={job} csrf={csrf} onSaved={() => refresh(job.job_id)} />}
             {job.menu === "JEYUK" && <JeyukFeeds key={job.job_id} job={job} csrf={csrf} onSaved={() => refresh(job.job_id)} />}
             {job.source_binding ? <p className="small">연결된 합성 수집 배치: <code>{job.source_binding.batch_id}</code> · 온도 판정 {temperatureLabels[job.process_temperature_status] ?? job.process_temperature_status}</p>
+              : preboundSourcesOnly ? <p className="small">이 시연 환경에서는 미리 연결된 합성 수집 배치만 자동 공정판정에 사용됩니다. 이 작업에는 연결된 배치가 없습니다.</p>
               : <div className="binding-box"><p className="small">Mock의 <code>synthetic-rest / {job.menu === "JEYUK" ? "mockprofile-110-a-001" : "mockprofile-100-a-001"}</code> 배치를 조리 시작 전에 연결해야 자동 공정판정이 실행됩니다.</p>
                 <div className="field-row"><label className="grow">합성 배치 ID
                   <input maxLength={80} value={batchId} onChange={(event) => setBatchId(event.target.value)} />
                 </label><button type="button" onClick={bindSource} disabled={busy || loadingJob || !["PENDING", "READY"].includes(job.status)}>수집 배치 연결</button></div>
               </div>}
-            {job.menu === "JEYUK" && <div className="binding-box">
+            {job.menu === "JEYUK" && !preboundSourcesOnly && <div className="binding-box">
               <h4>재검증 조합 식별</h4>
               <p className="small">레시피 {job.recipe_version} · 장비 {job.source_binding?.device_id ?? "배치 연결 전"} · 실제 적재량 {job.actual_load_kg}kg을 함께 기록합니다. 배치 ID는 조합 식별값에서 제외합니다.</p>
               <p className="small">상태: {job.validation_context_status === "DECLARED_UNVERIFIED" ? "기록됨 · 검증 전" : "미기록"}
@@ -1029,8 +1031,10 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true, onSessionEnd
             {job.status !== "COMPLETED" && <p className="small">조리 완료 후 제품별 안전 확인을 기록할 수 있습니다.</p>}
             </> : <>
               <h4>제육볶음 배출 표본 확인</h4>
-              <p className="small">자동 혼합물 75°C·60초 판정과 별도로, 최초 검증·재검증에서 육류가 포함된 혼합물의 배출 초기·중간·말기 표본을 확인합니다. 아래 값은 시연용 합성 입력이며 실제 측정 증거가 아닙니다.</p>
+              <p className="small">자동 혼합물 75°C·60초 판정과 별도로, 최초 검증·재검증에서 육류가 포함된 혼합물의 배출 초기·중간·말기 표본을 확인합니다.</p>
               <p className="small">자동 판정: {job.auto_safety_status ?? "NOT_MEASURED"} · 수동 표본: {job.discharge_check_status ?? "NOT_MEASURED"}. 두 판정 모두 통과해야 안전 상태가 통과합니다.</p>
+              {preboundSourcesOnly ? <p className="small">이 환경에서는 배출 표본의 안전 판정을 새로 기록할 수 없습니다. 이미 기록된 결과를 위에서 확인할 수 있습니다.</p> : <>
+              <p className="small">아래 값은 시연용 합성 입력입니다.</p>
               <div className="probe-grid">{(["초기", "중간", "말기"] as const).map((phase, index) =>
                 <div className="probe-card" key={phase}>
                   <label>배출 {phase} 육류 표본 온도(°C)
@@ -1045,6 +1049,7 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true, onSessionEnd
               <button type="button" onClick={checkJeyukDischarge} disabled={busy || job.status !== "COMPLETED" || safetyLocked}>
                 배출 표본 안전 판정 기록</button>
               {job.status !== "COMPLETED" && <p className="small">조리 완료 후 배출 표본을 확인합니다.</p>}
+              </>}
             </>}
           </section>
 

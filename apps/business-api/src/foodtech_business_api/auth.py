@@ -618,6 +618,9 @@ async def me(surface: str, request: Request) -> Response:
     capabilities = {"combi_source_mode": combi_source_mode()} if (
         surface == "customer" and combi_source_mode is not None
     ) else {}
+    cooking_source_mode = getattr(request.app.state, "customer_cooking_source_mode", None)
+    if surface == "customer" and cooking_source_mode is not None:
+        capabilities["cooking_source_mode"] = cooking_source_mode()
     if surface == "customer" and hasattr(request.app.state, "customer_local_chat"):
         capabilities["local_chat_enabled"] = request.app.state.customer_local_chat is not None
         capabilities["cooking_chat_enabled"] = False

@@ -344,6 +344,11 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(description.status_code, 200, description.text)
             self.assertEqual(description.headers["cache-control"], "no-store")
             self.assertEqual(description.json()["combi_source_mode"], "DISABLED")
+            self.assertEqual(description.json()["cooking_source_mode"], "PREBOUND")
+            with patch.dict(os.environ, {core.COOKING_STORE_SETTING: ""}):
+                disabled = await client.get("/api/customer/me")
+                self.assertEqual(disabled.json()["cooking_source_mode"], "DISABLED")
+                self.assertEqual((await client.get("/api/customer/cooking-jobs")).status_code, 503)
             self.assertEqual((await client.post(path, headers=csrf, json=create)).status_code, 503)
             self.assertEqual((await client.post(arbitrary_preparation_path, headers=csrf, json=preparation)).status_code, 503)
             store.assert_not_called()
@@ -360,6 +365,7 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(legacy.status_code, 200, legacy.text)
                     self.assertEqual(legacy.headers["cache-control"], "no-store")
                     self.assertNotIn("combi_source_mode", legacy.json())
+                    self.assertNotIn("cooking_source_mode", legacy.json())
             response = await client.post(path, headers=csrf, json=create)
             self.assertEqual(response.status_code, 201, response.text)
             meal = response.json()["meal"]

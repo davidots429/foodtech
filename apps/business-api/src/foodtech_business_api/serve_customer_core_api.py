@@ -31,14 +31,18 @@ COOKING_OPERATIONS = frozenset({
 })
 
 
+def _cooking_source_mode() -> str:
+    return "PREBOUND" if os.getenv(COOKING_STORE_SETTING) == COOKING_TABLE else "DISABLED"
+
+
 def _combi_source_mode() -> str:
-    if os.getenv(COOKING_STORE_SETTING) == COOKING_TABLE and os.getenv(COMBI_FILE_SETTING) == "true":
+    if _cooking_source_mode() == "PREBOUND" and os.getenv(COMBI_FILE_SETTING) == "true":
         return "FILE_ONLY"
     return "DISABLED"
 
 
 def _cooking_store(request: Request):
-    if os.getenv(COOKING_STORE_SETTING) != COOKING_TABLE:
+    if _cooking_source_mode() == "DISABLED":
         raise HTTPException(503, "배포 환경에는 공유 조리작업 저장소가 필요합니다.")
     operation = request.scope["route"].name
     if operation not in COOKING_OPERATIONS and not (
@@ -55,6 +59,7 @@ business_app = create_app()
 business_app.state.customer_auth_store = get_customer_store
 business_app.state.customer_core_cooking_store = _cooking_store
 business_app.state.customer_combi_source_mode = _combi_source_mode
+business_app.state.customer_cooking_source_mode = _cooking_source_mode
 business_app.state.customer_local_chat = None
 app = CustomerSurface(
     business_app,
