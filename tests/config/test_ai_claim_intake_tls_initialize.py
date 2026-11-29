@@ -14,7 +14,9 @@ from botocore.exceptions import ReadTimeoutError
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "infra" / "scripts"), *sys.path]):
     import ai_claim_intake_tls_initialize as claim
     import credential_registration_tls_initialize as registration
+    import customer_chat_tls_initialize as chat
     import paired_tls_initialize as tool
+    from private_rest_initialize import canonical_hash
 
 
 class PairInitializationCases:
@@ -74,7 +76,7 @@ class PairInitializationCases:
         self.assertFalse(first["recovered_existing"])
         self.assertTrue(second["recovered_existing"])
         self.assertEqual(first["leaf_fingerprints_sha256"], second["leaf_fingerprints_sha256"])
-        self.assertEqual(self.client.put_secret_value.call_count, 2)
+        self.assertEqual(self.client.put_secret_value.call_count, len(self.targets))
         self.assertNotIn("PRIVATE KEY", repr(first))
 
     def test_lost_success_response_is_read_back_without_regeneration(self):
@@ -87,8 +89,8 @@ class PairInitializationCases:
         self.client.put_secret_value.side_effect = lost_response
         result = self.initialize(apply=True)
         self.assertEqual(result["mode"], "verified")
-        self.assertEqual(self.client.put_secret_value.call_count, 2)
-        self.assertEqual(self.client.get_secret_value.call_count, 3)
+        self.assertEqual(self.client.put_secret_value.call_count, len(self.targets))
+        self.assertEqual(self.client.get_secret_value.call_count, len(self.targets) + 1)
 
     def test_retry_before_write_preserves_exact_candidate_and_version(self):
         def temporary_failure(**kwargs):
@@ -99,7 +101,7 @@ class PairInitializationCases:
         self.client.put_secret_value.side_effect = temporary_failure
         self.assertEqual(self.initialize(apply=True)["mode"], "verified")
         outcomes = self.client.put_secret_value.call_args_list
-        self.assertEqual(len(outcomes), 3)
+        self.assertEqual(len(outcomes), len(self.targets) + 1)
         self.assertEqual(outcomes[0].kwargs, outcomes[1].kwargs)
 
     def test_process_restart_with_partial_material_does_not_overwrite(self):
@@ -164,6 +166,55 @@ class RegistrationTlsInitializationTests(PairInitializationCases, unittest.TestC
         self.assertEqual(json.loads(output.getvalue()), {"mode": "inspect", "values_read": False})
         self.assertNotIn("synthetic detail", error.getvalue())
         self.assertEqual(json.loads(error.getvalue())["failure_type"], "ValueError")
+
+
+class CustomerChatTlsInitializationTests(PairInitializationCases, unittest.TestCase):
+    pair = chat.PAIR
+
+    def test_all_four_names_and_keys_are_bound_to_the_reviewed_stack(self):
+        self.assertEqual(self.pair.stack, "FoodtechCustomerChatTls-dev")
+        roles = list(self.plan["stores"])
+        self.assertEqual(roles, ["customer-core", "gateway", "gateway-inference", "inference"])
+        certificate = self.plan["stores"][roles[0]]
+        for replacement in ({"key": certificate["key"]}, {"arn": certificate["arn"]}):
+            stores = {**self.plan["stores"], roles[-1]: {**self.plan["stores"][roles[-1]], **replacement}}
+            with self.assertRaises(ValueError):
+                tool.reviewed_plan({**self.plan, "stores": stores}, self.pair)
+
+    def test_stack_readback_binds_all_four_registered_destinations(self):
+        stack_name = self.pair.stack
+        targets = list(self.targets.values())
+        template = {"Resources": {}}
+        digest = canonical_hash(template)
+        stack = {"StackName": stack_name, "StackStatus": "CREATE_COMPLETE", "EnableTerminationProtection": True,
+                 "StackId": f"arn:aws:cloudformation:{tool.REGION}:{tool.ACCOUNT}:stack/{stack_name}/{uuid4()}",
+                 "Tags": [{"Key": "Project", "Value": "foodtech"}, {"Key": "Environment", "Value": "dev"}],
+                 "Outputs": [{"OutputKey": target.prefix + suffix, "OutputValue": value}
+                             for target in targets for suffix, value in (
+                                 ("TlsBundleArn", target.arn), ("TlsKeyArn", target.key))]}
+        resources = [{"LogicalResourceId": target.prefix + suffix, "PhysicalResourceId": value,
+                      "ResourceType": kind, "ResourceStatus": "CREATE_COMPLETE"} for target in targets
+                     for suffix, value, kind in (
+                         ("TlsBundle", target.arn, "AWS::SecretsManager::Secret"),
+                         ("TlsKey", target.key.rsplit("/", 1)[1], "AWS::KMS::Key"))]
+        self.client.describe_stacks.return_value = {"Stacks": [stack]}
+        self.client.get_template.return_value = {"TemplateBody": template}
+        self.client.describe_stack_resources.return_value = {"StackResources": resources}
+        tool._verify_stack(self.client, stack_name, digest, targets)
+        resources[-1]["PhysicalResourceId"] = resources[1]["PhysicalResourceId"]
+        with self.assertRaisesRegex(ValueError, "ownership differs"):
+            tool._verify_stack(self.client, stack_name, digest, targets)
+
+    def test_partially_initialized_chat_can_be_inspected_without_values(self):
+        for arn in list(self.targets)[:2]:
+            self.versions[arn] = {}
+        result = self.initialize(apply=False)
+        self.assertEqual(result["matching_versions"], 2)
+        self.assertFalse(result["values_read"])
+        with self.assertRaisesRegex(ValueError, "partial TLS registration"):
+            self.initialize(apply=True)
+        self.client.put_secret_value.assert_not_called()
+        self.client.get_secret_value.assert_not_called()
 
 
 if __name__ == "__main__":

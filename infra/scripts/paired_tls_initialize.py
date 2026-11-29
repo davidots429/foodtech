@@ -1,4 +1,4 @@
-"""Shared reviewed-plan initialization for a pair of private TLS stores."""
+"""Shared reviewed-plan initialization for private TLS stores."""
 
 import json
 import re
@@ -23,10 +23,10 @@ RETRYABLE_CODES = {"InternalServiceError", "ServiceUnavailable", "ThrottlingExce
 @dataclass(frozen=True)
 class Pair:
     stack: str
-    stores: tuple[tuple[str, str, str], tuple[str, str, str]]
+    stores: tuple[tuple[str, str, str], ...]
     candidate_prefix: str
-    generate: Callable[[], tuple[dict[str, str], dict[str, str]]]
-    verify: Callable[[dict[str, str], dict[str, str]], dict]
+    generate: Callable[[], tuple[dict[str, str], ...]]
+    verify: Callable[..., dict]
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ def reviewed_plan(document, pair):
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("reviewed template hash required")
     if type(rows) is not dict or set(rows) != {role for role, _, _ in pair.stores}:
-        raise ValueError("both reviewed TLS destinations required")
+        raise ValueError("all reviewed TLS destinations required")
     stores = []
     for role, prefix, name in pair.stores:
         row = rows[role]
@@ -58,7 +58,7 @@ def reviewed_plan(document, pair):
                 or not re.fullmatch(fr"arn:aws:kms:{REGION}:{ACCOUNT}:key/{_KEY_ID}", row["key"])):
             raise ValueError("unexpected TLS storage reference")
         stores.append(Destination(role, prefix, name, row["arn"], row["key"]))
-    if stores[0].key == stores[1].key:
+    if len({store.key for store in stores}) != len(stores):
         raise ValueError("separate storage keys required")
     return stores
 
