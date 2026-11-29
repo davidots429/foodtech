@@ -1,6 +1,7 @@
 """Customer-only private mTLS listener for general local chat."""
 
 import asyncio
+from datetime import datetime, timezone
 from decimal import Decimal
 import hmac
 import os
@@ -15,10 +16,11 @@ from pydantic import Field, model_validator
 
 from .combi_tls import client_leaf_pin, pinned_http_protocol
 from .customer_chat_inference import CustomerChatInferenceTLS, MODEL, PREFIX as INFERENCE_PREFIX
-from .main import ChatMessage, InvokeExecution, RecipeScopeRequest, _service, _trial_limits, registry_conflict
+from .main import ChatMessage, InvokeExecution, RecipeScopeRequest, _trial_limits, registry_conflict
 from .ollama import OllamaClient
 from .policy import Caller, Execution, Feature
-from .registry import RegistryConflict
+from .registry import DynamoRegistry, RegistryConflict
+from .service import GatewayService
 
 CLIENT_URI = "urn:foodtech:service:customer-core-local-chat"
 PEER_STATE = "customer_chat_peer"
@@ -39,7 +41,15 @@ class RunChat(NewChat):
         return self
 
 
-def build_app(pin, *, ollama, service_factory=_service, trial_limits=_trial_limits):
+def _chat_service(_request: Request) -> GatewayService:
+    table = os.getenv("FOODTECH_AI_REGISTRY_TABLE", "")
+    if not table:
+        raise HTTPException(503, "AI registry is not configured", headers=NO_STORE)
+    period = datetime.now(timezone.utc).strftime("%Y-%m")
+    return GatewayService(DynamoRegistry(table, period, local_models={MODEL}, customer_chat_only=True))
+
+
+def build_app(pin, *, ollama, service_factory=_chat_service, trial_limits=_trial_limits):
     app = FastAPI(docs_url=None, openapi_url=None, redoc_url=None, redirect_slashes=False)
     app.add_exception_handler(RegistryConflict, registry_conflict)
 
@@ -81,7 +91,7 @@ def build_app(pin, *, ollama, service_factory=_service, trial_limits=_trial_limi
 
 
 def server_config(*, server_cert, server_key, client_ca, client_certificate, ollama, host, port,
-                  service_factory=_service, trial_limits=_trial_limits):
+                  service_factory=_chat_service, trial_limits=_trial_limits):
     pin = client_leaf_pin(client_certificate, client_uri=CLIENT_URI)
     config = uvicorn.Config(
         build_app(pin, ollama=ollama, service_factory=service_factory, trial_limits=trial_limits),

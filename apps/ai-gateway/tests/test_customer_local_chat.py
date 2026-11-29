@@ -13,7 +13,7 @@ from botocore.exceptions import ReadTimeoutError
 
 from foodtech_ai_gateway.ollama import OllamaResult
 from foodtech_ai_gateway.policy import Model, Tier
-from foodtech_ai_gateway.registry import DynamoRegistry
+from foodtech_ai_gateway.registry import DynamoRegistry, RegistryConflict
 from foodtech_ai_gateway.serve_customer_chat import CLIENT_URI, PEER_STATE, build_app, server_config
 from foodtech_ai_gateway.service import GatewayService
 from combi_tls_fixture import certificates
@@ -52,7 +52,10 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
                 return OllamaResult("합성 답변", 3, 5)
 
         self.ollama = Ollama()
-        self.service = GatewayService(self.registry)
+        self.chat_registry = DynamoRegistry("test-ai", "2026-11", resource=resource, client=self.atomic,
+                                            auth_table="auth-test", local_models={"llama3.1:8b"},
+                                            customer_chat_only=True)
+        self.service = GatewayService(self.chat_registry)
         self.app = build_app(PIN, ollama=self.ollama, service_factory=lambda _: self.service,
                              trial_limits=lambda: (Decimal("0"), 2))
 
@@ -85,6 +88,33 @@ class CustomerChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 1)
             self.assertIsNone(self.registry.execution_status_snapshot(execution_id, "customer-1"))
             self.assertEqual(self.calls, [("llama3.1:8b", MESSAGES)])
+
+    async def test_chat_registry_reads_only_explicit_projection_and_never_fetches_results(self):
+        table = self.chat_registry.table
+        with patch.object(table, "get_item", wraps=table.get_item) as get:
+            async with httpx.AsyncClient(transport=self.transport(PIN), base_url=ORIGIN) as client:
+                created = await client.post(CREATE, json=IDENTITY)
+                execution_id = created.json()["execution_id"]
+                response = await client.post(f"{CREATE}/{execution_id}/invoke",
+                                             json={**IDENTITY, "messages": MESSAGES})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["response_text"], "합성 답변")
+            self.assertTrue(get.call_args_list)
+            keys = set()
+            for call in get.call_args_list:
+                values = call.kwargs
+                names = values["ExpressionAttributeNames"]
+                self.assertEqual(set(values["ProjectionExpression"].split(", ")), set(names))
+                self.assertNotIn("response_text", names.values())
+                key = values["Key"]
+                self.assertIn(key["sk"], {"META", "CHAT#ACTIVE"})
+                keys.add(key["pk"].partition("#")[0])
+            self.assertEqual(keys, {"ACTIVE", "EXEC", "MODEL", "LIMIT"})
+            before = get.call_count
+            with self.assertRaises(RegistryConflict):
+                self.chat_registry.execution_result(execution_id)
+            self.assertEqual(get.call_count, before)
+        self.assertEqual(self.registry.execution_result(execution_id)["response_text"], "합성 답변")
 
     async def test_rejects_unpinned_legacy_changed_epoch_and_other_routes(self):
         for pin in (None, "2" * 64):

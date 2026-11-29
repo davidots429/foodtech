@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+from importlib.resources import files
 import json
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -35,6 +36,8 @@ from foodtech_contracts.combi_history_witness import history_integer
 # The local inference deadline is 90 seconds. Recovery allows time for
 # reservation delivery and settlement before competing for the execution.
 CHAT_RECOVERY_SECONDS = 300
+_CHAT_READ_ATTRIBUTES = json.loads(
+    files("foodtech_contracts").joinpath("customer_chat_registry_read.json").read_text(encoding="utf-8"))
 
 
 def _key(kind: str, identifier: str) -> dict[str, str]:
@@ -86,7 +89,7 @@ class ExternalDispatchRejected(RegistryConflict):
 class DynamoRegistry:
     def __init__(self, table_name: str, period: str, *, resource: Any = None,
                  client: Any = None, local_models: set[str] | None = None, auth_table: str | None = None,
-                 claim_worker: bool = False):
+                 claim_worker: bool = False, customer_chat_only: bool = False):
         if not table_name or len(period) != 7 or period[4] != "-" or not period[:4].isdigit() or \
                 not period[5:].isdigit() or not 1 <= int(period[5:]) <= 12:
             raise ValueError("table name and YYYY-MM budget period are required")
@@ -102,6 +105,7 @@ class DynamoRegistry:
         self.serializer = TypeSerializer()
         self.local_models = local_models or set()
         self._claim_worker = claim_worker
+        self._customer_chat_only = customer_chat_only
         self._request_versions: ContextVar[dict[str, int] | None] = ContextVar(
             "ai_registry_read_versions", default=None)
 
@@ -118,10 +122,23 @@ class DynamoRegistry:
 
     def _get(self, kind: str, identifier: str) -> dict[str, Any] | None:
         key = _key(kind, identifier)
-        item = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
+        if self._customer_chat_only:
+            scope = ("TENANT_LIMIT" if "#TENANT#" in identifier else "SHARED_LIMIT") if kind == "LIMIT" else kind
+            if scope not in {"EXEC", "MODEL", "TENANT_LIMIT", "SHARED_LIMIT"}:
+                raise RegistryConflict("record is outside the customer chat registry scope")
+            item = self._chat_get_item(key, scope)
+            if kind == "EXEC" and item and item.get("chat_auth_epoch") is None:
+                return None
+        else:
+            item = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
         if item:
             self._read_versions[key["pk"]] = int(item["version"])
         return item
+
+    def _chat_get_item(self, key: dict[str, str], scope: str) -> dict[str, Any] | None:
+        names = {f"#a{index}": attribute for index, attribute in enumerate(_CHAT_READ_ATTRIBUTES[scope])}
+        return self.table.get_item(Key=key, ConsistentRead=True, ProjectionExpression=", ".join(names),
+                                   ExpressionAttributeNames=names).get("Item")
 
     def snapshot_versions(self) -> dict[str, int]:
         return dict(self._read_versions)
@@ -434,6 +451,8 @@ class DynamoRegistry:
         return item["state"] if item else None
 
     def execution_result(self, execution_id: str) -> dict[str, Any] | None:
+        if self._customer_chat_only:
+            raise RegistryConflict("result reads are unavailable to the customer chat listener")
         item = self.table.get_item(
             Key={"pk": _key("EXEC", execution_id)["pk"], "sk": "RESULT"},
             ConsistentRead=True,
@@ -607,8 +626,7 @@ class DynamoRegistry:
     def _recover_customer_chat(self, tenant_id: str, current_epoch: int, guards: list[dict], *,
                                exact_execution: str | None = None) -> bool:
         pointer_key = _chat_marker(tenant_id)
-        pointer = self.table.get_item(Key=pointer_key, ConsistentRead=True,
-            ProjectionExpression="pk, sk, chat_execution_id, chat_auth_epoch, chat_recover_after").get("Item")
+        pointer = self._chat_get_item(pointer_key, "ACTIVE")
         if pointer is None:
             # The paired markers are introduced together. Exact recovery
             # cannot prove ownership or expiration for a pre-pair reservation.
@@ -628,10 +646,13 @@ class DynamoRegistry:
         if recover_after > now:
             return False
         execution_key = _key("EXEC", execution_id)
-        row = self.table.get_item(Key=execution_key, ConsistentRead=True,
-            ProjectionExpression=("pk, sk, #s, #v, reserved_provider, tenant_id, chat_auth_epoch, feature, "
-                                  "model_id, estimated_cost_usd, credential_id, external_dispatch_protocol"),
-            ExpressionAttributeNames={"#s": "state", "#v": "version"}).get("Item")
+        if self._customer_chat_only:
+            row = self._chat_get_item(execution_key, "EXEC")
+        else:
+            row = self.table.get_item(Key=execution_key, ConsistentRead=True,
+                ProjectionExpression=("pk, sk, #s, #v, reserved_provider, tenant_id, chat_auth_epoch, feature, "
+                                      "model_id, estimated_cost_usd, credential_id, external_dispatch_protocol"),
+                ExpressionAttributeNames={"#s": "state", "#v": "version"}).get("Item")
         if (not row or (row.get("pk"), row.get("sk")) != (execution_key["pk"], execution_key["sk"])
                 or row.get("state") != "RESERVED" or row.get("reserved_provider") != "ollama"
                 or row.get("tenant_id") != tenant_id

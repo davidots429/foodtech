@@ -4,6 +4,8 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as discovery from "aws-cdk-lib/aws-servicediscovery";
 import { Construct } from "constructs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   customerChatClientFields, customerChatGatewayLabel, customerChatGatewayLogGroup, customerChatGatewayOrigin,
   customerChatGatewayPort, customerChatInferenceOrigin, customerChatServerFields, customerChatTlsInjection,
@@ -98,7 +100,21 @@ export class CustomerChatRuntimeStack extends Stack {
     const registryActions = (actions: string[], keys: string[],
       operation: "read" | "mutation" | "condition-check") =>
       allow(taskRole, actions, table(registryName), customerCoreKeyConditions(keys, regionScope, operation));
-    registryActions(["dynamodb:GetItem"], [run, active, model, ...allLimits], "read");
+    const readAttributes = JSON.parse(readFileSync(
+      join(__dirname, "../../../packages/contracts/src/foodtech_contracts/customer_chat_registry_read.json"), "utf8",
+    )) as Record<"EXEC" | "ACTIVE" | "MODEL" | "TENANT_LIMIT" | "SHARED_LIMIT", string[]>;
+    const projectedRead = (keys: string[], attributes: string[]) =>
+      allow(taskRole, ["dynamodb:GetItem"], table(registryName), {
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
+        "ForAllValues:StringEquals": { "dynamodb:Attributes": attributes },
+        Null: { "dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false" },
+        StringEquals: { ...regionScope, "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
+      });
+    projectedRead([run], readAttributes.EXEC);
+    projectedRead([active], readAttributes.ACTIVE);
+    projectedRead([model], readAttributes.MODEL);
+    projectedRead([tenantLimit], readAttributes.TENANT_LIMIT);
+    projectedRead(allLimits.slice(1), readAttributes.SHARED_LIMIT);
     registryActions(["dynamodb:PutItem"], [run, active, tenantLimit], "mutation");
     registryActions(["dynamodb:UpdateItem"], [run, ...allLimits], "mutation");
     registryActions(["dynamodb:DeleteItem"], [active], "mutation");
