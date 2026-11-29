@@ -169,8 +169,140 @@ def verify_network(template, baseline, proxy, account):
     assert instructions["FromPort"] == instructions["ToPort"] == {"Ref": "CustomerCoreApiPort"}
 
 
+def verify_registration_runtime(template, baseline, account):
+    resources, previous = template["Resources"], baseline["Resources"]
+    assert resources.keys() == previous.keys()
+    task = resources["CoreTask"]["Properties"]
+    original = previous["CoreTask"]["Properties"]
+    assert task["Volumes"] == [{"Name": "tls"}]
+    assert {k: v for k, v in task.items() if k not in {"Volumes", "ContainerDefinitions"}} == {
+        k: v for k, v in original.items() if k != "ContainerDefinitions"
+    }
+    container, = task["ContainerDefinitions"]
+    old_container, = original["ContainerDefinitions"]
+    assert container["MountPoints"] == [
+        {"SourceVolume": "tls", "ContainerPath": "/run/foodtech-tls", "ReadOnly": False},
+    ]
+    assert container["Environment"] == old_container["Environment"] + [
+        {"Name": "FOODTECH_PRIVATE_REGISTRATION_ENABLED", "Value": "true"},
+    ]
+    assert {k: v for k, v in container.items() if k not in {"Secrets", "MountPoints", "Environment"}} == {
+        k: v for k, v in old_container.items() if k != "Environment"
+    }
+    secret = {"Ref": "CustomerCoreRegistrationTlsMaterialArn"}
+    version = {"Ref": "CustomerCoreRegistrationTlsVersionId"}
+    key = {"Ref": "CustomerCoreRegistrationTlsKeyArn"}
+    fields = {
+        "FOODTECH_REGISTRATION_PINNED_SERVER_CERT_PEM": "server_cert_pem",
+        "FOODTECH_REGISTRATION_CORE_CLIENT_CERT_PEM": "client_cert_pem",
+        "FOODTECH_REGISTRATION_CORE_CLIENT_KEY_PEM": "client_key_pem",
+    }
+    assert container["Secrets"] == [
+        {"Name": name, "ValueFrom": {"Fn::Join": ["", [secret, f":{field}::", version]]}}
+        for name, field in fields.items()
+    ]
+    policy_id, = [name for name in resources if name.startswith("ExecutionRoleDefaultPolicy")]
+    execution = resources[policy_id]["Properties"]["PolicyDocument"]["Statement"]
+    old_execution = previous[policy_id]["Properties"]["PolicyDocument"]["Statement"]
+    assert execution[:-2] == old_execution
+    assert execution[-2:] == [
+        {"Action": "secretsmanager:GetSecretValue", "Effect": "Allow", "Resource": secret, "Condition": {
+            "StringEquals": {"aws:RequestedRegion": REGION, "secretsmanager:VersionId": version},
+        }},
+        {"Action": "kms:Decrypt", "Effect": "Allow", "Resource": key, "Condition": {
+            "StringEquals": {
+                "aws:RequestedRegion": REGION, "kms:ViaService": f"secretsmanager.{REGION}.amazonaws.com",
+                "kms:EncryptionContext:SecretARN": secret, "kms:EncryptionContext:SecretVersionId": version,
+            },
+        }},
+    ]
+    assert {k for k in resources if resources[k] != previous[k]} == {"CoreTask", policy_id}
+    pattern = template["Parameters"][secret["Ref"]]["AllowedPattern"]
+    prefix = f"arn:aws:secretsmanager:{REGION}:{account}:secret:foodtech/"
+    assert re.fullmatch(pattern, prefix + "customer-core-registration-dev/tls-aB01xy")
+    assert not re.fullmatch(pattern, prefix + "credential-registration-dev/tls-aB01xy")
+    after = template["Rules"]["CoreRuntimeInputs"]["Assertions"]
+    before = baseline["Rules"]["CoreRuntimeInputs"]["Assertions"]
+    assert after[:-1] == before
+    assert after[-1]["Assert"] == {"Fn::Not": [{"Fn::Equals": [{"Ref": "AuthRefreshKeyArn"}, key]}]}
+
+
+def verify_registration_network(template, baseline, account):
+    resources, previous = template["Resources"], baseline["Resources"]
+    assert previous.keys() <= resources.keys()
+    extra = [resources[key] for key in resources.keys() - previous.keys()]
+    assert Counter(r["Type"] for r in extra) == {
+        "AWS::EC2::SecurityGroup": 1, "AWS::EC2::SecurityGroupIngress": 2, "AWS::EC2::SecurityGroupEgress": 4,
+    }
+    registration = template["Outputs"]["CredentialRegistrationSecurityGroupId"]["Value"]
+    core = template["Outputs"]["CustomerCoreApiSecurityGroupId"]["Value"]
+    endpoints = template["Outputs"]["EndpointSecurityGroupId"]["Value"]
+    assert "SecurityGroupIngress" not in resources["CredentialRegistration"]["Properties"]
+    ingress = [r["Properties"] for r in extra if r["Type"] == "AWS::EC2::SecurityGroupIngress"]
+    assert {(str(r["SourceSecurityGroupId"]), str(r["GroupId"]), r["FromPort"]) for r in ingress} == {
+        (str(core), str(registration), 8444), (str(registration), str(endpoints), 443),
+    }
+    egress = [r["Properties"] for r in extra if r["Type"] == "AWS::EC2::SecurityGroupEgress"]
+    assert all(r["IpProtocol"] == "tcp" and r["FromPort"] == r["ToPort"] for r in ingress + egress)
+    assert all("CidrIp" not in r and "CidrIpv6" not in r for r in ingress + egress)
+    assert {(str(r["GroupId"]), str(r.get("DestinationSecurityGroupId")), r["FromPort"])
+            for r in egress if "DestinationSecurityGroupId" in r} == {
+        (str(core), str(registration), 8444), (str(registration), str(endpoints), 443),
+    }
+    assert {r["DestinationPrefixListId"]["Ref"] for r in egress if "DestinationPrefixListId" in r} == {
+        "S3PrefixListId", "DynamoDbPrefixListId",
+    }
+    assert all(r["GroupId"] == registration and r["FromPort"] == 443 for r in egress if "DestinationPrefixListId" in r)
+    changed = {key: (item["Properties"], resources[key]["Properties"])
+               for key, item in previous.items() if item != resources[key]}
+    assert len(changed) == 6
+    for before, after in changed.values():
+        assert {k: v for k, v in before.items() if k != "PolicyDocument"} == {
+            k: v for k, v in after.items() if k != "PolicyDocument"
+        }
+
+    def statements(service):
+        properties, = [p for key, p in changed.items() if key.startswith(service)]
+        return [p["PolicyDocument"]["Statement"] for p in properties]
+
+    for service, index, suffixes in [
+        ("VpcEcrApi", 1, [f"arn:aws:ecr:{REGION}:{account}:repository/foodtech/credential-registration"]),
+        ("VpcEcrDocker", 0, [f"arn:aws:ecr:{REGION}:{account}:repository/foodtech/credential-registration"]),
+        ("VpcLogs", 0, [f"arn:aws:logs:{REGION}:{account}:log-group:/foodtech/dev/credential-registration"
+                         ":log-stream:app/registration/*"]),
+        ("VpcSecrets", 0, [{"Ref": "RegistrationTlsMaterialArn"}, {"Ref": "CustomerCoreRegistrationTlsMaterialArn"}]),
+    ]:
+        before, after = statements(service)
+        assert after == [item if i != index else {**item, "Resource": item["Resource"] + suffixes}
+                         for i, item in enumerate(before)]
+    before, after = statements("VpcKms")
+    assert after[:-4] == before
+    assert [(item["Action"], item["Resource"]) for item in after[-4:]] == [
+        ("kms:GenerateDataKey", {"Ref": "CredentialVaultKeyArn"}),
+        ("kms:GetPublicKey", {"Ref": "CredentialTransferKeyArn"}),
+        ("kms:Decrypt", {"Ref": "CredentialTransferKeyArn"}),
+        ("kms:GenerateMac", {"Ref": "CredentialPseudonymKeyArn"}),
+    ]
+    before, dynamo = statements("VpcClaimTables")
+    write, = [item for item in dynamo if item not in before]
+    role = {"aws:PrincipalAccount": account, "aws:PrincipalArn": {"Ref": "CredentialRegistrationTaskRoleArn"}}
+    assert [item for item in dynamo if item != write] == before
+    assert write["Action"] == "dynamodb:PutItem"
+    assert write["Resource"] == f"arn:aws:dynamodb:{REGION}:{account}:table/foodtech-ai-credential-vault-dev"
+    assert write["Condition"] == {
+        "StringEquals": {**role, "dynamodb:EnclosingOperation": "TransactWriteItems"},
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["CREDENTIAL#????????-????-????-????-????????????"]},
+        "Null": {"dynamodb:LeadingKeys": "false"},
+    }
+    conditions = [item["Condition"]["StringEquals"] for item in after[-4:]]
+    assert conditions == [
+        {**role, "kms:EncryptionContext:purpose": "EXTERNAL_AI_CREDENTIAL", "kms:EncryptionContext:environment": "dev"},
+        role, {**role, "kms:EncryptionAlgorithm": "RSAES_OAEP_SHA_256"}, role,
+    ]
+
+
 if __name__ == "__main__":
-    synth, baseline, account = sys.argv[1:]
+    synth, baseline, account, *registration = sys.argv[1:]
 
     def read(directory, stack):
         return json.loads((Path(directory) / f"Foodtech{stack}-dev.template.json").read_text())
@@ -178,3 +310,9 @@ if __name__ == "__main__":
     verify_runtime(read(synth, "CustomerCoreRuntime"), account)
     verify_network(read(synth, "AiClaimPrivateFoundation"), read(baseline, "AiClaimPrivateFoundation"),
                    read(synth, "CustomerWebRuntime"), account)
+    if registration:
+        registration_synth, = registration
+        verify_registration_runtime(read(registration_synth, "CustomerCoreRuntime"),
+                                    read(synth, "CustomerCoreRuntime"), account)
+        verify_registration_network(read(registration_synth, "AiClaimPrivateFoundation"),
+                                    read(synth, "AiClaimPrivateFoundation"), account)

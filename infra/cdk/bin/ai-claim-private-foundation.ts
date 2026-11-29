@@ -9,6 +9,8 @@ import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-w
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
   customerCoreTierTable } from "./customer-core-runtime.js";
+import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository,
+  credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
 export class AiClaimPrivateFoundationStack extends Stack {
   override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
@@ -26,6 +28,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const coreEnabled = this.node.tryGetContext("includeCustomerCoreApi") === "true";
     if (coreEnabled && (!cognitoAccess || !includeCustomerProxy)) {
       throw new Error("Customer Core requires the Cognito route and dedicated customer proxy");
+    }
+    const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    if (registrationEnabled && !coreEnabled) {
+      throw new Error("Private credential registration requires the Customer Core foundation lane");
     }
     const workerEgress = this.node.tryGetContext("includeAiClaimWorkerEgress") === "true";
     const workerAwsOnly = this.node.tryGetContext("includeAiClaimWorkerAwsOnly") === "true";
@@ -49,6 +55,14 @@ export class AiClaimPrivateFoundationStack extends Stack {
       "Reviewed complete Secrets Manager TLS ARN for this peer");
     const intakeTls = tls("IntakeTlsMaterialArn", claimIntakeTlsName);
     const businessTls = tls("BusinessTlsMaterialArn", claimBusinessTlsName);
+    const registration = registrationEnabled ? {
+      serverTls: tls("RegistrationTlsMaterialArn", credentialRegistrationTlsName),
+      coreTls: tls("CustomerCoreRegistrationTlsMaterialArn", customerCoreRegistrationTlsName),
+      role: parameter("CredentialRegistrationTaskRoleArn", `^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_-]{1,64}$`,
+        "Existing registration task role from the reviewed Credential Vault stack"),
+      transferKey: key("CredentialTransferKeyArn"),
+      pseudonymKey: key("CredentialPseudonymKeyArn"),
+    } : undefined;
     new CfnRule(this, "DistinctNetworkInputs", { assertions: [
       { assert: Fn.conditionNot(Fn.conditionEquals(s3Prefix, dynamoPrefix)),
         assertDescription: "Use the separate AWS-managed S3 and DynamoDB prefix lists" },
@@ -60,6 +74,15 @@ export class AiClaimPrivateFoundationStack extends Stack {
         assert: Fn.conditionNot(Fn.conditionEquals(refreshKey, other)),
         assertDescription: "Customer refresh key must differ from Claim and Vault keys",
       })) : []),
+      ...(registration ? [
+        ...[envelope, pseudonym, vault, refreshKey!].flatMap(other =>
+          [registration.transferKey, registration.pseudonymKey].map(registrationKey => ({
+            assert: Fn.conditionNot(Fn.conditionEquals(registrationKey, other)),
+            assertDescription: "Credential transfer and pseudonym keys must differ from existing operational keys",
+          }))),
+        { assert: Fn.conditionNot(Fn.conditionEquals(registration.transferKey, registration.pseudonymKey)),
+          assertDescription: "Credential transfer and pseudonym keys must differ" },
+      ] : []),
     ] });
     const isolated: ec2.SubnetConfiguration = { name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 };
     const vpc = new ec2.Vpc(this, "Vpc", {
@@ -120,6 +143,14 @@ export class AiClaimPrivateFoundationStack extends Stack {
       core.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
       core.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Cognito public HTTPS via the reviewed NAT route");
       new CfnOutput(this, "CustomerCoreApiSecurityGroupId", { value: core.securityGroupId });
+      if (registration) {
+        const service = group("CredentialRegistration", "Isolated private credential registration listener");
+        connectEndpoints(service);
+        service.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+        core.addEgressRule(service, ec2.Port.tcp(credentialRegistrationPort), "Private credential registration mTLS");
+        service.addIngressRule(core, ec2.Port.tcp(credentialRegistrationPort), "Only Customer Core over mTLS");
+        new CfnOutput(this, "CredentialRegistrationSecurityGroupId", { value: service.securityGroupId });
+      }
     }
 
     if (workerEgress || workerAwsOnly) {
@@ -139,6 +170,12 @@ export class AiClaimPrivateFoundationStack extends Stack {
       principals: [new iam.AnyPrincipal()], actions, resources,
       conditions: { StringEquals: { "aws:PrincipalAccount": account } },
     });
+    const allowRegistration = (actions: string[], resources: string[], conditions: Record<string, object> = {}) =>
+      new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions, resources,
+        conditions: { ...conditions, StringEquals: { ...conditions.StringEquals,
+          "aws:PrincipalAccount": account, "aws:PrincipalArn": registration!.role } },
+      });
     const endpoint = (name: string, service: ec2.InterfaceVpcEndpointService, policy: iam.PolicyStatement[]) => {
       const result = vpc.addInterfaceEndpoint(name, {
         service, open: false, privateDnsEnabled: true, securityGroups: [endpoints], subnets: privateSubnet,
@@ -147,6 +184,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     };
     const names = ["foodtech/ai-gateway", "foodtech/business-api"];
     if (includeCustomerProxy) names.push(customerWebRepositoryName);
+    if (registration) names.push(credentialRegistrationRepository);
     const repositories = names.map(name => `arn:aws:ecr:${region}:${account}:repository/${name}`);
     const pull = allow(["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"], repositories);
     endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [allow(["ecr:GetAuthorizationToken"], ["*"]), pull]);
@@ -162,11 +200,16 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (coreEnabled) {
       streams.push(`arn:aws:logs:${region}:${account}:log-group:${customerCoreLogGroup}:log-stream:app/core/*`);
     }
+    if (registration) {
+      streams.push(`arn:aws:logs:${region}:${account}:log-group:${credentialRegistrationLogGroup}:log-stream:app/registration/*`);
+    }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
     ]);
     endpoint("Secrets", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER, [
-      allow(["secretsmanager:GetSecretValue"], [intakeTls, businessTls]),
+      allow(["secretsmanager:GetSecretValue"], [
+        intakeTls, businessTls, ...(registration ? [registration.serverTls, registration.coreTls] : []),
+      ]),
     ]);
     endpoint("Kms", ec2.InterfaceVpcEndpointAwsService.KMS, [
       allow(["kms:GenerateMac"], [pseudonym]),
@@ -177,6 +220,17 @@ export class AiClaimPrivateFoundationStack extends Stack {
         resources: [refreshKey],
         conditions: customerCoreRefreshConditions({ "aws:PrincipalAccount": account }),
       })] : []),
+      ...(registration ? [
+        allowRegistration(["kms:GenerateDataKey"], [vault], {
+          StringEquals: { "kms:EncryptionContext:purpose": "EXTERNAL_AI_CREDENTIAL",
+            "kms:EncryptionContext:environment": stage },
+        }),
+        allowRegistration(["kms:GetPublicKey"], [registration.transferKey]),
+        allowRegistration(["kms:Decrypt"], [registration.transferKey], {
+          StringEquals: { "kms:EncryptionAlgorithm": "RSAES_OAEP_SHA_256" },
+        }),
+        allowRegistration(["kms:GenerateMac"], [registration.pseudonymKey]),
+      ] : []),
     ]);
     endpoint("Sqs", ec2.InterfaceVpcEndpointAwsService.SQS, [
       allow(["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage"],
@@ -199,6 +253,13 @@ export class AiClaimPrivateFoundationStack extends Stack {
       ["auth-sessions", "ai-execution-registry", "ai-claims"].map(table),
     ));
     dynamo.addToPolicy(allow(["dynamodb:GetItem"], [table("ai-credential-vault")]));
+    if (registration) {
+      dynamo.addToPolicy(allowRegistration(["dynamodb:PutItem"], [table("ai-credential-vault")], {
+        StringEquals: { "dynamodb:EnclosingOperation": "TransactWriteItems" },
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["CREDENTIAL#????????-????-????-????-????????????"] },
+        Null: { "dynamodb:LeadingKeys": "false" },
+      }));
+    }
     dynamo.addToPolicy(allow(["dynamodb:Query"], [`${table("ai-claims")}/index/claim-expiry`]));
     if (coreEnabled) {
       dynamo.addToPolicy(new iam.PolicyStatement({
