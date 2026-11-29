@@ -2,6 +2,7 @@ import { CfnOutput, CfnParameter, CfnRule, Fn, Stack, StackProps, Token } from "
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as elb from "aws-cdk-lib/aws-elasticloadbalancingv2";
 import { Construct } from "constructs";
+import { addClaimRoutedSubnet, claimInternetGateway } from "./ai-claim-public-routing.js";
 
 const proxyPort = 8080;
 
@@ -16,35 +17,17 @@ export function addCustomerIngressSubnets(stack: Stack, vpc: ec2.Vpc): void {
     assertDescription: "ALB subnets must be in two different availability zones",
   }] });
 
-  let gatewayId = vpc.internetGatewayId;
-  let attachment: ec2.CfnVPCGatewayAttachment | undefined;
-  if (gatewayId) {
-    attachment = vpc.node.children.find((resource): resource is ec2.CfnVPCGatewayAttachment =>
-      resource instanceof ec2.CfnVPCGatewayAttachment);
-    if (!attachment) throw new Error("Existing edge internet gateway must be attached to the VPC");
-  } else {
-    const gateway = new ec2.CfnInternetGateway(stack, "CustomerEdgeGateway");
-    gatewayId = gateway.ref;
-    attachment = new ec2.CfnVPCGatewayAttachment(stack, "CustomerEdgeGatewayAttachment", {
-      vpcId: vpc.vpcId, internetGatewayId: gatewayId,
-    });
-  }
-  // These ranges are outside the isolated, NAT and Business subnet allocations.
+  const gateway = claimInternetGateway(stack, vpc);
+  // These ranges are outside the isolated, NAT, Business and Worker subnet allocations.
   for (const [edge, zone, cidrBlock] of [
     ["Primary", firstZone, "10.45.0.128/27"],
     ["Secondary", secondZone, "10.45.0.160/27"],
   ]) {
-    const subnet = new ec2.CfnSubnet(stack, `CustomerEdge${edge}Subnet`, {
-      vpcId: vpc.vpcId, availabilityZone: zone, cidrBlock, mapPublicIpOnLaunch: false,
-    });
-    const routes = new ec2.CfnRouteTable(stack, `CustomerEdge${edge}Routes`, { vpcId: vpc.vpcId });
-    new ec2.CfnSubnetRouteTableAssociation(stack, `CustomerEdge${edge}RouteAssociation`, {
-      subnetId: subnet.ref, routeTableId: routes.ref,
-    });
+    const { subnet, routes } = addClaimRoutedSubnet(stack, vpc, `CustomerEdge${edge}`, cidrBlock, zone);
     const route = new ec2.CfnRoute(stack, `CustomerEdge${edge}InternetRoute`, {
-      routeTableId: routes.ref, destinationCidrBlock: "0.0.0.0/0", gatewayId,
+      routeTableId: routes.ref, destinationCidrBlock: "0.0.0.0/0", gatewayId: gateway.id,
     });
-    route.addResourceDependency(attachment);
+    route.addResourceDependency(gateway.attachment);
     new CfnOutput(stack, `CustomerEdge${edge}SubnetId`, { value: subnet.ref });
   }
 }
