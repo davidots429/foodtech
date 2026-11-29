@@ -7,7 +7,9 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 
-from .combi_recommendation import CombiBaseline, SCHEMA_VERSION as COMBI_SCHEMA_VERSION, proposal as combi_proposal
+from .combi_recommendation import (
+    CombiBaseline, SCHEMA_VERSION as COMBI_SCHEMA_VERSION, fields as combi_fields, proposal as combi_proposal,
+)
 from .recommendation_guard import Evidence, JeyukProposal, TonkatsuProposal, jeyuk, tonkatsu
 
 SCHEMA_VERSION = "synthetic-recommendation-output-v1"
@@ -38,6 +40,24 @@ def recommendation_schema(fields: dict) -> dict:
 def fixed_recommendation_schema(feature: str) -> dict:
     """Return the exact wire schema for a fixed-schema recommendation feature."""
     return recommendation_schema(_FIXED_FIELDS[feature])
+
+
+def combi_recommendation_schema(menu: str, *, rack_count: int, pan_count: int, humidity_available: bool) -> dict:
+    """Return the wire schema for a supported synthetic oven layout."""
+    if (menu not in ("RICE", "MACKEREL") or type(humidity_available) is not bool
+            or (menu == "RICE" and not humidity_available)):
+        raise ValueError("unsupported combi menu or humidity mode")
+    fields = combi_fields(menu)
+    positions = fields["pan_positions"]
+    layout = positions["items"]["properties"]
+    if (type(rack_count) is not int or not 1 <= rack_count <= layout["rack"]["maximum"]
+            or type(pan_count) is not int or not 1 <= pan_count <= rack_count * layout["shelf"]["maximum"]):
+        raise ValueError("unsupported combi rack or pan count")
+    positions["minItems"] = positions["maxItems"] = pan_count
+    layout["rack"]["maximum"] = rack_count
+    if menu == "MACKEREL" and not humidity_available:
+        fields["transition_duration_seconds"]["minimum"] = 180
+    return recommendation_schema(fields)
 
 
 @dataclass(frozen=True)

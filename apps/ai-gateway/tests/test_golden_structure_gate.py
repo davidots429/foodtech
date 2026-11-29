@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 import io
 import json
@@ -6,8 +7,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from foodtech_ai_gateway.recommendation_generation import generate_candidate
 from foodtech_contracts.golden_structure_gate import GoldenInputError, evaluate, main
-from foodtech_contracts.recommendation_output import MAX_OUTPUT_BYTES, SCHEMA_VERSION
+from foodtech_contracts.recommendation_guard import Evidence
+from foodtech_contracts.recommendation_output import COMBI_SCHEMA_VERSION, MAX_OUTPUT_BYTES, SCHEMA_VERSION
+from test_combi_recommendation import baseline, proposed
 
 
 _TONKATSU = '{"temperature_c":170.25,"duration_seconds":300}'
@@ -35,6 +39,27 @@ def _inputs(feature="TONKATSU", **changes):
         "dataset_sha256": sha256(dataset).hexdigest(),
         "model_artifact_sha256": "d" * 64,
         "responses": {case: candidate for case in manifest["cases"]},
+    }
+    return dataset, captures
+
+
+def _combi_inputs():
+    layouts = {
+        "rice": ("RICE", False, True, 1, 1),
+        "mackerel-humid": ("MACKEREL", False, True, 1, 1),
+        "mackerel-dry": ("MACKEREL", True, False, 2, 2),
+    }
+    cases = {
+        case_id: {"input_sha256": "b" * 64, "menu": menu, "humidity_available": humid,
+                  "rack_count": racks, "pan_count": pans}
+        for case_id, (menu, _, humid, racks, pans) in layouts.items()
+    }
+    dataset, captures = _inputs("COMBI", schema_version=COMBI_SCHEMA_VERSION, cases=cases)
+    captures["responses"] = {
+        case_id: json.dumps(proposed(menu, large, **(
+            {"transition_duration_seconds": 30 if humid else 180} if menu == "MACKEREL" else {}
+        )))
+        for case_id, (menu, large, humid, _, _) in layouts.items()
     }
     return dataset, captures
 
@@ -153,6 +178,67 @@ class GoldenStructureGateTests(unittest.TestCase):
                 else:
                     self.assertEqual(json.loads(output.getvalue())["structure_passed"], expected_code == 0)
                     self.assertEqual(errors.getvalue(), "")
+
+
+class CombiGoldenStructureGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_digest_binds_exact_case_schemas_sent_by_runtime(self):
+        dataset, captures = _combi_inputs()
+        report = evaluate(dataset, _json(captures))
+        self.assertTrue(report["structure_passed"])
+        self.assertEqual(report["schema_valid_count"], 3)
+
+        def digest(value):
+            return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        schema_hashes = {}
+        for case_id, layout in json.loads(dataset)["cases"].items():
+            sent = []
+
+            async def invoke(_messages, schema):
+                sent.append(schema)
+                return captures["responses"][case_id]
+
+            source = replace(baseline(layout["menu"], layout["rack_count"] == 2),
+                             humidity_available=layout["humidity_available"])
+            await generate_candidate(invoke, evidence=Evidence("COMPLETE", "PASSED", True, False),
+                                     baseline=source, context={})
+            self.assertEqual(len(sent), 1)
+            schema_hashes[case_id] = digest(sent[0])
+        self.assertEqual(len(set(schema_hashes.values())), 3)
+        self.assertEqual(report["schema_sha256"], digest(schema_hashes))
+        self.assertNotIn("mackerel-dry", str(report))
+
+    def test_case_schema_checks_menu_layout_humidity_and_exact_numeric_bounds(self):
+        dataset, captures = _combi_inputs()
+        cases = (
+            ("rice", json.dumps(proposed("MACKEREL"))),
+            ("rice", captures["responses"]["rice"].replace("1.2", "1.14999999999999999")),
+            ("rice", json.dumps(proposed(pan_positions=[{"rack": 2, "shelf": 1}]))),
+            ("mackerel-dry", json.dumps(proposed("MACKEREL"))),
+            ("mackerel-dry", json.dumps(proposed("MACKEREL", True, transition_duration_seconds=179))),
+            ("mackerel-dry", json.dumps(proposed("MACKEREL", True, pan_positions=[{"rack": 1, "shelf": 1}] * 2))),
+        )
+        for case_id, raw in cases:
+            with self.subTest(case_id=case_id, raw=raw):
+                responses = captures | {"responses": captures["responses"] | {case_id: raw}}
+                report = evaluate(dataset, _json(responses))
+                self.assertFalse(report["structure_passed"])
+                self.assertEqual((report["schema_invalid_count"], report["schema_valid_count"]), (1, 2))
+        responses = captures | {"responses": captures["responses"] | {
+            "rice": captures["responses"]["rice"].replace("1.2", "1.15")}}
+        self.assertTrue(evaluate(dataset, _json(responses))["structure_passed"])
+
+    def test_invalid_combi_case_manifest_fails_before_returning_a_result(self):
+        dataset, captures = _combi_inputs()
+        manifest = json.loads(dataset)
+        for changes in ({"menu": []}, {"humidity_available": False}, {"humidity_available": 1},
+                        {"rack_count": True}, {"rack_count": 3}, {"pan_count": 11}, {"pan_count": 0},
+                        {"pan_count": 1.0}, {"input_sha256": "incomplete"}, {"unexpected": "field"}):
+            with self.subTest(changes=changes):
+                cases = manifest["cases"] | {"rice": manifest["cases"]["rice"] | changes}
+                new_dataset = _json(manifest | {"cases": cases})
+                with self.assertRaises(GoldenInputError):
+                    evaluate(new_dataset, _json(captures | {"dataset_sha256": sha256(new_dataset).hexdigest()}))
 
 
 if __name__ == "__main__":

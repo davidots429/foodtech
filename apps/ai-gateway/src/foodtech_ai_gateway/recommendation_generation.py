@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from foodtech_contracts.combi_recommendation import CombiBaseline, fields as combi_fields
 from foodtech_contracts.recommendation_guard import Evidence
 from foodtech_contracts.recommendation_output import (
-    JeyukBaseline, TonkatsuBaseline, fixed_recommendation_schema, recommendation_schema, validate,
+    JeyukBaseline, TonkatsuBaseline, combi_recommendation_schema, fixed_recommendation_schema, validate,
 )
 
 MAX_ATTEMPTS = 3
@@ -54,12 +54,12 @@ async def generate_candidate(
     if len(encoded.encode("utf-8")) > 8192:
         raise ValueError("recommendation context too large")
     if is_combi:
-        fields['pan_positions']['minItems'] = baseline.pan_count
-        fields['pan_positions']['maxItems'] = baseline.pan_count
-        fields['pan_positions']['items']['properties']['rack']['maximum'] = baseline.rack_count
-        if baseline.menu == 'MACKEREL' and baseline.humidity_available is False:
-            fields['transition_duration_seconds']['minimum'] = 180
-    schema = recommendation_schema(fields) if is_combi else fixed_schema
+        schema = combi_recommendation_schema(
+            baseline.menu, rack_count=baseline.rack_count, pan_count=baseline.pan_count,
+            humidity_available=baseline.humidity_available,
+        )
+    else:
+        schema = fixed_schema
     messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": encoded}]
     for attempt in range(1, MAX_ATTEMPTS + 1):
         result = validate(await invoke(messages, schema), evidence, baseline)
