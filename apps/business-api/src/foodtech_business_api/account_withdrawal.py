@@ -10,6 +10,7 @@ from uuid import UUID
 from .subject_identity import valid_subject
 
 GRACE_SECONDS = 7 * 24 * 60 * 60
+SYNTHETIC_EXPIRY_MARKER = "withdrawal_expiry_trial_id"
 
 
 class WithdrawalConflict(Exception):
@@ -112,12 +113,17 @@ class DynamoWithdrawalStore:
         self.table = table
         self.customer_scope = customer_scope
 
-    def transition(self, *, subject, request_id, now, action, expected_epoch=None):
+    def transition(self, *, subject, request_id, now, action, expected_epoch=None, synthetic_vault_id=None):
         _identity(subject, request_id, now)
         if self.customer_scope and (action not in ('request', 'cancel') or expected_epoch is None):
             raise WithdrawalConflict('customer withdrawal requires an authorized session')
         key = {'pk': f'USER#{subject}'}
         record = self.table.get_item(Key=key, ConsistentRead=True).get('Item')
+        if synthetic_vault_id is not None and (
+                action != 'expire' or expected_epoch is None or not record
+                or record.get(SYNTHETIC_EXPIRY_MARKER) != request_id
+                or record.get('vault_id') != synthetic_vault_id):
+            raise WithdrawalConflict('synthetic withdrawal target no longer matches')
         changes = withdrawal_change(record, subject=subject, request_id=request_id, now=now,
                                     action=action, expected_epoch=expected_epoch)
         if changes is None:
@@ -130,6 +136,10 @@ class DynamoWithdrawalStore:
         # also rejects a concurrent lock without granting writes to that field.
         if not self.customer_scope:
             conditions.append('attribute_not_exists(deletion_lock_request)')
+        if synthetic_vault_id is not None:
+            names.update({'#trial': SYNTHETIC_EXPIRY_MARKER, '#trial_vault': 'vault_id'})
+            values.update({':trial': request_id, ':trial_vault': synthetic_vault_id})
+            conditions.extend(('#trial = :trial', '#trial_vault = :trial_vault'))
         # Compare lifecycle and suspension fields as well as the authorization
         # epoch; never remove an administrative suspension observed concurrently.
         for index, field in enumerate(('suspended', 'withdrawal_status', 'withdrawal_request_id',
@@ -147,10 +157,11 @@ class DynamoWithdrawalStore:
             name, token = f'#new{index}', f':new{index}'
             names[name], values[token] = field, value
             updates.append(f'{name} = {token}')
+        scoped = self.customer_scope or synthetic_vault_id is not None
         try:
             result = self.table.update_item(Key=key, UpdateExpression='SET ' + ', '.join(updates),
                 ConditionExpression=' AND '.join(conditions), ExpressionAttributeNames=names,
-                ExpressionAttributeValues=values, ReturnValues='NONE' if self.customer_scope else 'ALL_NEW')
-            return {**record, **changes} if self.customer_scope else result['Attributes']
+                ExpressionAttributeValues=values, ReturnValues='NONE' if scoped else 'ALL_NEW')
+            return record | changes if scoped else result['Attributes']
         except self.table.meta.client.exceptions.ConditionalCheckFailedException:
             raise WithdrawalConflict('account changed during withdrawal') from None

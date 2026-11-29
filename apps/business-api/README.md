@@ -610,6 +610,12 @@ Capsule 사용자 키 META에는 tenant 범위의 목적·기간·HMAC 키 버�
 
 `tests/live/principal_enrollment_dynamodb_check.py`는 실제 운영 제어 항목 대신 별도 합성 키를 사용한다. 개발 DynamoDB에서 초기화, 완료 전 최종 제거 거부, 완료를 모사한 기록 아래 제어 세대 증가와 이전 계정 제거의 원자성, 오래된 초기화 거부, 새 주체의 초기화 및 실제 조리 저장소의 보호된 쓰기를 확인했다. Cognito는 임의 시험 주체의 부재만 조회했으며 사용자 생성·수정·삭제나 이메일 재가입을 수행하지 않았다. 합성 제어·계정·Registry·업무 시험 항목은 삭제하고 부재를 확인했다. 실제 고객 가입·재가입, 전체 삭제 완료와 배포 역할 검증은 별도다.
 
+### 합성 요청 한 건의 만료·잠금 시험
+
+`python -m foodtech_business_api.withdrawal_expiry_worker`는 Sydney 개발 계정의 전용 ECS Fargate 역할에서만 실행된다. `FOODTECH_STAGE=dev`와 `FOODTECH_WITHDRAWAL_EXPIRY_` 접두사의 `ENABLED=true`, `ROLE_ARN`, `ROLE_ID`, `SUBJECT`, `REQUEST_ID`, `VAULT_ID`, `CAPSULE_LOCATOR`, `LOCATOR_KEY_ARN`을 명시한다. 역할 ID는 배포한 역할의 실제 IAM ID이며 키 ARN은 개발 Privacy Storage의 `DeletionLocatorKeyArn`을 사용한다. 대상 USER 항목의 `withdrawal_expiry_trial_id`는 요청 ID와 같아야 한다.
+
+명령은 만료된 지정 요청만 한 번 처리하며 SDK 재시도 없이 전체 실행을 60초로 제한한다. 합성 Registry 항목은 `SYNTHETIC_WITHDRAWAL#<request_id>` 파티션에 기록한다. `LOCKED`는 합성 요청의 만료·원자적 잠금 증거이며, Cognito 제거·일반 Registry 정리·최종 삭제와 별도 단계다. 성공 출력에 상태만 담고, 결과를 확인하지 못한 경우 동일 대상의 잠금 상태를 독립적으로 대조한다.
+
 ## 만료된 Cognito 주체 제거 경계
 
 `CognitoWithdrawalRelease`는 전용 내부 작업자가 준비된 초기화 제어 항목과 계정·Registry의 일치하는 삭제 잠금, 만료된 요청·기한·epoch를 확인한 경우에만 이전 Cognito 주체를 제거한다. Cognito가 반환한 재사용 가능한 Username이나 이메일을 삭제 대상에 사용하지 않고, 서버에서 확인한 이전 `sub`를 그대로 사용한다. 호출 직전 삭제 권한 상태를 다시 읽고, 호출 후 해당 주체의 부재가 확인되어야 계정 상태에 신원 제거 기록을 조건부 저장한다. 인증 상태와 삭제 잠금은 전체 데이터 삭제·최종 제거가 끝날 때까지 남긴다. 반환 상태는 신원 제거 단계이며 전체 삭제 완료가 아니다. 모호한 응답은 새 상태 조회와 재처리로 확인하고 다른 주체나 새 요청을 삭제하지 않는다. [AdminDeleteUser 식별자 계약](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteUser.html)을 따른다.

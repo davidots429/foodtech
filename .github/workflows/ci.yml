@@ -564,6 +564,11 @@ jobs:
           python3 ../../tests/config/check_withdrawal_chat_recovery_task.py /tmp/foodtech-withdrawal-chat-recovery-cdk/FoodtechWithdrawalChatRecoveryTask-dev.template.json
           if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalChatRecoveryTask-dev --strict --no-lookups -c provisionWithdrawalChatRecoveryTask=true -c withdrawalChatRecoveryImage=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/ai-gateway:latest --output /tmp/foodtech-withdrawal-chat-recovery-rejected > /tmp/foodtech-withdrawal-chat-recovery-rejected.log 2>&1; then exit 1; fi
           python3 -c "from pathlib import Path; assert 'withdrawalChatRecoveryImage must be the reviewed immutable Gateway image' in Path('/tmp/foodtech-withdrawal-chat-recovery-rejected.log').read_text()"
+      - name: Check isolated synthetic withdrawal expiry task
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalExpiryTask-dev --strict --no-lookups -c provisionWithdrawalExpiryTask=true --output /tmp/foodtech-withdrawal-expiry-cdk > /dev/null
+          python3 ../../tests/config/check_withdrawal_expiry_task.py /tmp/foodtech-withdrawal-expiry-cdk/FoodtechWithdrawalExpiryTask-dev.template.json
       - name: Check manual identity role read probe
         working-directory: infra/cdk
         run: |
@@ -880,6 +885,12 @@ jobs:
           status=0
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.deletion_audit_resume_worker || status=$?
           test "$status" -eq 1
+      - name: Verify withdrawal expiry entry point is disabled by default
+        if: matrix.workload == 'maintenance'
+        run: |
+          status=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.withdrawal_expiry_worker || status=$?
+          test "$status" -eq 2
       - name: Verify installed source grant target isolation without network
         if: matrix.workload == 'maintenance'
         run: docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test - < tests/config/source_grant_target_image_probe.py

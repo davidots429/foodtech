@@ -187,6 +187,27 @@ class WithdrawalTests(unittest.TestCase):
         self.assertEqual(record['withdrawal_status'], 'PENDING')
         self.assertIs(record['suspended'], True)
 
+    def test_synthetic_expiry_binds_fixture_and_vault_in_write(self):
+        vault_id = str(uuid4())
+        record = {**self.pending(), 'withdrawal_expiry_trial_id': self.request, 'vault_id': vault_id}
+        table = Mock()
+        table.get_item.return_value = {'Item': record}
+        table.update_item.return_value = {}
+        store = DynamoWithdrawalStore(table=table)
+        args = dict(subject=self.subject, request_id=self.request, now=record['withdrawal_deadline'],
+                    action='expire', expected_epoch=record['epoch'])
+        with self.assertRaises(WithdrawalConflict):
+            store.transition(**args, synthetic_vault_id=str(uuid4()))
+        table.update_item.assert_not_called()
+        updated = store.transition(**args, synthetic_vault_id=vault_id)
+        self.assertEqual(updated['withdrawal_status'], 'DELETING')
+        write = table.update_item.call_args.kwargs
+        self.assertEqual(write['ReturnValues'], 'NONE')
+        self.assertIn('#trial = :trial', write['ConditionExpression'])
+        self.assertIn('#trial_vault = :trial_vault', write['ConditionExpression'])
+        self.assertEqual(write['ExpressionAttributeValues'][':trial'], self.request)
+        self.assertEqual(write['ExpressionAttributeValues'][':trial_vault'], vault_id)
+
 
 if __name__ == '__main__':
     unittest.main()
