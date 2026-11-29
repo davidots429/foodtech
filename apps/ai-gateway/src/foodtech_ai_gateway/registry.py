@@ -135,12 +135,14 @@ class DynamoRegistry:
         return {"Put": {"TableName": self.table_name, "Item": self._av({**key, **fields}),
             "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "NONE"}}
 
-    def _put_tenant_new(self, kind: str, identifier: str, fields: dict[str, Any], tenant: str) -> None:
+    def _put_tenant_new(self, kind: str, identifier: str, fields: dict[str, Any], tenant: str, *,
+                        expected_epoch: int | None = None) -> None:
         item = {**_key(kind, identifier), **fields, "version": 1}
         try:
             self.client.transact_write_items(TransactItems=[
                 self._active_tenant_guard(tenant, expected_epoch=(
-                    parse_combi_binding(fields['combi_binding']).auth_epoch if fields.get('combi_binding') is not None else None)),
+                    parse_combi_binding(fields['combi_binding']).auth_epoch
+                    if fields.get('combi_binding') is not None else expected_epoch)),
                 {"Put": {"TableName": self.table_name, "Item": self._av(item),
                          "ConditionExpression": "attribute_not_exists(pk)"}},
             ], ClientRequestToken=str(uuid4()))
@@ -153,7 +155,10 @@ class DynamoRegistry:
         fields = asdict(value)
         fields["feature"] = value.feature.value
         fields["state"] = "PENDING"
-        self._put_tenant_new("EXEC", value.execution_id, fields, value.tenant_id)
+        if value.chat_auth_epoch is None:
+            fields.pop("chat_auth_epoch")
+        self._put_tenant_new("EXEC", value.execution_id, fields, value.tenant_id,
+                             expected_epoch=value.chat_auth_epoch)
 
     def create_tonkatsu_execution(self, conditions: TonkatsuTransactionConditions, *, model_id: str) -> Execution:
         """Create a guarded pending row. Usage is charged only during reservation."""
@@ -347,7 +352,8 @@ class DynamoRegistry:
         else:
             self._put_new("LIMIT", f"{self.period}#{scope}#{identifier}", fields)
 
-    def ensure_trial_tenant_limit(self, tenant_id: str, remaining_usd: Decimal, calls: int) -> None:
+    def ensure_trial_tenant_limit(self, tenant_id: str, remaining_usd: Decimal, calls: int, *,
+                                  expected_epoch: int | None = None) -> None:
         """Create an absent monthly tenant limit once; never refill or overwrite it."""
         if (not tenant_id or not remaining_usd.is_finite() or remaining_usd < 0 or
                 isinstance(calls, bool) or not isinstance(calls, int) or calls < 1):
@@ -355,7 +361,8 @@ class DynamoRegistry:
         identifier = f"{self.period}#TENANT#{tenant_id}"
         try:
             self._put_tenant_new("LIMIT", identifier, {"remaining_usd": remaining_usd, "period": self.period,
-                                                      "calls_remaining": calls, "origin": "FREE_TRIAL"}, tenant_id)
+                                                      "calls_remaining": calls, "origin": "FREE_TRIAL"}, tenant_id,
+                                 expected_epoch=expected_epoch)
         except RegistryConflict:
             # Only an already-present limit may be treated as an idempotent replay.
             if self._get("LIMIT", identifier) is None:
@@ -371,7 +378,7 @@ class DynamoRegistry:
     def _execution_from_item(item: dict, *, verified_fryer=False) -> Execution:
         if item.get("tonkatsu_binding") is not None and not verified_fryer:
             raise RegistryConflict("fryer execution requires its dedicated guarded path")
-        fields = {name: item.get(name) if name in {"job_id", "job_version", "comparison_id", "prior_job_id", "prior_job_version", "jeyuk_source_revision", "prior_source_revision", "combi_binding"} else item[name]
+        fields = {name: item.get(name) if name in {"job_id", "job_version", "comparison_id", "prior_job_id", "prior_job_version", "jeyuk_source_revision", "prior_source_revision", "combi_binding", "chat_auth_epoch"} else item[name]
                   for name in Execution.__dataclass_fields__}
         for name in ("job_version", "prior_job_version", "jeyuk_source_revision", "prior_source_revision"):
             value = fields[name]
@@ -381,6 +388,11 @@ class DynamoRegistry:
                         value < 1 or value != int(value):
                     raise ValueError('invalid execution binding version')
                 fields[name] = int(value)
+        epoch = fields["chat_auth_epoch"]
+        if epoch is not None:
+            if type(epoch) not in (int, Decimal) or not 0 <= epoch < 2**63 or epoch != int(epoch):
+                raise ValueError("invalid stored customer chat epoch")
+            fields["chat_auth_epoch"] = int(epoch)
         fields["feature"] = Feature(fields["feature"])
         fields['combi_binding'] = parse_combi_binding(fields['combi_binding'])
         return Execution(**fields)
@@ -416,7 +428,7 @@ class DynamoRegistry:
     def execution_status_snapshot(self, execution_id: str, tenant_id: str):
         """Return a stable owner-bound status; fail closed on concurrent changes."""
         first = self.execution_snapshot(execution_id)
-        if first is None or first.execution.tenant_id != tenant_id:
+        if first is None or first.execution.tenant_id != tenant_id or first.execution.chat_auth_epoch is not None:
             return None
         result = self.execution_result(execution_id)
         second = self.execution_snapshot(execution_id)
@@ -650,8 +662,14 @@ class DynamoRegistry:
     def reserve(self, execution: Execution, provider: str, *,
                 combi_source_guard: ReceivedCombiReads | None = None,
                 tonkatsu_source_guard: ReceivedTonkatsuReads | None = None,
-                track_external_dispatch: bool = False, expected_epoch: int | None = None) -> None:
+                track_external_dispatch: bool = False, expected_epoch: int | None = None,
+                chat_auth_epoch: int | None = None) -> None:
         """Claim one execution and all three limits in one DynamoDB transaction."""
+        if (execution.chat_auth_epoch != chat_auth_epoch
+                or (chat_auth_epoch is not None and provider != "ollama")):
+            raise RegistryConflict("execution is not bound to this customer chat")
+        if chat_auth_epoch is not None:
+            expected_epoch = chat_auth_epoch
         cost = execution.estimated_cost_usd
         key = _key("EXEC", execution.execution_id)
         version = self._read_versions.get(key["pk"])
@@ -677,6 +695,14 @@ class DynamoRegistry:
                                                          ":one": 1, ":v": version,
                                                          ":tenant": execution.tenant_id,
                                                          ":provider": provider})}}]
+        update = items[1]["Update"]
+        if chat_auth_epoch is not None:
+            update["ConditionExpression"] += " AND chat_auth_epoch = :chat_epoch"
+            update["ExpressionAttributeValues"][":chat_epoch"] = self.serializer.serialize(chat_auth_epoch)
+        else:
+            update["ConditionExpression"] += (
+                " AND (attribute_not_exists(chat_auth_epoch) OR attribute_type(chat_auth_epoch, :null_type))")
+            update["ExpressionAttributeValues"][":null_type"] = self.serializer.serialize("NULL")
         if track_external_dispatch:
             if (execution.feature == Feature.RECIPE_CORRECTION or not execution.credential_id
                     or not execution.external_transfer_consent_id or not provider or provider == "ollama"):
@@ -869,6 +895,7 @@ class DynamoRegistry:
                combi_source_guard: ReceivedCombiReads | None = None,
                tonkatsu_source_guard: ReceivedTonkatsuReads | None = None,
                require_unclaimed_dispatch: bool = False,
+               chat_auth_epoch: int | None = None,
                _withdrawal_lock: tuple[str, str] | None = None) -> bool:
         """Settle atomically. Return False when a blocked account's result was suppressed."""
         if succeeded != (response_text is not None) or (not succeeded and not error_code):
@@ -911,6 +938,8 @@ class DynamoRegistry:
             if not matches:
                 raise RegistryConflict("execution changed before settlement")
         stored_execution = self._execution_from_item(item, verified_fryer=fryer)
+        if stored_execution.chat_auth_epoch != chat_auth_epoch:
+            raise RegistryConflict("execution is not bound to this customer chat")
         if require_unclaimed_dispatch and (succeeded or actual_cost_usd != 0 or expected_execution is None
                 or stored_execution.feature == Feature.RECIPE_CORRECTION or not stored_execution.credential_id
                 or not stored_execution.external_transfer_consent_id or item.get("external_dispatch_protocol") != "MARKER_V1"):
@@ -929,7 +958,10 @@ class DynamoRegistry:
             raise ValueError('unexpected combi settlement guard')
         provider = item["reserved_provider"]
         tenant_id = item["tenant_id"]
-        if self.budget(tenant_id, provider) is None:
+        if chat_auth_epoch is not None:
+            if provider != "ollama" or actual_cost_usd != 0:
+                raise RegistryConflict("customer local chat requires zero-cost Ollama settlement")
+        elif self.budget(tenant_id, provider) is None:
             raise RegistryConflict("limit record is missing")
         delta = actual_cost_usd - item["estimated_cost_usd"]
         overage = max(delta, Decimal("0"))
@@ -944,6 +976,10 @@ class DynamoRegistry:
                                                            ":actual": actual_cost_usd,
                                                            ":settlement": settlement_status,
                                                            ":v": self._read_versions[execution_key["pk"]]})}}
+        if chat_auth_epoch is not None:
+            update = execution_update["Update"]
+            update["ConditionExpression"] += " AND chat_auth_epoch = :chat_epoch"
+            update["ExpressionAttributeValues"][":chat_epoch"] = self.serializer.serialize(chat_auth_epoch)
         changes = [execution_update]
         completed_at = datetime.now(timezone.utc)
         result = {"state": "SUCCEEDED" if succeeded else "FAILED",
@@ -956,27 +992,30 @@ class DynamoRegistry:
                   "response_text": response_text, "error_code": error_code}
         changes.append(self.new_result_write(execution_id, result))
         accounting = []
-        for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
-                                  ("PROJECT", "GLOBAL")):
-            key = _key("LIMIT", self._limit_id(scope, identifier))
-            version = self._read_versions[key["pk"]]
-            condition = "#v = :v"
-            values: dict[str, Any] = {":one": 1, ":v": version}
-            if overage:
-                values[":zero"] = Decimal("0")
-                update = "SET remaining_usd = :zero, #v = #v + :one"
-                if scope == "TENANT":
-                    update += ", calls_remaining = :zero"
-            elif delta < 0:
-                values[":refund"] = -delta
-                update = "SET remaining_usd = remaining_usd + :refund, #v = #v + :one"
-            else:
-                update = "SET #v = #v + :one"
-            accounting.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
-                            "UpdateExpression": update,
-                            "ConditionExpression": condition,
-                            "ExpressionAttributeNames": {"#v": "version"},
-                            "ExpressionAttributeValues": self._av(values)}})
+        # Strict chat already consumed a call in reserve. There is no cost
+        # delta to refund or collect, so settlement must not touch shared limits.
+        if chat_auth_epoch is None:
+            for scope, identifier in (("TENANT", tenant_id), ("PROVIDER", provider),
+                                      ("PROJECT", "GLOBAL")):
+                key = _key("LIMIT", self._limit_id(scope, identifier))
+                version = self._read_versions[key["pk"]]
+                condition = "#v = :v"
+                values: dict[str, Any] = {":one": 1, ":v": version}
+                if overage:
+                    values[":zero"] = Decimal("0")
+                    update = "SET remaining_usd = :zero, #v = #v + :one"
+                    if scope == "TENANT":
+                        update += ", calls_remaining = :zero"
+                elif delta < 0:
+                    values[":refund"] = -delta
+                    update = "SET remaining_usd = remaining_usd + :refund, #v = #v + :one"
+                else:
+                    update = "SET #v = #v + :one"
+                accounting.append({"Update": {"TableName": self.table_name, "Key": self._av(key),
+                                "UpdateExpression": update,
+                                "ConditionExpression": condition,
+                                "ExpressionAttributeNames": {"#v": "version"},
+                                "ExpressionAttributeValues": self._av(values)}})
         marker = {"TableName": self.table_name,
                   "Key": self._av({"pk": f"ACTIVE#{tenant_id}", "sk": f"EXEC#{execution_id}"})}
         if require_unclaimed_dispatch:
@@ -1010,7 +1049,7 @@ class DynamoRegistry:
             changes.extend(checks)
         unstructured = stored_execution.feature != Feature.RECIPE_CORRECTION
         if unstructured:
-            changes.append(self._active_tenant_guard(tenant_id))
+            changes.append(self._active_tenant_guard(tenant_id, expected_epoch=chat_auth_epoch))
         try:
             token = _transaction_token(self.table_name, "finish", execution_id, changes)
             self.client.transact_write_items(TransactItems=changes, ClientRequestToken=token)
@@ -1019,11 +1058,13 @@ class DynamoRegistry:
             if (not unstructured or len(reasons) != len(changes) or reasons[-1].get("Code") != "ConditionalCheckFailed"
                     or any(reason.get("Code") != "None" for reason in reasons[:-1])):
                 raise RegistryConflict("execution or limit changed during settlement") from error
-            self._settle_blocked_call(execution_id, tenant_id, execution_update, accounting, overage)
+            self._settle_blocked_call(execution_id, tenant_id, execution_update, accounting, overage,
+                                      expected_epoch=chat_auth_epoch)
             return False
         return True
 
-    def _settle_blocked_call(self, execution_id, tenant_id, execution_update, accounting, overage, *, withdrawal_lock=None):
+    def _settle_blocked_call(self, execution_id, tenant_id, execution_update, accounting, overage, *,
+                             withdrawal_lock=None, expected_epoch=None):
         # Release the active marker and keep cost metadata without writing a RESULT row.
         # Recheck the blocked state in this transaction. A generic conflict or a
         # changed account cannot authorize closing the previously rejected result.
@@ -1031,9 +1072,14 @@ class DynamoRegistry:
         values = {**update["ExpressionAttributeValues"],
                   **self._av({":final": "FAILED", ":overage": overage, ":suppressed": True})}
         blocked = "suspended = :yes OR attribute_exists(deletion_lock_request)"
-        if self.require_principal:
+        if self.require_principal or expected_epoch is not None:
             blocked = "attribute_not_exists(pk) OR " + blocked
         blocked_values = {":yes": True}
+        blocked_names = {}
+        if expected_epoch is not None:
+            blocked += " OR attribute_not_exists(#epoch) OR #epoch <> :expected_epoch"
+            blocked_values[":expected_epoch"] = expected_epoch
+            blocked_names["#epoch"] = "epoch"
         if withdrawal_lock is not None:
             registry, request_id = withdrawal_lock
             blocked = "suspended = :yes AND deletion_lock_request = :request"
@@ -1044,6 +1090,7 @@ class DynamoRegistry:
             {"ConditionCheck": {"TableName": self.auth_table, "Key": self._av({"pk": f"USER#{tenant_id}"}),
                 "ConditionExpression": blocked,
                 "ExpressionAttributeValues": self._av(blocked_values),
+                **({"ExpressionAttributeNames": blocked_names} if blocked_names else {}),
                 "ReturnValuesOnConditionCheckFailure": "NONE"}}]
         if withdrawal_lock is not None:
             actions.append({"ConditionCheck": {"TableName": registry,

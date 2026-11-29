@@ -118,7 +118,10 @@ class AtomicClient:
                         raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                     missing_is_blocked = ("attribute_not_exists(pk)" in spec["ConditionExpression"]
                                           and key["pk"] not in self.auth_states)
-                    if not blocked and not missing_is_blocked:
+                    expected = self._decode(spec["ExpressionAttributeValues"]).get(":expected_epoch")
+                    epoch_mismatch = ("#epoch <> :expected_epoch" in spec["ConditionExpression"]
+                                      and state.get("epoch") != expected)
+                    if not blocked and not missing_is_blocked and not epoch_mismatch:
                         raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                     continue
                 if 'attribute_exists(pk)' in spec['ConditionExpression']:
@@ -168,6 +171,11 @@ class AtomicClient:
             if "external_dispatch_protocol = :protocol" in spec["ConditionExpression"] and (
                 item.get("external_dispatch_protocol"), item.get("external_dispatch_period")
             ) != (values[":protocol"], values[":period"]):
+                raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+            if (("chat_auth_epoch = :chat_epoch" in spec["ConditionExpression"]
+                    and item.get("chat_auth_epoch") != values[":chat_epoch"])
+                    or ("attribute_not_exists(chat_auth_epoch)" in spec["ConditionExpression"]
+                        and item.get("chat_auth_epoch") is not None)):
                 raise TransactionCanceledException.failed_condition(index, len(TransactItems))
             if ("attribute_not_exists(external_dispatch_authorized)" in spec["ConditionExpression"]
                     and "external_dispatch_authorized" in item):

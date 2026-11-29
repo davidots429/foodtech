@@ -56,7 +56,8 @@ class GatewayService:
 
     def prepare(self, caller: Caller, execution_id: str, *, local_recipe: bool = False,
                 disallow_recipe: bool = False, combi_source_guard: ReceivedCombiReads | None = None,
-                track_external_dispatch: bool = False, expected_epoch: int | None = None) -> Decision:
+                track_external_dispatch: bool = False, expected_epoch: int | None = None,
+                chat_auth_epoch: int | None = None) -> Decision:
         # The caller supplies no model, credential, consent or cost fields.
         self.registry.begin_request()
         decision = self.policy.authorize(caller, execution_id)
@@ -85,6 +86,8 @@ class GatewayService:
                 options["track_external_dispatch"] = True
             if expected_epoch is not None:
                 options["expected_epoch"] = expected_epoch
+            if chat_auth_epoch is not None:
+                options["chat_auth_epoch"] = chat_auth_epoch
             self.registry.reserve(execution, model.provider, **options)
         except RegistryConflict:
             return Decision(False, "EXECUTION_CONFLICT_OR_LIMIT_EXCEEDED")
@@ -384,10 +387,12 @@ class GatewayService:
         return ExecutionOutcome(execution_id, "DENIED", error_code=code)
 
     def _finish_unstructured(self, execution_id: str, *, actual_cost_usd: Decimal,
-                             response_text: str | None = None, error_code: str | None = None) -> ExecutionOutcome:
+                             response_text: str | None = None, error_code: str | None = None,
+                             chat_auth_epoch: int | None = None) -> ExecutionOutcome:
         succeeded = response_text is not None
         published = self.registry.finish(execution_id, succeeded=succeeded, actual_cost_usd=actual_cost_usd,
-                                         response_text=response_text, error_code=error_code)
+                                         response_text=response_text, error_code=error_code, **(
+                                             {"chat_auth_epoch": chat_auth_epoch} if chat_auth_epoch is not None else {}))
         if published is False:
             return ExecutionOutcome(execution_id, "FAILED", error_code="ACCOUNT_UNAVAILABLE")
         return ExecutionOutcome(execution_id, "SUCCEEDED" if succeeded else "FAILED",
@@ -406,27 +411,43 @@ class GatewayService:
                                 error_code=error_code if published else "ACCOUNT_UNAVAILABLE")
 
     async def execute_local(self, caller: Caller, execution_id: str, prompt: str | None,
-                            ollama: OllamaClient, *, messages: list[dict] | None = None) -> ExecutionOutcome:
+                            ollama: OllamaClient, *, messages: list[dict] | None = None,
+                            chat_auth_epoch: int | None = None) -> ExecutionOutcome:
         execution = self.registry.execution(execution_id)
-        if not execution or execution.tenant_id != caller.tenant_id:
+        if (not execution or execution.tenant_id != caller.tenant_id
+                or execution.chat_auth_epoch != chat_auth_epoch):
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXECUTION_NOT_FOUND")
         if execution.feature == Feature.RECIPE_CORRECTION:
             return ExecutionOutcome(execution_id, "DENIED", error_code="STRUCTURED_RECIPE_REQUIRED")
         model = self.registry.model(execution.model_id)
-        if not model or not model.local:
+        if not model or not model.local or (chat_auth_epoch is not None and model.provider != "ollama"):
             return ExecutionOutcome(execution_id, "DENIED", error_code="LOCAL_MODEL_REQUIRED")
-        decision = self.prepare(caller, execution_id, disallow_recipe=True)
+        decision = self.prepare(caller, execution_id, disallow_recipe=True, chat_auth_epoch=chat_auth_epoch)
         if not decision.allowed:
             return ExecutionOutcome(execution_id, "DENIED", error_code=decision.code)
+        error_code = None
+        response_text = None
         try:
-            result = (await ollama.chat(decision.model_id, messages) if messages is not None
-                      else await ollama.generate(decision.model_id, prompt))
+            # Leave time to settle before the caller's bounded synchronous request expires.
+            async with asyncio.timeout(90 if chat_auth_epoch is not None else None):
+                result = (await ollama.chat(decision.model_id, messages) if messages is not None
+                          else await ollama.generate(decision.model_id, prompt))
+            response_text = result.text
         except OllamaFailure as error:
-            return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"), error_code=error.code)
+            error_code = error.code
+        except TimeoutError:
+            error_code = "OLLAMA_TIMEOUT"
         except Exception:
+            error_code = "OLLAMA_UNEXPECTED_ERROR"
+        try:
             return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"),
-                                             error_code="OLLAMA_UNEXPECTED_ERROR")
-        return self._finish_unstructured(execution_id, actual_cost_usd=Decimal("0"), response_text=result.text)
+                                             response_text=response_text, error_code=error_code,
+                                             chat_auth_epoch=chat_auth_epoch)
+        except (RegistryConflict, ClientError, BotoCoreError):
+            if chat_auth_epoch is None:
+                raise
+            return ExecutionOutcome(execution_id, "INDETERMINATE",
+                                    error_code="CHAT_SETTLEMENT_RECONCILIATION_REQUIRED")
 
     async def execute_external(self, caller: Caller, execution_id: str,
                                prompt: str, *, expected_epoch: int | None = None,

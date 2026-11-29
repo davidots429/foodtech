@@ -66,7 +66,7 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
             with patch.dict(os.environ, SECURE_DEV, clear=True):
                 core.main()
             run.assert_called_once_with(
-                "foodtech_business_api.serve_customer_core_api:app", host="0.0.0.0", port=8080,
+                core.app, host="0.0.0.0", port=8080,
                 proxy_headers=False, access_log=False,
             )
 
@@ -133,6 +133,43 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
 
 
 class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_uses_customer_session_epoch_and_only_the_configured_chat_transport(self):
+        session = Session("customer", SUBJECT, None, "csrf", int(time.time()) + 300, 7)
+        chat = Mock(invoke=AsyncMock(return_value={"state": "SUCCEEDED"}))
+        tier = Mock()
+        tier.current.return_value = None
+        self.enterContext(patch.object(auth, "get_tier_store", return_value=tier))
+        messages = [{"role": "user", "content": "합성 질문"}]
+        request = {"messages": messages}
+        csrf = {"X-CSRF-Token": "csrf"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                     base_url="https://customer.example.test") as client, \
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app),
+                                  base_url="https://customer.example.test") as legacy:
+            with patch.object(auth, "_session", new=AsyncMock(return_value=session)), \
+                    patch.object(ai, "_session", new=AsyncMock(return_value=session)), \
+                    patch.object(ai, "_invoke_local", new=AsyncMock(return_value={"state": "legacy"})) as old:
+                me = await client.get("/api/customer/me")
+                self.assertIs(me.json()["local_chat_enabled"], False)
+                self.assertIs(me.json()["cooking_chat_enabled"], False)
+                self.assertEqual((await client.post("/api/customer/ai/chat", json=request, headers=csrf)).status_code, 503)
+                with patch.object(core.business_app.state, "customer_local_chat", chat):
+                    self.assertIs((await client.get("/api/customer/me")).json()["local_chat_enabled"], True)
+                    self.assertEqual((await client.post("/api/customer/ai/chat", json=request)).status_code, 403)
+                    response = await client.post("/api/customer/ai/chat", json=request, headers=csrf)
+                    self.assertEqual(response.json(), {"state": "SUCCEEDED"})
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    chat.invoke.assert_awaited_once_with(subject=SUBJECT, epoch=7, messages=messages)
+                    res = await client.post("/api/customer/ai/guidance", json={"prompt": "안내"}, headers=csrf)
+                    self.assertEqual(res.status_code, 503)
+                    res = await client.post("/api/customer/ai/cooking-chat",
+                                            json={"job_id": EXECUTION, **request}, headers=csrf)
+                    self.assertEqual(res.status_code, 503)
+                old.assert_not_awaited()
+                self.assertNotIn("local_chat_enabled", (await legacy.get("/api/customer/me")).json())
+                self.assertEqual((await legacy.post("/api/customer/ai/chat", json=request, headers=csrf)).json(),
+                                 {"state": "legacy"})
+
     async def test_combi_file_requires_opt_in_and_checks_the_authenticated_owner(self):
         env = SECURE_DEV | {core.COOKING_STORE_SETTING: core.COOKING_TABLE, "FOODTECH_DATA_TABLE": "unused"}
         self.enterContext(patch.dict(os.environ, env, clear=True))
