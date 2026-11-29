@@ -26,6 +26,18 @@ export const customerCoreCookingPermissions = [
   { actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], keys: cookingKeys, operation: "mutation" as const },
   { actions: ["dynamodb:ConditionCheckItem"], keys: [jobKey, aggregateKey], operation: "condition-check" as const },
 ];
+const mealKey = `${customer}#COMBI_MEAL#${uuid}`;
+const mealSourceKey = `${mealKey}#SOURCE`;
+const mealLiveKey = `${mealKey}#LIVE`;
+const mealListingKey = `${customer}#COMBI_MEALS`;
+export const customerCoreCombiFilePermissions = [
+  { actions: ["dynamodb:GetItem"], keys: [mealKey, mealSourceKey, mealLiveKey], operation: "read" as const },
+  { actions: ["dynamodb:Query"], keys: [mealKey, mealLiveKey], operation: "read" as const },
+  { actions: ["dynamodb:PutItem"], keys: [mealKey, mealSourceKey, mealListingKey], operation: "mutation" as const },
+  { actions: ["dynamodb:UpdateItem"], keys: [mealListingKey], operation: "mutation" as const },
+  // A file must match any previously recorded live stream. Only the import checks its final state.
+  { actions: ["dynamodb:ConditionCheckItem"], keys: [mealLiveKey], operation: "condition-check" as const },
+];
 
 export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>,
   operation: "read" | "mutation" | "condition-check" = "read") {
@@ -81,6 +93,10 @@ export class CustomerCoreRuntimeStack extends Stack {
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
+    const combiFileEnabled = this.node.tryGetContext("includeCustomerCoreCombiFile") === "true";
+    if (combiFileEnabled && !cookingEnabled) {
+      throw new Error("Customer Combi file import requires the Customer Core cooking configuration");
+    }
     const registration = registrationEnabled ? {
       secret: input("CustomerCoreRegistrationTlsMaterialArn",
         `^arn:aws:secretsmanager:${region}:${account}:secret:${customerCoreRegistrationTlsName}-[A-Za-z0-9]{6}$`,
@@ -162,7 +178,9 @@ export class CustomerCoreRuntimeStack extends Stack {
     if (cookingEnabled) {
       allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
         customerCoreKeyConditions([user], regional, "condition-check"));
-      for (const { actions, keys, operation } of customerCoreCookingPermissions) {
+      for (const { actions, keys, operation } of [
+        ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),
+      ]) {
         allow(business, actions, table(customerCoreCookingTable), customerCoreKeyConditions(keys, regional, operation));
       }
     }
@@ -179,6 +197,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       FOODTECH_AUTH_TABLE: sessionTable,
       FOODTECH_TIER_TABLE: customerCoreTierTable,
       ...(cookingEnabled ? { FOODTECH_CUSTOMER_CORE_COOKING_TABLE: customerCoreCookingTable } : {}),
+      ...(combiFileEnabled ? { FOODTECH_CUSTOMER_CORE_COMBI_FILE_ENABLED: "true" } : {}),
       FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
       FOODTECH_COGNITO_DOMAIN: domain,
       FOODTECH_CUSTOMER_CLIENT_ID: customerId,

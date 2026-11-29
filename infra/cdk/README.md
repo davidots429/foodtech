@@ -610,6 +610,8 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 
 기존 개발용 조리작업 저장소를 연결하려면 기반 및 Core 합성에 `includeCustomerCoreCooking=true`를 함께 지정한다. 허용 범위는 조리작업·이벤트·안전·평가·재조리와 해당 비교·집계 기록이다. 조리 쓰기는 작업, 고객별 목록, 해당 집계 키를 사용하며 계정 상태 검사와 함께 트랜잭션으로 처리한다. 수집 원천 조회·연결, 원천 기반 제육볶음 최종 안전 확인, Combi 배치 및 AI 추천은 별도 런타임 검토가 필요하다. 이 옵션은 테이블을 생성하거나 서비스를 시작하지 않는다.
 
+`includeCustomerCoreCombiFile=true`를 기반 및 Core 합성에 추가하면 고객 소유 Combi 배치 생성·조회, 합성 JSONL 자료 연결, 해시를 확인하는 5초 요약 조회가 열린다. 기존 Core 조리 저장소 설정이 필요하다. 합성 자료가 기존 실시간 자료와 일치하는지 읽고 연결 시 상태를 조건 검사한다. 이 옵션은 실시간 쓰기, 조리판정, 원표본 내려받기, AI 실행 또는 공유 원천 테이블에 대한 권한을 추가하지 않는다.
+
 `includeAiClaimWorkerEgress=true`는 수동 실행용 AI Claim Worker의 별도 사설 서브넷과 보안 그룹을 추가한다. Worker는 공인 IP 없이 `ClaimWorkerSubnetId`, `ClaimWorkerSecurityGroupId`와 검토된 Task revision을 사용한다. Worker 서브넷만의 기본 경로는 NAT이며 기존 Cognito NAT가 있으면 재사용한다. S3·DynamoDB Gateway Endpoint는 Worker 경로에도 연결하며 ECR·SQS·KMS·로그는 기존 사설 인터페이스 엔드포인트를 사용한다.
 
 Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 레지스트리의 예약 표식과 결과를 트랜잭션 내 조건부 `UpdateItem`으로 생성한다. 역할에는 레지스트리 `PutItem` 권한이 없다. 기존 예약 표식과 결과의 키 형식은 유지한다.

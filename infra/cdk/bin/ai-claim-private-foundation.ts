@@ -7,7 +7,7 @@ import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
-import { customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
+import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
   customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
   customerCoreTierTable } from "./customer-core-runtime.js";
 import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
@@ -37,6 +37,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     if (cookingEnabled && !coreEnabled) {
       throw new Error("Customer cooking requires the Customer Core foundation lane");
+    }
+    const combiFileEnabled = this.node.tryGetContext("includeCustomerCoreCombiFile") === "true";
+    if (combiFileEnabled && !cookingEnabled) {
+      throw new Error("Customer Combi file import requires the Customer Core cooking configuration");
     }
     const workerEgress = this.node.tryGetContext("includeAiClaimWorkerEgress") === "true";
     const workerAwsOnly = this.node.tryGetContext("includeAiClaimWorkerAwsOnly") === "true";
@@ -267,7 +271,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
     }
     if (cookingEnabled) {
       const resource = `arn:aws:dynamodb:${region}:${account}:table/${customerCoreCookingTable}`;
-      for (const { actions, keys, operation } of customerCoreCookingPermissions) {
+      for (const { actions, keys, operation } of [
+        ...customerCoreCookingPermissions, ...(combiFileEnabled ? customerCoreCombiFilePermissions : []),
+      ]) {
         dynamo.addToPolicy(new iam.PolicyStatement({
           principals: [new iam.AnyPrincipal()], actions, resources: [resource],
           conditions: customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, operation),

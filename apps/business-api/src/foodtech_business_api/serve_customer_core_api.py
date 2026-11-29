@@ -15,6 +15,8 @@ from .main import create_app
 
 COOKING_TABLE = "foodtech-cooking-jobs-dev"
 COOKING_STORE_SETTING = "FOODTECH_CUSTOMER_CORE_COOKING_TABLE"
+COMBI_FILE_SETTING = "FOODTECH_CUSTOMER_CORE_COMBI_FILE_ENABLED"
+COMBI_FILE_OPERATIONS = frozenset({"create_meal", "get_meal", "import_combi_source", "get_combi_source_windows"})
 COOKING_OPERATIONS = frozenset({
     "create_job", "list_jobs", "get_job", "list_events", "get_time_monitor", "register_job_in_list",
     "transition", "record_tonkatsu_batch", "record_tonkatsu_initial_context", "record_jeyuk_feed",
@@ -29,8 +31,10 @@ COOKING_OPERATIONS = frozenset({
 def _cooking_store(request: Request):
     if os.getenv(COOKING_STORE_SETTING) != COOKING_TABLE:
         raise HTTPException(503, "배포 환경에는 공유 조리작업 저장소가 필요합니다.")
-    route = request.scope["route"]
-    if route.name not in COOKING_OPERATIONS:
+    operation = request.scope["route"].name
+    if operation not in COOKING_OPERATIONS and not (
+        operation in COMBI_FILE_OPERATIONS and os.getenv(COMBI_FILE_SETTING) == "true"
+    ):
         raise HTTPException(503, "이 배포 환경에서 사용할 수 없는 조리 기능입니다.")
     job_id = request.path_params.get("job_id")
     if job_id is not None and not re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", job_id):
@@ -49,11 +53,14 @@ app = CustomerSurface(
 
 
 def main() -> None:
+    cooking_table = os.getenv(COOKING_STORE_SETTING, "")
     if (os.getenv("FOODTECH_STAGE") != "dev"
             or os.getenv("FOODTECH_AUTH_TABLE") != CUSTOMER_AUTH_TABLE
             or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"
-            or os.getenv(COOKING_STORE_SETTING, "") not in ("", COOKING_TABLE)):
+            or cooking_table not in ("", COOKING_TABLE)):
         raise SystemExit("Customer API requires the development shared session and principal settings.")
+    if os.getenv(COMBI_FILE_SETTING) == "true" and cooking_table != COOKING_TABLE:
+        raise SystemExit("Customer Combi file import requires the development cooking store.")
     try:
         settings = Settings.from_env()
     except HTTPException:

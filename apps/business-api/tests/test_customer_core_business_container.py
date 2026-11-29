@@ -1,4 +1,6 @@
+import hashlib
 import importlib.util
+import json
 import os
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -13,7 +15,7 @@ import httpx
 
 from foodtech_business_api import ai, auth, cooking, serve_claim_business_api as claim, serve_customer_core_api as core
 from foodtech_business_api.auth_store import CUSTOMER_AUTH_TABLE, DynamoAuthStore, LoginFlow, Session, get_customer_store
-from foodtech_business_api.cooking_store import MemoryCookingStore
+from foodtech_business_api.cooking_store import DynamoCookingStore, MemoryCookingStore
 from foodtech_business_api.external_status_events import ExternalStatus
 from foodtech_business_api.main import app as full_app
 from foodtech_business_api.serve_tonkatsu_business_api import app as tonkatsu_app
@@ -52,6 +54,7 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
                 {"FOODTECH_AUTH_TABLE": "other-auth-sessions-dev"},
                 {"FOODTECH_PRINCIPAL_PROVISIONING_ENABLED": "false"},
                 {core.COOKING_STORE_SETTING: "wrong-cooking-table"},
+                {core.COMBI_FILE_SETTING: "true"},
                 {"FOODTECH_SECURE_COOKIES": "false"},
                 {"FOODTECH_CUSTOMER_CALLBACK": "http://customer.example.test/callback"},
                 {"FOODTECH_COGNITO_ISSUER": "https://identity.example.test/pool"},
@@ -130,6 +133,115 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
 
 
 class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_combi_file_requires_opt_in_and_checks_the_authenticated_owner(self):
+        env = SECURE_DEV | {core.COOKING_STORE_SETTING: core.COOKING_TABLE, "FOODTECH_DATA_TABLE": "unused"}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        owners = {SUBJECT: {"epoch": 4}, EXECUTION: {"epoch": 4}}
+        authentication = Mock()
+        authentication.read_session.side_effect = lambda identifier: Session(
+            "customer", SUBJECT if identifier == "A" * 43 else EXECUTION, None, "csrf", int(time.time()) + 300, 4,
+        )
+        authentication.principal_record.side_effect = owners.get
+        self.enterContext(patch.object(core.business_app.state, "customer_auth_store", return_value=authentication))
+        self.enterContext(patch.object(auth, "_checked_cognito_access", new_callable=AsyncMock, return_value=True))
+        async def call_mock(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        self.enterContext(patch.object(auth.asyncio, "to_thread", new=call_mock))
+        store = self.enterContext(patch.object(core, "get_cooking_store", return_value=MemoryCookingStore()))
+        path = "/api/customer/combi-meals"
+        create = {"equipment_size": "MEDIUM_FIXED_RACK_10", "rack_count": 1, "pan_count": 10, "dry_rice_kg": "20",
+                  "drained_rice_kg": "24", "added_water_kg": "20", "pan_tare_kg": "10", "rack_tare_kg": "0"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
+                                     base_url="https://customer.example.test") as client:
+            client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
+            csrf = {"X-CSRF-Token": "csrf"}
+            self.assertEqual((await client.post(path, headers=csrf, json=create)).status_code, 503)
+            store.assert_not_called()
+            os.environ[core.COMBI_FILE_SETTING] = "true"
+            response = await client.post(path, headers=csrf, json=create)
+            self.assertEqual(response.status_code, 201, response.text)
+            meal = response.json()["meal"]
+            meal_id = meal["meal_batch_id"]
+            meal_path = f"{path}/{meal_id}"
+            file_path = f"{meal_path}/source-observations"
+            window_path = f"{meal_path}/source-windows?phase=RICE"
+            lines = []
+            start = datetime(2026, 11, 20, tzinfo=timezone.utc)
+            for sequence, (phase, step_key) in enumerate((
+                ("RICE", "rice_cooking_job_id"), ("TRANSITION", "mode_transition_id"), ("MACKEREL", "mackerel_cooking_job_id"),
+            ), 1):
+                instant = (start + timedelta(seconds=sequence - 1)).isoformat()
+                lines.append(json.dumps({
+                    "eventId": f"{meal_id}-{sequence:06d}", "mealBatchId": meal_id, "cookingJobId": meal[step_key],
+                    "deviceId": "combi-demo", "mockInstanceId": "mockprofile-120-a-001", "eventType": "OBSERVATION",
+                    "occurredAt": instant, "receivedAt": instant, "sequence": sequence, "schemaVersion": "synthetic-combi-v1",
+                    "programVersion": "demo-v1", "provenance": "SYNTHETIC", "dataQuality": "VALID", "phase": phase,
+                    "phaseSecond": 1, "chamberCelsius": 100 if phase == "RICE" else 220, "climateSetpointPercent": 100,
+                    "measuredHumidityPercent": None, "humidityValueSource": "NOT_SUPPORTED", "fanLevel": 4, "doorState": "CLOSED",
+                }))
+            payload = {"expected_version": meal["version"], "device_id": "combi-demo", "records": lines}
+            self.assertEqual((await client.post(file_path, json=payload)).status_code, 403)
+            client.cookies.set(auth.SESSION_COOKIE, "B" * 43)
+            self.assertEqual((await client.get(meal_path)).status_code, 404)
+            self.assertEqual((await client.post(file_path, headers=csrf, json=payload)).status_code, 404)
+            client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
+            for changed in ({"provenance": "REAL"}, {"sequence": 2}, {"cookingJobId": EXECUTION}):
+                invalid = [json.dumps(json.loads(lines[0]) | changed), *lines[1:]]
+                self.assertEqual((await client.post(file_path, headers=csrf, json=payload | {"records": invalid})).status_code, 422)
+            oversized = ["x" * 2049, *lines[1:]]
+            self.assertEqual((await client.post(file_path, headers=csrf, json=payload | {"records": oversized})).status_code, 413)
+            store.reset_mock()
+            for principal in ({"epoch": 5}, {"epoch": 4, "deletion_lock_request": EXECUTION}):
+                owners[SUBJECT] = principal
+                self.assertEqual((await client.post(file_path, headers=csrf, json=payload)).status_code, 401)
+            store.assert_not_called()
+            owners[SUBJECT] = {"epoch": 4}
+            imported = await client.post(file_path, headers=csrf, json=payload)
+            self.assertEqual(imported.status_code, 201, imported.text)
+            known_hash = hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+            self.assertEqual(imported.json()["meal"]["source"]["raw_sha256"], known_hash)
+            self.assertEqual((await client.get(meal_path)).json()["meal"]["source"]["phase_counts"],
+                             {"RICE": 1, "TRANSITION": 1, "MACKEREL": 1})
+            summary = await client.get(window_path)
+            self.assertEqual(summary.status_code, 200, summary.text)
+            self.assertEqual(summary.json()["raw_sha256"], known_hash)
+            self.assertEqual(summary.json()["windows"][0]["sample_count"], 1)
+            self.assertEqual((await client.post(file_path, headers=csrf, json=payload)).status_code, 409)
+            for method, endpoint, body in (
+                ("GET", file_path, None),
+                ("POST", f"{meal_path}/source-live", {"expected_cursor": 0, "device_id": "combi-demo", "records": lines}),
+                ("POST", f"{meal_path}/source-assessment/rice", {"expected_version": 2}),
+            ):
+                with self.subTest(endpoint=endpoint):
+                    self.assertEqual((await client.request(method, endpoint, headers=csrf, json=body)).status_code, 503)
+            client.cookies.set(auth.SESSION_COOKIE, "B" * 43)
+            self.assertEqual((await client.get(window_path)).status_code, 404)
+            self.assertTrue(all(call.kwargs == {"table_name": core.COOKING_TABLE} for call in store.call_args_list))
+
+    def test_combi_file_transaction_preserves_live_and_account_fences(self):
+        client, database = Mock(), Mock()
+        with patch.dict(os.environ, SECURE_DEV, clear=True):
+            store = DynamoCookingStore(core.COOKING_TABLE, CUSTOMER_AUTH_TABLE,
+                                       dynamodb_resource=database, dynamodb_client=client)
+        database.Table.return_value.name = core.COOKING_TABLE
+        meal = f"SCOPE#USER#{SUBJECT}#COMBI_MEAL#{EXECUTION}"
+        store.attach_meal_source(meal, 1, {"sk": "META", "version": 2}, {"sk": "EVENT#02"},
+                                 [{"sk": "RAW#0000"}], expected_epoch=4)
+        transaction = client.transact_write_items.call_args.kwargs["TransactItems"]
+        user_check = transaction[0]["ConditionCheck"]
+        self.assertEqual(user_check["TableName"], CUSTOMER_AUTH_TABLE)
+        self.assertEqual(user_check["Key"]["pk"], {"S": f"USER#{SUBJECT}"})
+        self.assertIn("#epoch = :expected", user_check["ConditionExpression"])
+        self.assertIn("attribute_not_exists(deletion_lock_request)", user_check["ConditionExpression"])
+        self.assertEqual(user_check["ExpressionAttributeValues"][":expected"], {"N": "4"})
+        live_check, = [item["ConditionCheck"] for item in transaction[1:] if "ConditionCheck" in item]
+        self.assertEqual(live_check["Key"], {"pk": {"S": f"{meal}#LIVE"}, "sk": {"S": "META"}})
+        self.assertEqual(live_check["ConditionExpression"], "attribute_not_exists(pk)")
+        self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in transaction if "Put" in item},
+                         {meal, f"{meal}#SOURCE"})
+        self.assertEqual(transaction[-1]["Update"]["Key"]["pk"], {"S": f"SCOPE#USER#{SUBJECT}#COMBI_MEALS"})
+
     async def test_core_cooking_uses_only_opted_in_owned_storage(self):
         session = AsyncMock(return_value=Session("customer", SUBJECT, None, "csrf", int(time.time()) + 300, 0))
         route = "/api/customer/cooking-jobs"
