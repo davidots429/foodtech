@@ -12,7 +12,11 @@ def validate(template, service="broker"):
     ecr_id, ecr = next((name, resource) for name, resource in resources.items()
                        if resource["Type"] == "AWS::ECR::Repository")
     assert ecr["DeletionPolicy"] == ecr["UpdateReplacePolicy"] == "Retain"
-    repository_name = {"withdrawal": "foodtech/ai-gateway", "business-api": "foodtech/business-api"}.get(
+    repository_name = {
+        "withdrawal": "foodtech/ai-gateway",
+        "business-api": "foodtech/business-api",
+        "customer-web": "foodtech/customer-web-dev",
+    }.get(
         service, f"foodtech/tonkatsu-{service}-dev",
     )
     assert ecr["Properties"]["RepositoryName"] == repository_name
@@ -24,6 +28,7 @@ def validate(template, service="broker"):
     role_name = {
         "withdrawal": "foodtech-withdrawal-gateway-publish-dev",
         "business-api": "foodtech-claim-business-api-publish-dev",
+        "customer-web": "foodtech-customer-web-publish-dev",
     }.get(service, f"foodtech-tonkatsu-{service}-publish-dev")
     assert role["RoleName"] == role_name and role["MaxSessionDuration"] == 3600
     assert "ManagedPolicyArns" not in role and "Policies" not in role
@@ -57,6 +62,6 @@ def validate(template, service="broker"):
 
 if __name__ == "__main__":
     validate(json.loads(Path(sys.argv[1]).read_text()))
-    for service, path in zip(("gateway", "ollama", "withdrawal", "business-api"), sys.argv[2:]):
+    for service, path in zip(("gateway", "ollama", "withdrawal", "business-api", "customer-web"), sys.argv[2:]):
         validate(json.loads(Path(path).read_text()), service)
     print("Private publishing definitions verified")

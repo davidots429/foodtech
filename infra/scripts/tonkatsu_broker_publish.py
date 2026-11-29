@@ -8,6 +8,8 @@ import re
 import maintenance_publish as common
 
 def workload(service):
+    if service == "customer-web":
+        return "customer-web"
     if service == "business-api":
         return "claim-business-api"
     if service == "withdrawal":
@@ -70,7 +72,7 @@ def verify_repository(env, document, *, service="broker"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['inspect', 'target', 'verify-repository', 'manifest'])
-    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal', 'business-api'], default='broker')
+    parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal', 'business-api', 'customer-web'], default='broker')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--input', type=Path)
     options = parser.parse_args()
