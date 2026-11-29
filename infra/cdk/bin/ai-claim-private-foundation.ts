@@ -7,9 +7,10 @@ import { addClaimWorkerSubnet } from "./ai-claim-worker-network.js";
 import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
-import { customerChatGatewayInferenceTlsName, customerChatGatewayTlsName, customerCoreChatTlsName } from "./customer-chat-tls.js";
-import { customerChatGatewayLogGroup, customerChatGatewayPort, customerChatInferenceLabel,
-  customerChatInferencePort, customerChatNamespace, customerChatTlsParameters } from "./customer-chat-network-contract.js";
+import { customerChatGatewayInferenceTlsName, customerChatGatewayTlsName, customerChatInferenceTlsName, customerCoreChatTlsName } from "./customer-chat-tls.js";
+import { customerChatGatewayLogGroup, customerChatGatewayPort, customerChatInferenceExecutionRole,
+  customerChatInferenceLabel, customerChatInferenceLogGroup, customerChatInferenceLogStreams, customerChatInferencePort,
+  customerChatManagedInferenceMode, customerChatModelRepository, customerChatNamespace, customerChatTlsParameters } from "./customer-chat-network-contract.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, customerCoreCookingTable, customerCoreKeyConditions,
   customerCoreLogGroup, customerCoreRefreshConditions, customerCoreTierKey,
@@ -37,6 +38,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const chatEnabled = this.node.tryGetContext("includeCustomerLocalChat") === "true";
     if (chatEnabled && !coreEnabled) {
       throw new Error("Private customer chat requires the Customer Core foundation lane");
+    }
+    const inferenceMode = this.node.tryGetContext("customerChatInferenceMode") ?? "static";
+    const managedInferenceEnabled = inferenceMode === customerChatManagedInferenceMode;
+    if ((!managedInferenceEnabled && inferenceMode !== "static") || (managedInferenceEnabled && !chatEnabled)) {
+      throw new Error("Managed Fargate inference requires the opt-in customer chat foundation lane");
     }
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
     if (registrationEnabled && !coreEnabled) {
@@ -76,6 +82,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       core: customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName, false),
       gateway: customerChatTlsParameters(this, "ChatGateway", customerChatGatewayTlsName, false),
       relayClient: customerChatTlsParameters(this, "ChatGatewayInference", customerChatGatewayInferenceTlsName, false),
+    } : undefined;
+    const managedInference = managedInferenceEnabled
+      ? customerChatTlsParameters(this, "ChatInference", customerChatInferenceTlsName, false) : undefined;
+    const staticInference = chat && !managedInference ? {
       hostIp: parameter("CustomerChatInferencePrivateIp", "^10[.]45[.]0[.](?:[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-4])$",
         "Reviewed static role-free inference host private IPv4 in the foundation VPC"),
       hostGroup: new CfnParameter(this, "CustomerChatInferenceHostSecurityGroupId", {
@@ -146,6 +156,8 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const business = group("BusinessApi", "Private Business API client for the AI intake service");
     const maintenance = group("Maintenance", "Isolated AI claim expiry sweep and approved AWS metadata probes");
     const endpoints = group("Endpoints", "Private AWS APIs for the AI claim trial");
+    const inferenceEndpoints = managedInference
+      ? group("CustomerChatInferenceEndpoints", "Private inference startup APIs for image, TLS and logs") : undefined;
     const connectEndpoints = (client: ec2.ISecurityGroup) => {
       client.addEgressRule(endpoints, ec2.Port.tcp(443), "Private AWS API traffic");
       endpoints.addIngressRule(client, ec2.Port.tcp(443), "Specific trial task group");
@@ -178,20 +190,31 @@ export class AiClaimPrivateFoundationStack extends Stack {
         gateway.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
         core.addEgressRule(gateway, ec2.Port.tcp(customerChatGatewayPort), "Private chat Gateway mTLS");
         gateway.addIngressRule(core, ec2.Port.tcp(customerChatGatewayPort), "Only Customer Core over mTLS");
-        new ec2.CfnSecurityGroupEgress(this, "ChatToReviewedInferenceHost", {
-          groupId: gateway.securityGroupId, cidrIp: Fn.join("", [chat.hostIp, "/32"]),
-          ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
-          description: "Only the reviewed private inference host relay",
-        });
-        new ec2.CfnSecurityGroupIngress(this, "ChatInferenceFromGateway", {
-          groupId: chat.hostGroup, sourceSecurityGroupId: gateway.securityGroupId,
-          ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
-          description: "Only the private chat Gateway mTLS client",
-        });
-        new route53.CfnRecordSet(this, "ChatInferenceAddress", {
-          hostedZoneId: chat.zone, name: `${customerChatInferenceLabel}.${customerChatNamespace}.`,
-          type: "A", ttl: "10", resourceRecords: [chat.hostIp],
-        });
+        if (staticInference) {
+          new ec2.CfnSecurityGroupEgress(this, "ChatToReviewedInferenceHost", {
+            groupId: gateway.securityGroupId, cidrIp: Fn.join("", [staticInference.hostIp, "/32"]),
+            ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
+            description: "Only the reviewed private inference host relay",
+          });
+          new ec2.CfnSecurityGroupIngress(this, "ChatInferenceFromGateway", {
+            groupId: staticInference.hostGroup, sourceSecurityGroupId: gateway.securityGroupId,
+            ipProtocol: "tcp", fromPort: customerChatInferencePort, toPort: customerChatInferencePort,
+            description: "Only the private chat Gateway mTLS client",
+          });
+          new route53.CfnRecordSet(this, "ChatInferenceAddress", {
+            hostedZoneId: staticInference.zone, name: `${customerChatInferenceLabel}.${customerChatNamespace}.`,
+            type: "A", ttl: "10", resourceRecords: [staticInference.hostIp],
+          });
+        }
+        if (inferenceEndpoints) {
+          const inference = group("CustomerChatInference", "Role-free private customer Ollama inference");
+          gateway.addEgressRule(inference, ec2.Port.tcp(customerChatInferencePort), "Private inference mTLS");
+          inference.addIngressRule(gateway, ec2.Port.tcp(customerChatInferencePort), "Only the private chat Gateway");
+          inference.addEgressRule(inferenceEndpoints, ec2.Port.tcp(443), "Private image, TLS and logs startup APIs");
+          inferenceEndpoints.addIngressRule(inference, ec2.Port.tcp(443), "Only the private inference group");
+          inference.addEgressRule(ec2.Peer.prefixList(s3Prefix), ec2.Port.tcp(443), "Private ECR image layer route");
+          new CfnOutput(this, "CustomerChatInferenceSecurityGroupId", { value: inference.securityGroupId });
+        }
         new CfnOutput(this, "CustomerChatGatewaySecurityGroupId", { value: gateway.securityGroupId });
       }
       if (registration) {
@@ -227,9 +250,17 @@ export class AiClaimPrivateFoundationStack extends Stack {
         conditions: { ...conditions, StringEquals: { ...conditions.StringEquals,
           "aws:PrincipalAccount": account, "aws:PrincipalArn": registration!.role } },
       });
-    const endpoint = (name: string, service: ec2.InterfaceVpcEndpointService, policy: iam.PolicyStatement[]) => {
+    const allowInference = (actions: string[], resources: string[], extra: Record<string, string> = {}) =>
+      new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions, resources,
+        conditions: { StringEquals: { "aws:PrincipalAccount": account, ...extra,
+          "aws:PrincipalArn": `arn:aws:iam::${account}:role/${customerChatInferenceExecutionRole}` } },
+      });
+    const endpoint = (name: string, service: ec2.InterfaceVpcEndpointService, policy: iam.PolicyStatement[],
+      inferenceStartup = false) => {
       const result = vpc.addInterfaceEndpoint(name, {
-        service, open: false, privateDnsEnabled: true, securityGroups: [endpoints], subnets: privateSubnet,
+        service, open: false, privateDnsEnabled: true, subnets: privateSubnet,
+        securityGroups: [endpoints, ...(inferenceStartup && inferenceEndpoints ? [inferenceEndpoints] : [])],
       });
       for (const item of policy) result.addToPolicy(item);
     };
@@ -238,8 +269,14 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (registration) names.push(credentialRegistrationRepository);
     const repositories = names.map(name => `arn:aws:ecr:${region}:${account}:repository/${name}`);
     const pull = allow(["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"], repositories);
-    endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [allow(["ecr:GetAuthorizationToken"], ["*"]), pull]);
-    endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull]);
+    const inferencePull = managedInference ? [allowInference(
+      ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
+      [`arn:aws:ecr:${region}:${account}:repository/${customerChatModelRepository}`],
+    )] : [];
+    endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [
+      allow(["ecr:GetAuthorizationToken"], ["*"]), pull, ...inferencePull,
+    ], true);
+    endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull, ...inferencePull], true);
     const streams = [
       "aiclaimintake:log-stream:app/App/*", "ai-claim-sweep:log-stream:sweep/claims/*",
       "ai-claim-worker:log-stream:worker/claim/*",
@@ -259,7 +296,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
-    ]);
+      ...(managedInference ? [allowInference(["logs:CreateLogStream", "logs:PutLogEvents"],
+        customerChatInferenceLogStreams.map(stream =>
+          `arn:aws:logs:${region}:${account}:log-group:${customerChatInferenceLogGroup}:log-stream:${stream}`))] : []),
+    ], true);
     endpoint("Secrets", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER, [
       allow(["secretsmanager:GetSecretValue"], [
         intakeTls, businessTls, ...(registration ? [registration.serverTls, registration.coreTls] : []),
@@ -268,7 +308,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
         principals: [new iam.AnyPrincipal()], actions: ["secretsmanager:GetSecretValue"], resources: [bundle.secret],
         conditions: { StringEquals: { "aws:PrincipalAccount": account, "secretsmanager:VersionId": bundle.version } },
       })) : []),
-    ]);
+      ...(managedInference ? [allowInference(["secretsmanager:GetSecretValue"], [managedInference.secret],
+        { "secretsmanager:VersionId": managedInference.version })] : []),
+    ], true);
     endpoint("Kms", ec2.InterfaceVpcEndpointAwsService.KMS, [
       allow(["kms:GenerateMac"], [pseudonym]),
       allow(["kms:GenerateDataKey", "kms:Decrypt"], [envelope]),

@@ -11,6 +11,12 @@ export const customerChatGatewayOrigin =
 export const customerChatInferenceOrigin =
   `https://${customerChatInferenceLabel}.${customerChatNamespace}:${customerChatInferencePort}`;
 export const customerChatGatewayLogGroup = "/foodtech/dev/customer-chat-gateway";
+export const customerChatInferenceExecutionRole = "foodtech-customer-chat-inference-execution-dev";
+export const customerChatInferenceLogGroup = "/foodtech/dev/customer-chat-inference";
+export const customerChatModelRepository = "foodtech/tonkatsu-ollama-dev";
+export const customerChatInferenceLogStreams = ["relay/relay/*", "ollama/ollama/*"];
+export const customerChatManagedInferenceMode = "managed-fargate";
+
 
 const versionPattern = "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$";
 

@@ -346,6 +346,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerCoreRuntime-dev FoodtechCustomerChatRuntime-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includePrivateCredentialRegistration=true -c includeCustomerCoreCooking=true -c includeCustomerCoreCombiFile=true -c includeCustomerLocalChat=true -c provisionCustomerCoreRuntime=true -c provisionCustomerChatRuntime=true --output /tmp/foodtech-customer-chat-runtime > /dev/null
           python3 ../../tests/config/check_customer_chat_runtime.py /tmp/foodtech-customer-chat-runtime/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-customer-chat-runtime/FoodtechCustomerCoreRuntime-dev.template.json /tmp/foodtech-customer-chat-runtime/FoodtechCustomerChatRuntime-dev.template.json
+      - name: Check managed private customer chat inference
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev FoodtechCustomerChatInferenceRuntime-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true -c includeCustomerLocalChat=true -c customerChatInferenceMode=managed-fargate -c provisionCustomerChatInferenceRuntime=true --output /tmp/foodtech-customer-chat-inference > /dev/null
+          python3 ../../tests/config/check_customer_chat_inference_runtime.py /tmp/foodtech-customer-chat-inference/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-customer-chat-inference/FoodtechCustomerChatInferenceRuntime-dev.template.json
       - name: Check private customer chat TLS stores
         working-directory: infra/cdk
         run: |
