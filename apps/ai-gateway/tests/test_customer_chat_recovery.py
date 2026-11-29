@@ -122,3 +122,51 @@ class CustomerChatRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 messages=[{"role": "user", "content": "시간 초과 테스트"}], chat_auth_epoch=8)
         self.assertEqual((outcome.state, outcome.error_code), ("FAILED", "OLLAMA_TIMEOUT"))
         self.assertNotIn(self.pointer_key, self.rows)
+
+    def test_withdrawal_recovery_requires_exact_expired_target_and_both_current_fences(self):
+        execution_id = self.create(8)
+        self.assertTrue(self.reserve(execution_id, 8).allowed)
+        request_id = str(uuid4())
+        principal = self.atomic.auth_states["USER#customer-1"]
+        principal.update(epoch=9, suspended=True, deletion_lock_request=request_id,
+                         withdrawal_request_id=request_id, withdrawal_status="DELETING")
+        withdrawal = {"status": "DELETING", "request_id": request_id}
+        self.atomic.deletion_requests[f"REQ#{request_id}"] = withdrawal
+        scope = {"subject": "customer-1", "request_id": request_id,
+                 "deletion_registry_table": "deletion-registry-test", "expected_locked_epoch": 9}
+        recover = self.registry.reconcile_withdrawn_customer_chat
+        self.assertFalse(recover(execution_id, **scope))
+        self.rows[self.pointer_key]["chat_recover_after"] = 1
+        self.assertFalse(recover(str(uuid4()), **scope))
+        self.assertFalse(recover(execution_id, **{**scope, "subject": "customer-2"}))
+        with self.assertRaises(RegistryConflict):
+            recover(execution_id, **{**scope, "expected_locked_epoch": 8})
+        with self.assertRaises(RegistryConflict):
+            recover(execution_id, **{**scope, "request_id": str(uuid4())})
+        withdrawal["reconciliation_hold_until"] = 1
+        with self.assertRaises(RegistryConflict):
+            recover(execution_id, **scope)
+        del withdrawal["reconciliation_hold_until"]
+        withdrawal["status"] = "COMPLETE"
+        with self.assertRaises(RegistryConflict):
+            recover(execution_id, **scope)
+        withdrawal["status"] = "DELETING"
+        self.assertEqual(self.registry.execution_state(execution_id), "RESERVED")
+        self.assertTrue(recover(execution_id, **scope))
+        self.assertEqual(self.registry.execution_state(execution_id), "FAILED")
+        self.assertIsNone(self.registry.execution_result(execution_id))
+        self.assertNotIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.rows)
+        self.assertNotIn(self.pointer_key, self.rows)
+        self.assertEqual(self.registry.budget("customer-1", "ollama").calls_remaining, 2)
+        self.assertFalse(recover(execution_id, **scope))
+
+    def test_withdrawal_recovery_cannot_guess_legacy_marker_deadline(self):
+        execution_id = self.create(8)
+        self.assertTrue(self.reserve(execution_id, 8).allowed)
+        del self.rows[self.pointer_key]
+        request_id = str(uuid4())
+        self.assertFalse(self.registry.reconcile_withdrawn_customer_chat(execution_id,
+            subject="customer-1", request_id=request_id, deletion_registry_table="deletion-registry-test",
+            expected_locked_epoch=9))
+        self.assertEqual(self.registry.execution_state(execution_id), "RESERVED")
+        self.assertIn(("ACTIVE#customer-1", f"EXEC#{execution_id}"), self.rows)

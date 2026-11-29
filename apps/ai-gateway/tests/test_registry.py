@@ -38,9 +38,13 @@ class MemoryTable:
     def __init__(self):
         self.items = {}
 
-    def get_item(self, *, Key, ConsistentRead):
+    def get_item(self, *, Key, ConsistentRead, ProjectionExpression=None, ExpressionAttributeNames=None):
         assert ConsistentRead
         value = self.items.get((Key["pk"], Key["sk"]))
+        if value and ProjectionExpression:
+            names = ExpressionAttributeNames or {}
+            fields = (names.get(field, field) for field in ProjectionExpression.split(", "))
+            value = {field: value[field] for field in fields if field in value}
         return {"Item": dict(value)} if value else {}
 
     def put_item(self, *, Item, ConditionExpression):
@@ -123,13 +127,19 @@ class AtomicClient:
                 state = self.auth_states.get(key["pk"], {})
                 blocked = state.get("suspended") is True or "deletion_lock_request" in state
                 if "suspended = :yes" in spec["ConditionExpression"]:
-                    request = self._decode(spec["ExpressionAttributeValues"]).get(":request")
+                    values = self._decode(spec["ExpressionAttributeValues"])
+                    request = values.get(":request")
                     if request is not None and (state.get("suspended") is not True or
                                                 state.get("deletion_lock_request") != request):
                         raise TransactionCanceledException.failed_condition(index, len(TransactItems))
+                    if "#withdrawal_status = :deleting" in spec["ConditionExpression"] and (
+                        state.get("withdrawal_request_id") != request or state.get("epoch") != values[":epoch"]
+                        or state.get("withdrawal_status") != values[":deleting"]
+                    ):
+                        raise TransactionCanceledException.failed_condition(index, len(TransactItems))
                     missing_is_blocked = ("attribute_not_exists(pk)" in spec["ConditionExpression"]
                                           and key["pk"] not in self.auth_states)
-                    expected = self._decode(spec["ExpressionAttributeValues"]).get(":expected_epoch")
+                    expected = values.get(":expected_epoch")
                     epoch_mismatch = ("#epoch <> :expected_epoch" in spec["ConditionExpression"]
                                       and state.get("epoch") != expected)
                     if not blocked and not missing_is_blocked and not epoch_mismatch:

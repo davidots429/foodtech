@@ -47,6 +47,14 @@ def _chat_marker(tenant_id: str) -> dict[str, str]:
     return {"pk": f"ACTIVE#{tenant_id}", "sk": "CHAT#ACTIVE"}
 
 
+def _valid_epoch(value) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _canonical_uuid(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", value) is not None
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
@@ -572,32 +580,70 @@ class DynamoRegistry:
         """Release this authenticated customer's expired local reservation."""
         if not isinstance(tenant_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tenant_id):
             raise RegistryConflict("customer chat owner is invalid")
-        if type(auth_epoch) is not int or not 0 <= auth_epoch < 2**63:
+        if not _valid_epoch(auth_epoch):
             raise RegistryConflict("customer chat epoch is invalid")
         auth_guard = self._active_tenant_guard(tenant_id, expected_epoch=auth_epoch)
-        pointer = self.table.get_item(Key=_chat_marker(tenant_id), ConsistentRead=True).get("Item")
+        return self._recover_customer_chat(tenant_id, auth_epoch, [auth_guard])
+
+    def reconcile_withdrawn_customer_chat(self, execution_id: str, *, subject: str, request_id: str,
+                                          deletion_registry_table: str, expected_locked_epoch: int) -> bool:
+        """Close one reviewed expired chat under the matching withdrawal lock."""
+        if (not isinstance(subject, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", subject)
+                or not _canonical_uuid(execution_id) or not _canonical_uuid(request_id)
+                or not _valid_epoch(expected_locked_epoch)
+                or not self.auth_table or not isinstance(deletion_registry_table, str) or not deletion_registry_table
+                or deletion_registry_table in {self.auth_table, self.table_name}):
+            raise ValueError("explicit chat withdrawal reconciliation scope required")
+        lock = {"ConditionCheck": {"TableName": self.auth_table, "Key": self._av({"pk": f"USER#{subject}"}),
+            "ConditionExpression": ("suspended = :yes AND deletion_lock_request = :request AND #epoch = :epoch "
+                                    "AND withdrawal_request_id = :request AND #withdrawal_status = :deleting"),
+            "ExpressionAttributeNames": {"#epoch": "epoch", "#withdrawal_status": "withdrawal_status"},
+            "ExpressionAttributeValues": self._av({":yes": True, ":request": request_id,
+                                                    ":epoch": expected_locked_epoch, ":deleting": "DELETING"}),
+            "ReturnValuesOnConditionCheckFailure": "NONE"}}
+        request = self._withdrawal_request_guard(deletion_registry_table, request_id)
+        return self._recover_customer_chat(subject, expected_locked_epoch, [lock, request], exact_execution=execution_id)
+
+    def _recover_customer_chat(self, tenant_id: str, current_epoch: int, guards: list[dict], *,
+                               exact_execution: str | None = None) -> bool:
+        pointer_key = _chat_marker(tenant_id)
+        pointer = self.table.get_item(Key=pointer_key, ConsistentRead=True,
+            ProjectionExpression="pk, sk, chat_execution_id, chat_auth_epoch, chat_recover_after").get("Item")
         if pointer is None:
-            return True
+            # The paired markers are introduced together. Exact recovery
+            # cannot prove ownership or expiration for a pre-pair reservation.
+            return exact_execution is None
         execution_id = pointer.get("chat_execution_id")
+        if exact_execution is not None and execution_id != exact_execution:
+            return False
         old_epoch = pointer.get("chat_auth_epoch")
         recover_after = pointer.get("chat_recover_after")
-        if (not isinstance(execution_id, str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", execution_id)
-                or type(old_epoch) not in (int, Decimal) or not 0 <= old_epoch < 2**63 or old_epoch != int(old_epoch)
+        if ((pointer.get("pk"), pointer.get("sk")) != (pointer_key["pk"], pointer_key["sk"])
+                or not _canonical_uuid(execution_id)
+                or type(old_epoch) not in (int, Decimal) or not 0 <= old_epoch <= current_epoch or old_epoch != int(old_epoch)
                 or type(recover_after) not in (int, Decimal) or not 0 < recover_after < 2**63
                 or recover_after != int(recover_after)):
             raise RegistryConflict("customer chat marker is invalid")
         now = int(datetime.now(timezone.utc).timestamp())
         if recover_after > now:
             return False
-        row = self._get("EXEC", execution_id)
-        if (not row or row.get("state") != "RESERVED" or row.get("reserved_provider") != "ollama"
+        execution_key = _key("EXEC", execution_id)
+        row = self.table.get_item(Key=execution_key, ConsistentRead=True,
+            ProjectionExpression=("pk, sk, #s, #v, reserved_provider, tenant_id, chat_auth_epoch, feature, "
+                                  "model_id, estimated_cost_usd, credential_id, external_dispatch_protocol"),
+            ExpressionAttributeNames={"#s": "state", "#v": "version"}).get("Item")
+        if (not row or (row.get("pk"), row.get("sk")) != (execution_key["pk"], execution_key["sk"])
+                or row.get("state") != "RESERVED" or row.get("reserved_provider") != "ollama"
                 or row.get("tenant_id") != tenant_id
                 or type(row.get("chat_auth_epoch")) not in (int, Decimal) or row["chat_auth_epoch"] != old_epoch
                 or row.get("feature") != Feature.GENERAL_GUIDE.value or row.get("model_id") != "llama3.1:8b"
                 or row.get("estimated_cost_usd") != 0 or row.get("credential_id") is not None
                 or "external_dispatch_protocol" in row):
             raise RegistryConflict("customer chat reservation does not match its marker")
-        execution_key = _key("EXEC", execution_id)
+        try:
+            version = history_integer(row.get("version"), 1, 2**63 - 2)
+        except ValueError as error:
+            raise RegistryConflict("customer chat reservation version is invalid") from error
         update = {"Update": {"TableName": self.table_name, "Key": self._av(execution_key),
             "UpdateExpression": ("SET #s = :final, #v = #v + :one, actual_cost_usd = :actual, "
                                  "settlement_status = :settlement, result_suppressed = :suppressed"),
@@ -608,7 +654,7 @@ class DynamoRegistry:
                                     "AND attribute_not_exists(external_dispatch_protocol)"),
             "ExpressionAttributeNames": {"#s": "state", "#v": "version"},
             "ExpressionAttributeValues": self._av({":reserved": "RESERVED", ":final": "FAILED", ":one": 1,
-                ":v": self._read_versions[execution_key["pk"]], ":tenant": tenant_id,
+                ":v": version, ":tenant": tenant_id,
                 ":chat_epoch": old_epoch, ":provider": "ollama", ":actual": Decimal("0"),
                 ":feature": Feature.GENERAL_GUIDE.value, ":model": "llama3.1:8b", ":null_type": "NULL",
                 ":settlement": "SETTLED", ":suppressed": True}),
@@ -617,7 +663,7 @@ class DynamoRegistry:
         marker = deletes[1]["Delete"]
         marker["ConditionExpression"] += " AND chat_recover_after = :deadline AND chat_recover_after <= :now"
         marker["ExpressionAttributeValues"].update(self._av({":deadline": recover_after, ":now": now}))
-        actions = [update, *deletes, auth_guard]
+        actions = [update, *deletes, *guards]
         try:
             self.client.transact_write_items(TransactItems=actions,
                 ClientRequestToken=_transaction_token(self.table_name, "recover-chat", execution_id, actions))
@@ -636,6 +682,14 @@ class DynamoRegistry:
                         "ExpressionAttributeValues": self._av({":execution": execution_id, ":chat_epoch": epoch}),
                         "ReturnValuesOnConditionCheckFailure": "NONE"}},
         ]
+
+    def _withdrawal_request_guard(self, table_name: str, request_id: str) -> dict:
+        return {"ConditionCheck": {"TableName": table_name,
+            "Key": self._av({"pk": "REGISTRY", "sk": f"REQ#{request_id}"}),
+            "ConditionExpression": "#status = :deleting AND request_id = :request AND attribute_not_exists(reconciliation_hold_until)",
+            "ExpressionAttributeNames": {"#status": "status"},
+            "ExpressionAttributeValues": self._av({":deleting": "DELETING", ":request": request_id}),
+            "ReturnValuesOnConditionCheckFailure": "NONE"}}
 
     def active_execution_keys(self, tenant_id: str, limit: int = 100, cursor: str | None = None) -> dict:
         if not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 128 or \
@@ -1181,12 +1235,7 @@ class DynamoRegistry:
                 **({"ExpressionAttributeNames": blocked_names} if blocked_names else {}),
                 "ReturnValuesOnConditionCheckFailure": "NONE"}}]
         if withdrawal_lock is not None:
-            actions.append({"ConditionCheck": {"TableName": registry,
-                "Key": self._av({"pk": "REGISTRY", "sk": f"REQ#{request_id}"}),
-                "ConditionExpression": "#status = :deleting AND request_id = :request AND attribute_not_exists(reconciliation_hold_until)",
-                "ExpressionAttributeNames": {"#status": "status"},
-                "ExpressionAttributeValues": self._av({":deleting": "DELETING", ":request": request_id}),
-                "ReturnValuesOnConditionCheckFailure": "NONE"}})
+            actions.append(self._withdrawal_request_guard(registry, request_id))
         token = _transaction_token(self.table_name, "finish-blocked", execution_id, actions)
         try:
             self.client.transact_write_items(TransactItems=actions, ClientRequestToken=token)
