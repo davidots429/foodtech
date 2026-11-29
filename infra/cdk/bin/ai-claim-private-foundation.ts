@@ -4,6 +4,8 @@ import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import { addClaimWorkerSubnet } from "./ai-claim-worker-network.js";
+import { adminDynamoPermissions, adminExecutionPermissions, adminPort, adminRefreshPermissions }
+  from "./admin-private-permissions.js";
 import { addCustomerIngressSubnets } from "./customer-web-ingress.js";
 import { Construct } from "constructs";
 import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
@@ -31,6 +33,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
       throw new Error("AI claim private foundation mode must be isolated or cognito-access");
     }
     const cognitoAccess = mode === "cognito-access";
+    const adminEnabled = this.node.tryGetContext("includePrivateAdmin") === "true";
+    if (adminEnabled && !cognitoAccess) {
+      throw new Error("Private administrator connectivity requires the existing Cognito access route");
+    }
     const coreEnabled = this.node.tryGetContext("includeCustomerCoreApi") === "true";
     if (coreEnabled && (!cognitoAccess || !includeCustomerProxy)) {
       throw new Error("Customer Core requires the Cognito route and dedicated customer proxy");
@@ -73,6 +79,15 @@ export class AiClaimPrivateFoundationStack extends Stack {
       `^arn:aws:kms:${region}:${account}:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`, "Reviewed KMS key ARN");
     const envelope = key("ClaimEnvelopeKeyArn"), pseudonym = key("ClaimPseudonymKeyArn"), vault = key("CredentialVaultKeyArn");
     const refreshKey = coreEnabled ? key("CustomerCoreAuthRefreshKeyArn") : undefined;
+    const adminRole = (name: string) => parameter(name, `^arn:aws:iam::${account}:role/[A-Za-z0-9+=,.@_-]{1,64}$`,
+      "Exact role ARN output from the reviewed private administrator task definitions");
+    const admin = adminEnabled ? {
+      api: adminRole("AdminApiRoleArn"),
+      apiExecution: adminRole("AdminApiExecutionRoleArn"),
+      webExecution: adminRole("AdminWebExecutionRoleArn"),
+      refreshKey: key("AdminRefreshKeyArn"),
+    } : undefined;
+    const adminRoles = admin ? [admin.api, admin.apiExecution, admin.webExecution] : [];
     const tls = (name: string, path: string) => parameter(name,
       `^arn:aws:secretsmanager:${region}:${account}:secret:${path}-[a-zA-Z0-9]{6}$`,
       "Reviewed complete Secrets Manager TLS ARN for this peer");
@@ -123,6 +138,18 @@ export class AiClaimPrivateFoundationStack extends Stack {
           assertDescription: "Credential transfer and pseudonym keys must differ" },
       ] : []),
     ] });
+    if (admin) {
+      const otherRoles = [
+        ...(registration ? [registration.role] : []),
+        ...(managedInference ? [`arn:aws:iam::${account}:role/${customerChatInferenceExecutionRole}`] : []),
+      ];
+      const distinct = adminRoles.flatMap((role, index) =>
+        [...adminRoles.slice(index + 1), ...otherRoles].map(other => ({
+          assert: Fn.conditionNot(Fn.conditionEquals(role, other)),
+          assertDescription: "Administrator endpoint role ARNs must match separate reviewed tasks",
+        })));
+      new CfnRule(this, "DistinctAdminRoles", { assertions: distinct });
+    }
     const isolated: ec2.SubnetConfiguration = { name: "isolated", subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 26 };
     const vpc = new ec2.Vpc(this, "Vpc", {
       ipAddresses: ec2.IpAddresses.cidr("10.45.0.0/24"),
@@ -176,6 +203,19 @@ export class AiClaimPrivateFoundationStack extends Stack {
     if (cognitoAccess) {
       business.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "AWS Cognito regional public HTTPS via NAT");
       new CfnOutput(this, "BusinessSubnetId", { value: vpc.privateSubnets[0].subnetId });
+    }
+
+    if (admin) {
+      const adminWeb = group("AdminWeb", "Private administrator web proxy");
+      const adminApi = group("AdminApi", "Private administrator BFF");
+      connectEndpoints(adminWeb);
+      connectEndpoints(adminApi);
+      adminWeb.addEgressRule(adminApi, ec2.Port.tcp(adminPort), "Private administrator API only");
+      adminApi.addIngressRule(adminWeb, ec2.Port.tcp(adminPort), "Only the private administrator web proxy");
+      adminApi.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+      adminApi.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Reviewed Cognito public HTTPS via NAT");
+      new CfnOutput(this, "AdminWebSecurityGroupId", { value: adminWeb.securityGroupId });
+      new CfnOutput(this, "AdminApiSecurityGroupId", { value: adminApi.securityGroupId });
     }
 
     if (coreEnabled) {
@@ -240,9 +280,24 @@ export class AiClaimPrivateFoundationStack extends Stack {
       new CfnOutput(this, "ClaimWorkerSecurityGroupId", { value: worker.securityGroupId });
     }
 
+    // Shared endpoint grants must not bypass the administrator task role-specific grants.
+    const shared = (conditions: Record<string, object>) => admin
+      ? { ...conditions, ArnNotEquals: { "aws:PrincipalArn": adminRoles } } : conditions;
+    const adminEquals = { "aws:PrincipalAccount": account, "aws:RequestedRegion": region };
+    const allowAdmin = (role: string, actions: string[], resource: string,
+      conditions: Record<string, object> = { StringEquals: adminEquals }) =>
+      new iam.PolicyStatement({
+        principals: [new iam.AnyPrincipal()], actions, resources: [resource],
+        conditions: { ...conditions, ArnEquals: { "aws:PrincipalArn": role } },
+      });
+    const adminStartup = admin ? [
+      { role: admin.apiExecution, ...adminExecutionPermissions("bff", account, region) },
+      { role: admin.webExecution, ...adminExecutionPermissions("web", account, region) },
+    ] : [];
+    const adminRefresh = admin ? adminRefreshPermissions(admin.refreshKey, adminEquals, true) : undefined;
     const allow = (actions: string[], resources: string[]) => new iam.PolicyStatement({
       principals: [new iam.AnyPrincipal()], actions, resources,
-      conditions: { StringEquals: { "aws:PrincipalAccount": account } },
+      conditions: shared({ StringEquals: { "aws:PrincipalAccount": account } }),
     });
     const allowRegistration = (actions: string[], resources: string[], conditions: Record<string, object> = {}) =>
       new iam.PolicyStatement({
@@ -273,10 +328,12 @@ export class AiClaimPrivateFoundationStack extends Stack {
       ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
       [`arn:aws:ecr:${region}:${account}:repository/${customerChatModelRepository}`],
     )] : [];
+    const adminPull = adminStartup.map(({ role, pull }) => allowAdmin(role, pull.actions, pull.resource));
     endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [
-      allow(["ecr:GetAuthorizationToken"], ["*"]), pull, ...inferencePull,
+      allow(["ecr:GetAuthorizationToken"], ["*"]), pull, ...inferencePull, ...adminPull,
+      ...adminStartup.map(({ role, token }) => allowAdmin(role, token.actions, token.resource)),
     ], true);
-    endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull, ...inferencePull], true);
+    endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull, ...inferencePull, ...adminPull], true);
     const streams = [
       "aiclaimintake:log-stream:app/App/*", "ai-claim-sweep:log-stream:sweep/claims/*",
       "ai-claim-worker:log-stream:worker/claim/*",
@@ -296,6 +353,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
     }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
+      ...adminStartup.map(({ role, logs }) => allowAdmin(role, logs.actions, logs.resource)),
       ...(managedInference ? [allowInference(["logs:CreateLogStream", "logs:PutLogEvents"],
         customerChatInferenceLogStreams.map(stream =>
           `arn:aws:logs:${region}:${account}:log-group:${customerChatInferenceLogGroup}:log-stream:${stream}`))] : []),
@@ -306,7 +364,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       ]),
       ...(chat ? [chat.core, chat.gateway, chat.relayClient].map(bundle => new iam.PolicyStatement({
         principals: [new iam.AnyPrincipal()], actions: ["secretsmanager:GetSecretValue"], resources: [bundle.secret],
-        conditions: { StringEquals: { "aws:PrincipalAccount": account, "secretsmanager:VersionId": bundle.version } },
+        conditions: shared({ StringEquals: { "aws:PrincipalAccount": account, "secretsmanager:VersionId": bundle.version } }),
       })) : []),
       ...(managedInference ? [allowInference(["secretsmanager:GetSecretValue"], [managedInference.secret],
         { "secretsmanager:VersionId": managedInference.version })] : []),
@@ -315,10 +373,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
       allow(["kms:GenerateMac"], [pseudonym]),
       allow(["kms:GenerateDataKey", "kms:Decrypt"], [envelope]),
       allow(["kms:Decrypt"], [vault]),
+      ...(admin && adminRefresh ? [allowAdmin(admin.api, adminRefresh.actions, adminRefresh.resource, adminRefresh.conditions)] : []),
       ...(refreshKey ? [new iam.PolicyStatement({
         principals: [new iam.AnyPrincipal()], actions: ["kms:GenerateDataKey", "kms:Decrypt"],
         resources: [refreshKey],
-        conditions: customerCoreRefreshConditions({ "aws:PrincipalAccount": account }),
+        conditions: shared(customerCoreRefreshConditions({ "aws:PrincipalAccount": account })),
       })] : []),
       ...(registration ? [
         allowRegistration(["kms:GenerateDataKey"], [vault], {
@@ -367,7 +426,7 @@ export class AiClaimPrivateFoundationStack extends Stack {
       ]) {
         dynamo.addToPolicy(new iam.PolicyStatement({
           principals: [new iam.AnyPrincipal()], actions, resources: [resource],
-          conditions: customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, operation),
+          conditions: shared(customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, operation)),
         }));
       }
     }
@@ -376,12 +435,18 @@ export class AiClaimPrivateFoundationStack extends Stack {
       dynamo.addToPolicy(new iam.PolicyStatement({
         principals: [new iam.AnyPrincipal()], actions: ["dynamodb:GetItem"],
         resources: [`arn:aws:dynamodb:${region}:${account}:table/${customerCoreTierTable}`],
-        conditions: {
+        conditions: shared({
           StringEquals: { "aws:PrincipalAccount": account },
           "ForAllValues:StringLike": { "dynamodb:LeadingKeys": [customerCoreTierKey] },
           Null: { "dynamodb:LeadingKeys": "false" },
-        },
+        }),
       }));
+    }
+
+    if (admin) {
+      for (const { actions, resource, conditions } of adminDynamoPermissions(account, region, adminEquals, true)) {
+        dynamo.addToPolicy(allowAdmin(admin.api, actions, resource, conditions));
+      }
     }
 
     const cluster = new ecs.CfnCluster(this, "Cluster", {

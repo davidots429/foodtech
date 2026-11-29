@@ -629,6 +629,12 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 실제 서비스 실행 검토에는 이 권한 계약과 같은 소스로 발행한 새 BFF 이미지 digest가 필요하다. 실제 업무 역할에서 지정 속성만 조회하는 USER `GetItem`과 티어 대기 `Query`를 확인하고, 투영을 생략하거나 목록 밖 속성을 요청하면 거부되는지 함께 검증한다. 로컬 합성은 실제 역할 권한 결과를 대신하지 않는다.
 
+`includePrivateAdmin=true`는 `cognito-access` 기반에 관리자 웹·BFF 보안 그룹을 추가한다. 검토한 Task 정의 스택의 `AdminApiRoleArn`, `AdminApiExecutionRoleArn`, `AdminWebExecutionRoleArn` 출력을 그대로 입력하고, 그 BFF의 `AdminRefreshKeyArn`을 함께 지정한다. 관리 웹은 격리 서브넷에서 BFF의 TCP 8080과 이미지·로그 시작 경로로 연결한다. BFF에는 기존 DynamoDB Gateway Endpoint와 Cognito 공용 HTTPS에 쓰는 기존 NAT 경로를 연결한다. BFF의 NAT 송신 규칙은 IPv4 TCP 443이며 목적지 DNS 이름을 제한하지 않는다. 관리자 웹에 진입 규칙을 설치하지 않는다.
+
+기존 엔드포인트의 공용 계정 권한에서 관리자 역할 3개를 제외하고, 각 실행 역할에 지정한 ECR 저장소·로그 스트림, BFF 업무 역할에 제한된 DynamoDB와 관리자 갱신 KMS 키를 허용한다. 엔드포인트는 관리자 흐름·세션 키 접두어, 유효한 USER 키 첫 문자, 티어 범위와 관리자 암호화 문맥을 검사한다. 업무 역할의 IAM 정책은 흐름·세션 ID와 KMS 세션 해시의 길이까지 제한한다. 관리자 역할에 Secrets Manager나 SQS 권한을 추가하지 않는다. 이미지 계층은 기존 S3 Gateway Endpoint로 읽는다.
+
+관리자 BFF의 `admin-api.ai-claim.foodtech.internal:8080`은 같은 VPC의 기존 사설 namespace에 실제 BFF를 별도로 등록해야 해석된다. 이 구성은 Cloud Map 등록, 서비스 시작, TLS 종료 또는 진입 경로를 정의하지 않는다. 실제 적용 검토에서 작업 정의 출력과 엔드포인트 입력의 일치, 권한 정책과 실제 역할의 허용·거부, 방화벽과 종료·정리를 별도로 확인한다.
+
 `provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 실행 수 0인 Service를 합성한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 이 정의의 권한 범위는 고객 인증과 현재 플랜 조회이며 다른 업무 저장소 연결과 서비스 시작은 후속 검토로 진행한다.
