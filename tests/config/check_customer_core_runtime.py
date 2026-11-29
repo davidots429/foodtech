@@ -98,8 +98,9 @@ def verify_runtime(template, account):
         assert statement["Resource"] == f"arn:aws:dynamodb:{REGION}:{account}:table/{table}"
         assert statement["Condition"]["ForAllValues:StringLike"] == {"dynamodb:LeadingKeys": keys}
         assert statement["Condition"]["Null"]["dynamodb:LeadingKeys"] == "false"
+    assert "dynamodb:EnclosingOperation" not in business[3]["Condition"]["StringEquals"]
+    assert business[4]["Condition"]["StringEquals"]["dynamodb:EnclosingOperation"] == "TransactWriteItems"
     for statement in business[3:5]:
-        assert statement["Condition"]["StringEquals"]["dynamodb:EnclosingOperation"] == "TransactWriteItems"
         assert statement["Condition"]["StringEqualsIfExists"] == {"dynamodb:ReturnValues": "NONE"}
     assert business[4]["Condition"]["ForAllValues:StringEquals"] == {"dynamodb:Attributes": ["pk", "epoch"]}
     assert business[4]["Condition"]["Null"]["dynamodb:Attributes"] == "false"

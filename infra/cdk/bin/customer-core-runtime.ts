@@ -22,17 +22,20 @@ const listingKey = `${customer}#JOBS`;
 const aggregateKey = `${customer}#AGGREGATE#${"?".repeat(64)}`;
 const cookingKeys = [jobKey, listingKey, aggregateKey];
 export const customerCoreCookingPermissions = [
-  { actions: ["dynamodb:GetItem", "dynamodb:Query"], keys: cookingKeys, transaction: false },
-  { actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], keys: cookingKeys, transaction: true },
-  { actions: ["dynamodb:ConditionCheckItem"], keys: [jobKey, aggregateKey], transaction: true },
+  { actions: ["dynamodb:GetItem", "dynamodb:Query"], keys: cookingKeys, operation: "read" as const },
+  { actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], keys: cookingKeys, operation: "mutation" as const },
+  { actions: ["dynamodb:ConditionCheckItem"], keys: [jobKey, aggregateKey], operation: "condition-check" as const },
 ];
 
-export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>, transaction = false) {
+export function customerCoreKeyConditions(keys: string[], equals: Record<string, string>,
+  operation: "read" | "mutation" | "condition-check" = "read") {
+  // DynamoDB already confines ConditionCheckItem to transactions and does not
+  // evaluate EnclosingOperation for that permission.
   return {
     "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys },
     Null: { "dynamodb:LeadingKeys": "false" },
-    StringEquals: { ...equals, ...(transaction ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}) },
-    ...(transaction ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
+    StringEquals: { ...equals, ...(operation === "mutation" ? { "dynamodb:EnclosingOperation": "TransactWriteItems" } : {}) },
+    ...(operation !== "read" ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
   };
 }
 
@@ -146,11 +149,8 @@ export class CustomerCoreRuntimeStack extends Stack {
     allow(business, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
       table(sessionTable), scopedKeys([sessions]));
     allow(business, ["dynamodb:GetItem"], table(sessionTable), scopedKeys([user, fence]));
-    allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable), {
-      ...scopedKeys([fence]),
-      StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" },
-      StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
-    });
+    allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
+      customerCoreKeyConditions([fence], regional, "condition-check"));
     allow(business, ["dynamodb:UpdateItem"], table(sessionTable), {
       ...scopedKeys([user]),
       "ForAllValues:StringEquals": { "dynamodb:Attributes": ["pk", "epoch"] },
@@ -160,9 +160,10 @@ export class CustomerCoreRuntimeStack extends Stack {
     });
     allow(business, ["dynamodb:GetItem"], table(customerCoreTierTable), scopedKeys([customerCoreTierKey]));
     if (cookingEnabled) {
-      allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable), customerCoreKeyConditions([user], regional, true));
-      for (const { actions, keys, transaction } of customerCoreCookingPermissions) {
-        allow(business, actions, table(customerCoreCookingTable), customerCoreKeyConditions(keys, regional, transaction));
+      allow(business, ["dynamodb:ConditionCheckItem"], table(sessionTable),
+        customerCoreKeyConditions([user], regional, "condition-check"));
+      for (const { actions, keys, operation } of customerCoreCookingPermissions) {
+        allow(business, actions, table(customerCoreCookingTable), customerCoreKeyConditions(keys, regional, operation));
       }
     }
     // Refresh/revoke/TOTP operations use Cognito caller-provided tokens, not IAM.

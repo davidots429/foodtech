@@ -267,10 +267,10 @@ export class AiClaimPrivateFoundationStack extends Stack {
     }
     if (cookingEnabled) {
       const resource = `arn:aws:dynamodb:${region}:${account}:table/${customerCoreCookingTable}`;
-      for (const { actions, keys, transaction } of customerCoreCookingPermissions) {
+      for (const { actions, keys, operation } of customerCoreCookingPermissions) {
         dynamo.addToPolicy(new iam.PolicyStatement({
           principals: [new iam.AnyPrincipal()], actions, resources: [resource],
-          conditions: customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, transaction),
+          conditions: customerCoreKeyConditions(keys, { "aws:PrincipalAccount": account }, operation),
         }));
       }
     }

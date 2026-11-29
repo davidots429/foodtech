@@ -9,15 +9,15 @@ def read(directory, suffix):
     return json.loads((Path(directory) / f"Foodtech{suffix}-dev.template.json").read_text())
 
 
-def condition(keys, principal, transaction):
+def condition(keys, principal, operation):
     return {
         "ForAllValues:StringLike": {"dynamodb:LeadingKeys": keys},
         "Null": {"dynamodb:LeadingKeys": "false"},
         "StringEquals": {
             **principal,
-            **({"dynamodb:EnclosingOperation": "TransactWriteItems"} if transaction else {}),
+            **({"dynamodb:EnclosingOperation": "TransactWriteItems"} if operation == "mutation" else {}),
         },
-        **({"StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}} if transaction else {}),
+        **({"StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}} if operation != "read" else {}),
     }
 
 
@@ -35,11 +35,11 @@ if __name__ == "__main__":
     def work_statements(caller):
         return [
             {"Action": actions, "Resource": table, "Effect": "Allow",
-             "Condition": condition(keys, caller, transaction)}
-            for actions, keys, transaction in [
-                (["dynamodb:GetItem", "dynamodb:Query"], [job, listing, aggregate], False),
-                (["dynamodb:PutItem", "dynamodb:UpdateItem"], [job, listing, aggregate], True),
-                ("dynamodb:ConditionCheckItem", [job, aggregate], True),
+             "Condition": condition(keys, caller, operation)}
+            for actions, keys, operation in [
+                (["dynamodb:GetItem", "dynamodb:Query"], [job, listing, aggregate], "read"),
+                (["dynamodb:PutItem", "dynamodb:UpdateItem"], [job, listing, aggregate], "mutation"),
+                ("dynamodb:ConditionCheckItem", [job, aggregate], "condition-check"),
             ]
         ]
 
@@ -64,7 +64,7 @@ if __name__ == "__main__":
     assert additions == [
         {"Action": "dynamodb:ConditionCheckItem", "Effect": "Allow",
          "Resource": f"arn:aws:dynamodb:{region}:{account}:table/foodtech-auth-sessions-dev",
-         "Condition": condition([f"USER#{uuid}"], role_caller, True)},
+         "Condition": condition([f"USER#{uuid}"], role_caller, "condition-check")},
         *work_statements(role_caller),
     ]
 
