@@ -51,6 +51,7 @@ import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
+import { AiClaimIntakeTaskStack } from "./ai-claim-intake-task.js";
 import { CustomerWebRuntimeStack } from "./customer-web-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
 import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
@@ -1530,7 +1531,9 @@ if (app.node.tryGetContext("provisionAiExecutionRegistry") === "true") {
 }
 if (app.node.tryGetContext("provisionAiClaimIntakeTask") === "true" &&
     app.node.tryGetContext("provisionAiServiceTasks") !== "true") {
-  throw new Error("provisionAiClaimIntakeTask requires provisionAiServiceTasks=true");
+  const intake = new AiClaimIntakeTaskStack(app, `FoodtechAiClaimIntakeTask-${stage}`, { env }, stage);
+  Tags.of(intake).add("Project", "foodtech");
+  Tags.of(intake).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionCredentialVault") === "true") {
   const vault = new CredentialVaultStack(app, `FoodtechCredentialVault-${stage}`, { env });
