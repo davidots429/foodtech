@@ -87,6 +87,21 @@ class AdminContainerTests(unittest.TestCase):
             isolated.save_session(token, Session("customer", "subject", None, "csrf", 1, 0))
 
 
+    def test_only_admin_store_projects_principal_fields(self):
+        for private in (True, False):
+            with self.subTest(private=private), patch("boto3.resource"):
+                store = DynamoAuthStore("table", admin_namespace=private)
+                store.table.get_item.return_value = {"Item": {"pk": "USER#fixture", "epoch": 0}}
+                self.assertEqual(store.principal_record("fixture")["epoch"], 0)
+                arguments = {"Key": {"pk": "USER#fixture"}, "ConsistentRead": True}
+                if private:
+                    arguments.update(
+                        ProjectionExpression="pk, #epoch, suspended, deletion_lock_request, admin_blocked",
+                        ExpressionAttributeNames={"#epoch": "epoch"},
+                    )
+                store.table.get_item.assert_called_once_with(**arguments)
+
+
 class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = MemoryStore()
@@ -172,6 +187,24 @@ class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
             })
             revoke.assert_called_once_with("admin123", "refresh-token")
             self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
+
+    async def test_valid_admin_totp_missing_principal_never_enrolls(self):
+        self.store.principals.clear()
+        flow_id = "known-fixture-flow"
+        self.store.save_flow(flow_id, LoginFlow("admin_totp", "demo@example.test", "challenge", int(time.time()) + 60))
+        self.client.cookies.set(auth.FLOW_COOKIE, flow_id)
+        claims = [{"sub": "demo-admin"}, {"sub": "demo-admin", "cognito:groups": ["foodtech-admin"]}]
+        with (patch.object(auth, "_admin_totp_auth", return_value={
+                    "AuthenticationResult": {"IdToken": "id", "AccessToken": "access"},
+                }),
+              patch.object(auth, "_claims", side_effect=claims),
+              patch.object(self.store, "enrollment_fence") as fence,
+              patch.object(self.store, "enroll_principal") as enroll):
+            response = await self.client.post("/api/auth/admin/totp", json={"code": "123456"})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.store.sessions, {})
+        fence.assert_not_called()
+        enroll.assert_not_called()
 
     async def test_malformed_login_body_never_returns_submitted_values(self):
         fixture_value = "sensitive-test-input"

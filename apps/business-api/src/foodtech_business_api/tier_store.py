@@ -173,6 +173,8 @@ class DynamoTierStore:
         # Bound work when many deleted or stale index entries are still visible.
         for _ in range(10):
             args = {'IndexName': 'PendingRequests', 'KeyConditionExpression': Key('queue_status').eq('REQUESTED'),
+                    'Select': 'SPECIFIC_ATTRIBUTES',
+                    'ProjectionExpression': 'pk, sk, subject, application_id',
                     'Limit': limit, 'ScanIndexForward': True}
             if cursor is not None:
                 args['ExclusiveStartKey'] = cursor
@@ -186,7 +188,11 @@ class DynamoTierStore:
                 if not current or current.get('subject') != subject or current.get('status') != 'REQUESTED' or \
                         current.get('application_id') != indexed.get('application_id'):
                     continue
-                principal = self.auth_table.get_item(Key={'pk': f'USER#{subject}'}, ConsistentRead=True).get('Item', {})
+                principal = self.auth_table.get_item(
+                    Key={'pk': f'USER#{subject}'}, ConsistentRead=True,
+                    ProjectionExpression='pk, #epoch, suspended, deletion_lock_request',
+                    ExpressionAttributeNames={'#epoch': 'epoch'},
+                ).get('Item', {})
                 if principal.get('suspended') or 'deletion_lock_request' in principal:
                     continue
                 if self.require_principal:

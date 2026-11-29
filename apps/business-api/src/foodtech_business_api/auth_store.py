@@ -304,7 +304,11 @@ class DynamoAuthStore:
         return record if record is not None else {"epoch": 0}
 
     def principal_record(self, subject: str) -> dict | None:
-        return self.table.get_item(Key={"pk": f"USER#{subject}"}, ConsistentRead=True).get("Item")
+        projection = ({
+            "ProjectionExpression": "pk, #epoch, suspended, deletion_lock_request, admin_blocked",
+            "ExpressionAttributeNames": {"#epoch": "epoch"},
+        } if self._namespace == "ADMIN#" else {})
+        return self.table.get_item(Key={"pk": f"USER#{subject}"}, ConsistentRead=True, **projection).get("Item")
 
 
     def enrollment_fence(self) -> int:
