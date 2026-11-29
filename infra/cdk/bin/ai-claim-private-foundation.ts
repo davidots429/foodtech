@@ -3,12 +3,13 @@ import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
+import { customerWebRepositoryName, customerWebLogGroupName } from "./customer-web-runtime.js";
 import { claimIntakeTlsName, claimBusinessTlsName } from "./ai-claim-intake-tls.js";
 
 export class AiClaimPrivateFoundationStack extends Stack {
   override get availabilityZones(): string[] { return [Fn.ref("AvailabilityZone")]; }
 
-  constructor(scope: Construct, id: string, props: StackProps, stage: string, mode: string) {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string, mode: string, includeCustomerProxy: boolean) {
     super(scope, id, props);
     const { account, region } = this;
     if (stage !== "dev" || Token.isUnresolved(account) || !/^\d{12}$/.test(account) || region !== "ap-southeast-2") {
@@ -72,11 +73,19 @@ export class AiClaimPrivateFoundationStack extends Stack {
     const business = group("BusinessApi", "Private Business API client for the AI intake service");
     const maintenance = group("Maintenance", "Isolated AI claim expiry sweep and approved AWS metadata probes");
     const endpoints = group("Endpoints", "Private AWS APIs for the AI claim trial");
-    for (const client of [business, maintenance]) {
+    const connectEndpoints = (client: ec2.ISecurityGroup) => {
       client.addEgressRule(endpoints, ec2.Port.tcp(443), "Private AWS API traffic");
       endpoints.addIngressRule(client, ec2.Port.tcp(443), "Specific trial task group");
       client.addEgressRule(ec2.Peer.prefixList(s3Prefix), ec2.Port.tcp(443), "Private ECR image layer route");
+    };
+    for (const client of [business, maintenance]) {
+      connectEndpoints(client);
       client.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
+    }
+    if (includeCustomerProxy) {
+      const customerProxy = group("CustomerProxy", "Customer web private proxy");
+      connectEndpoints(customerProxy);
+      new CfnOutput(this, "CustomerProxySecurityGroupId", { value: customerProxy.securityGroupId });
     }
 
     if (cognitoAccess) {
@@ -94,8 +103,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
       });
       for (const item of policy) result.addToPolicy(item);
     };
-    const repositories = ["ai-gateway", "business-api"].map(name =>
-      `arn:aws:ecr:${region}:${account}:repository/foodtech/${name}`);
+    const names = ["foodtech/ai-gateway", "foodtech/business-api"];
+    if (includeCustomerProxy) names.push(customerWebRepositoryName);
+    const repositories = names.map(name => `arn:aws:ecr:${region}:${account}:repository/${name}`);
     const pull = allow(["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"], repositories);
     endpoint("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR, [allow(["ecr:GetAuthorizationToken"], ["*"]), pull]);
     endpoint("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER, [pull]);
@@ -104,6 +114,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
       "ai-claim-worker:log-stream:worker/claim/*",
       "claim-business-api:log-stream:app/business/*",
     ].map(path => `arn:aws:logs:${region}:${account}:log-group:/foodtech/dev/${path}`);
+    if (includeCustomerProxy) {
+      streams.push(`arn:aws:logs:${region}:${account}:log-group:${customerWebLogGroupName}:log-stream:app/web/*`);
+    }
     endpoint("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS, [
       allow(["logs:CreateLogStream", "logs:PutLogEvents"], streams),
     ]);

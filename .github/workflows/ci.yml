@@ -351,6 +351,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimBusinessNetwork-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAiClaimBusinessNetwork=true -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access --output /tmp/foodtech-claim-business-network-cdk > /dev/null
           python3 ../../tests/config/check_ai_claim_business_network.py /tmp/foodtech-claim-business-network-cdk/FoodtechAiClaimBusinessNetwork-dev.template.json /tmp/foodtech-claim-business-network-cdk/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
+      - name: Check private customer web deployment and image access
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerWebRuntime-dev FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionCustomerWebRuntime=true -c provisionAiClaimPrivateFoundation=true -c includeCustomerWebProxy=true --output /tmp/foodtech-customer-web-runtime-cdk > /dev/null
+          python3 ../../tests/config/check_customer_web_runtime.py /tmp/foodtech-customer-web-runtime-cdk/FoodtechCustomerWebRuntime-dev.template.json /tmp/foodtech-customer-web-runtime-cdk/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-ai-claim-private-foundation/FoodtechAiClaimPrivateFoundation-dev.template.json 123456789012
       - name: Check bounded AI Claim Check expiry sweep task
         working-directory: infra/cdk
         run: |

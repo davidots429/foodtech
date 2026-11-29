@@ -12,6 +12,9 @@ FROM ghcr.io/nginx/nginx-unprivileged:1.30.8-alpine@sha256:637c35e46af7bc0dd3d3b
 COPY --from=build /app/apps/customer-web/dist /usr/share/nginx/html
 COPY infra/containers/customer-web.nginx.conf.template /etc/nginx/customer-web.conf.template
 COPY --chmod=755 infra/containers/customer-web-entrypoint.sh /usr/local/bin/customer-web-entrypoint
+USER 0:0
+RUN chmod 1777 /tmp
+VOLUME ["/tmp"]
 USER 101:101
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/customer-web-entrypoint"]

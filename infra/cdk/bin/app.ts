@@ -51,6 +51,7 @@ import { SourceGrantRuntimeStack } from "./source-grant-runtime.js";
 import { SourceAccessProofTaskStack } from "./source-access-proof-task.js";
 import { AiClaimQueueStack } from "./ai-claim-queue.js";
 import { aiClaimIntake } from "./ai-claim-intake.js";
+import { CustomerWebRuntimeStack } from "./customer-web-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
 import { AiClaimBusinessTaskStack } from "./ai-claim-business-task.js";
 import { AiClaimIntakeNetworkStack } from "./ai-claim-intake-network.js";
@@ -79,9 +80,15 @@ if (app.node.tryGetContext("provisionAiClaimIntakeTls") === "true") {
 }
 if (app.node.tryGetContext("provisionAiClaimPrivateFoundation") === "true") {
   const mode = app.node.tryGetContext("aiClaimPrivateFoundationMode") ?? "isolated";
-  const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage, mode);
+  const includeCustomerProxy = app.node.tryGetContext("includeCustomerWebProxy") === "true";
+  const foundation = new AiClaimPrivateFoundationStack(app, `FoodtechAiClaimPrivateFoundation-${stage}`, { env }, stage, mode, includeCustomerProxy);
   Tags.of(foundation).add("Project", "foodtech");
   Tags.of(foundation).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionCustomerWebRuntime") === "true") {
+  const runtime = new CustomerWebRuntimeStack(app, `FoodtechCustomerWebRuntime-${stage}`, { env }, stage);
+  Tags.of(runtime).add("Project", "foodtech");
+  Tags.of(runtime).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionAiClaimBusinessNetwork") === "true") {
   const network = new AiClaimBusinessNetworkStack(app, `FoodtechAiClaimBusinessNetwork-${stage}`, { env }, stage);

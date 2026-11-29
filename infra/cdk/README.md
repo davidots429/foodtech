@@ -583,3 +583,7 @@ Task는 시작 후 프라이빗 8080에서 동작한다. 실행하려면 기존 
 `provisionAiClaimBusinessNetwork=true`는 전용 업무 API ECS Service와 프라이빗 Cloud Map 레코드를 정의한다. 기반 스택의 VPC·클러스터·업무 그룹, 기존 접수 스택의 `ClaimNamespaceId`, 고객 프록시 그룹, 검토된 Task revision을 연결한다. 서비스의 기본 수는 0이며 공인 IP가 없다. 프록시의 `FOODTECH_CLAIM_API_UPSTREAM`에는 `CustomerClaimApiUpstream` 출력인 `business.ai-claim.foodtech.internal:8080`을 전달한다. 프록시와 업무 그룹 사이의 8080만 추가한다.
 
 기반 스택의 기본 모드는 `isolated`다. `aiClaimPrivateFoundationMode=cognito-access`는 지정 Cognito Pool의 계정 상태를 실제로 확인해야 하는 개발 시험을 위해 별도의 업무용 사설 서브넷과 NAT를 추가한다. `BusinessSubnetId` 출력을 업무 서비스에 사용한다. 접수·정리 Task용 서브넷과 AWS 인터페이스 엔드포인트는 격리 영역에 둔다. S3와 DynamoDB Gateway Endpoint는 두 사설 경로에 연결한다. NAT 경로에서는 업무 그룹에만 IPv4 TCP 443 송신을 허용한다. 이 규칙은 DNS 이름을 제한하지 않으며 업무 역할의 Cognito 권한은 지정 Pool의 고객 상태 조회에 한정된다. 실제 적용 전 VPC·Namespace·두 그룹의 일치, 접근 경로 및 NAT 운영·정리 범위를 검토한다.
+
+`provisionCustomerWebRuntime=true`는 고정 고객 웹 이미지의 Task와 사설 Fargate Service를 정의한다. 실행 역할은 고객 웹 ECR pull과 전용 로그만 허용하며 애플리케이션 Task 역할은 없다. 비루트 컨테이너의 읽기 전용 파일시스템에 쓰기 가능한 임시 `/tmp`를 연결한다. 실행 수 기본값은 0이다.
+
+`includeCustomerWebProxy=true`인 AI Claim 기반 스택의 고객 프록시 그룹을 사용한다. 해당 그룹에는 AWS 엔드포인트 및 이미지 계층 접근을 부여한다. 기존 고객 API의 사설 DNS·포트·보안 그룹, 동일 VPC의 HTTPS 종료 계층 그룹과 기존 ALB IP Target Group을 전달한다. Target Group은 HTTP 8080, `/healthz`, 성공 코드 204를 사용한다. 외부 AI 연결은 `FoodtechAiClaimBusinessNetwork-dev`에서 같은 프록시 그룹으로 연결한다. HTTPS 리스너를 만들거나 서비스를 실행하는 작업에는 별도 검토가 필요하다.
