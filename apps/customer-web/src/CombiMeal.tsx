@@ -162,7 +162,12 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
     if (requestActive.current) return;
     requestActive.current = true;
     setBusy(true); setError("");
-    try { setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(lookup.trim())}`)); setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare(""); }
+    try {
+      const opened = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(lookup.trim())}`);
+      setMeal(current => current?.meal.meal_batch_id === opened.meal.meal_batch_id &&
+        current.meal.version > opened.meal.version ? current : opened);
+      setSelectedProducts(null); setSelectionNote(""); setSampleLayout("THREE_SHELVES"); setMackerelPanTare("");
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : "배치를 찾지 못했습니다."); }
     finally { requestActive.current = false; setBusy(false); }
   }
