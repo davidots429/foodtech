@@ -169,6 +169,19 @@ jobs:
             test "$status" -eq 1
             test "$output" = 'Deletion audit resume stopped. Inspect the reserved command before retrying.'
           fi
+      - name: Verify disabled withdrawal expiry worker before obtaining AWS credentials
+        if: inputs.operation == 'publish'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          WORKLOAD: ${{ steps.target.outputs.workload }}
+        run: |
+          if [ "$WORKLOAD" = maintenance ]; then
+            status=0
+            output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.withdrawal_expiry_worker 2>&1) || status=$?
+            test "$status" -eq 2
+            test "$output" = 'Explicit synthetic withdrawal scope and task configuration are required.'
+          fi
       - name: Verify patched maintenance library before obtaining AWS credentials
         if: inputs.operation == 'publish'
         env:

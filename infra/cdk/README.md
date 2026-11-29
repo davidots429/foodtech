@@ -653,6 +653,8 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 `includeCustomerCoreWithdrawal=true`는 기본 비활성 상태인 고객의 탈퇴 신청·취소 경로를 Core 서비스에 포함한다. Core 업무 역할의 기존 인증 테이블 갱신에 필요한 탈퇴 필드만 추가한다. 접근 전용과 서비스 모드에서 이 옵션을 동일하게 검토한다. 합성 계정으로 신청·취소와 삭제 잠금 경합을 검증하고, 실제 고객에게 열기 전에 유예 만료 후 삭제 경로의 승인과 실행 증거를 확인한다.
 
+`provisionWithdrawalExpiryTask=true`는 Sydney 개발 계정에 합성 탈퇴 만료 검증용 태스크 정의, 업무·실행 역할과 7일 로그를 합성한다. 유지보수 이미지 digest, 사전에 부재를 확인한 합성 USER·요청·Vault·Capsule, 기존 세 테이블의 암호화 키와 별도 삭제 locator 키가 필요하다. 역할은 합성 레지스트리 파티션 `SYNTHETIC_WITHDRAWAL#<요청 UUID>`에만 기록한다. 태스크는 기본 비활성이며 검토된 사설 네트워크와 별도 실행 승인을 사용한다. 합성 잠금 상태와 암호화 기록의 확인·정리까지를 시험 범위로 두고, 실제 만료 발견 작업과 일반 삭제 레지스트리의 처리는 그 이후에 검증한다.
+
 고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.
 
 스택은 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트, 추론 서버의 빈 Secret과 전용 KMS 키를 마련한다. 실제 값의 등록은 별도 검토를 거쳐 진행한다. 각 런타임은 자기 번들의 검토한 버전만 사용하며, 추론 호스트에는 AWS 업무 역할을 부여하지 않는다.
