@@ -1,5 +1,6 @@
 """Bounded LiteLLM calls with per-request keys and no provider error text."""
 
+import asyncio
 import math
 import os
 from contextlib import asynccontextmanager
@@ -99,7 +100,11 @@ class LiteLLMProvider:
                 version = httpx.URL(default_url).path.split("/")[1]
                 base = f"{base}/{version}"
             model_info, _ = responses_api_bridge_check(model_id, prefix, api_base=base)
-            async with _provider_client(base, key, use_openai_sdk=provider == "openai") as client:
+            # Transport timeouts apply to individual I/O operations. Bound the
+            # complete request as well so a slow response cannot use the SQS lease.
+            async with asyncio.timeout(_TIMEOUT), _provider_client(
+                base, key, use_openai_sdk=provider == "openai",
+            ) as client:
                 if provider == "openai" and model_info.get("mode") == "responses":
                     # Responses-only models use the same guarded OpenAI SDK client.
                     response = await client.responses.create(
@@ -136,7 +141,7 @@ class LiteLLMProvider:
             raise ProviderFailure("PROVIDER_AUTH_FAILED") from None
         except (litellm.RateLimitError, RateLimitError):
             raise ProviderFailure("PROVIDER_RATE_LIMITED") from None
-        except (litellm.Timeout, APITimeoutError):
+        except (TimeoutError, litellm.Timeout, APITimeoutError):
             raise ProviderFailure("PROVIDER_TIMEOUT") from None
         except Exception:
             raise ProviderFailure("PROVIDER_CALL_FAILED") from None
