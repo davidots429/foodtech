@@ -651,6 +651,8 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 기반 스택의 `includeCustomerCoreApi=true`는 `cognito-access` 모드와 `includeCustomerWebProxy=true`를 요구한다. Core는 공인 IP 없이 기존 NAT의 IPv4 TCP 443 경로로 Cognito에 접속하고, AWS 로그·KMS·DynamoDB 요청에 기반 스택의 엔드포인트를 사용한다. Core와 기반 스택에 동일한 고객 세션 갱신 키 ARN을 지정하고 실제 키 정책의 허용을 확인한다. 기반 스택의 `CustomerCoreBusinessRoleArn`에는 Core 스택 출력의 정확한 업무 역할 ARN을 전달한다. 해당 출력은 `access-only`와 `service` 모드에서 같은 역할을 가리킨다. 엔드포인트는 PrivateLink의 와일드카드 규칙을 충족하는 키 계열과 고정 역할을 검사하며, 업무 역할은 상세 키 형태·길이, 속성 및 트랜잭션 조건을 계속 검사한다. 실행 전 공유 인증 테이블, 별도 `FoodtechTierRequests-dev` 스택의 `foodtech-tier-requests-dev` 테이블, 등록된 Cognito HTTPS 콜백을 확인한다. 첫 로그인에 필요한 `CONTROL#PRINCIPAL_ENROLLMENT`는 권한이 분리된 유지보수 경로로 초기화한다. 기본 Core 경로의 권한은 고객 인증, 현재 플랜 조회와 시연 플랜 신청 저장을 지원한다. 신청은 인증 테이블의 USER 상태를 확인하고 신청 레코드 두 건을 같은 DynamoDB 트랜잭션으로 기록한다. 서비스 시작은 별도로 검토한다.
 
+`includeCustomerCoreWithdrawal=true`는 기본 비활성 상태인 고객의 탈퇴 신청·취소 경로를 Core 서비스에 포함한다. Core 업무 역할의 기존 인증 테이블 갱신에 필요한 탈퇴 필드만 추가한다. 접근 전용과 서비스 모드에서 이 옵션을 동일하게 검토한다. 합성 계정으로 신청·취소와 삭제 잠금 경합을 검증하고, 실제 고객에게 열기 전에 유예 만료 후 삭제 경로의 승인과 실행 증거를 확인한다.
+
 고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.
 
 스택은 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트, 추론 서버의 빈 Secret과 전용 KMS 키를 마련한다. 실제 값의 등록은 별도 검토를 거쳐 진행한다. 각 런타임은 자기 번들의 검토한 버전만 사용하며, 추론 호스트에는 AWS 업무 역할을 부여하지 않는다.

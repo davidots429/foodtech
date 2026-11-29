@@ -337,7 +337,7 @@ class DynamoAuthStore:
 
     def withdrawal_transition(self, *, subject, request_id, now, action, expected_epoch=None):
         from .account_withdrawal import DynamoWithdrawalStore
-        return DynamoWithdrawalStore(table=self.table).transition(
+        return DynamoWithdrawalStore(table=self.table, customer_scope=self._namespace == "CUSTOMER#").transition(
             subject=subject, request_id=request_id, now=now, action=action, expected_epoch=expected_epoch)
 
 

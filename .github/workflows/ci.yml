@@ -427,6 +427,8 @@ jobs:
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups "${combi_flags[@]}" -c customerCoreRuntimeMode=access-only --output /tmp/foodtech-core-combi-access > /dev/null
           npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups "${combi_flags[@]}" --output /tmp/foodtech-core-combi-service > /dev/null
           python3 ../../tests/config/check_customer_core_runtime.py --access-only /tmp/foodtech-core-combi-access /tmp/foodtech-core-combi-service
+          npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups "${combi_flags[@]}" -c includeCustomerCoreWithdrawal=true --output /tmp/foodtech-core-withdrawal > /dev/null
+          python3 ../../tests/config/check_customer_core_runtime.py --withdrawal /tmp/foodtech-core-combi-service /tmp/foodtech-core-withdrawal "$CDK_DEFAULT_ACCOUNT"
           for tls in includeCustomerLocalChat includePrivateCredentialRegistration; do
             if npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechCustomerCoreRuntime-dev --strict --no-lookups -c provisionCustomerCoreRuntime=true -c customerCoreRuntimeMode=access-only -c "$tls=true" --output "/tmp/foodtech-core-invalid-$tls" > /tmp/foodtech-core-acl-error 2>&1; then
               exit 1

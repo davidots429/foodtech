@@ -108,11 +108,14 @@ class DynamoWithdrawalStore:
     sampled by the controller immediately before this call, never from a body.
     A condition failure requires a fresh authenticated request or worker retry.
     """
-    def __init__(self, *, table):
+    def __init__(self, *, table, customer_scope=False):
         self.table = table
+        self.customer_scope = customer_scope
 
     def transition(self, *, subject, request_id, now, action, expected_epoch=None):
         _identity(subject, request_id, now)
+        if self.customer_scope and (action not in ('request', 'cancel') or expected_epoch is None):
+            raise WithdrawalConflict('customer withdrawal requires an authorized session')
         key = {'pk': f'USER#{subject}'}
         record = self.table.get_item(Key=key, ConsistentRead=True).get('Item')
         changes = withdrawal_change(record, subject=subject, request_id=request_id, now=now,
@@ -121,8 +124,12 @@ class DynamoWithdrawalStore:
             return record
         names = {'#epoch': 'epoch'}
         values = {':observed_epoch': record['epoch']}
-        conditions = ['attribute_exists(pk)', '#epoch = :observed_epoch',
-                      'attribute_not_exists(deletion_lock_request)']
+        conditions = ['attribute_exists(pk)', '#epoch = :observed_epoch']
+        # A customer read already rejects an existing lock. Both deletion
+        # lock writers advance epoch atomically with the lock, so this CAS
+        # also rejects a concurrent lock without granting writes to that field.
+        if not self.customer_scope:
+            conditions.append('attribute_not_exists(deletion_lock_request)')
         # Compare lifecycle and suspension fields as well as the authorization
         # epoch; never remove an administrative suspension observed concurrently.
         for index, field in enumerate(('suspended', 'withdrawal_status', 'withdrawal_request_id',
@@ -141,8 +148,9 @@ class DynamoWithdrawalStore:
             names[name], values[token] = field, value
             updates.append(f'{name} = {token}')
         try:
-            return self.table.update_item(Key=key, UpdateExpression='SET ' + ', '.join(updates),
+            result = self.table.update_item(Key=key, UpdateExpression='SET ' + ', '.join(updates),
                 ConditionExpression=' AND '.join(conditions), ExpressionAttributeNames=names,
-                ExpressionAttributeValues=values, ReturnValues='ALL_NEW')['Attributes']
+                ExpressionAttributeValues=values, ReturnValues='NONE' if self.customer_scope else 'ALL_NEW')
+            return {**record, **changes} if self.customer_scope else result['Attributes']
         except self.table.meta.client.exceptions.ConditionalCheckFailedException:
             raise WithdrawalConflict('account changed during withdrawal') from None
