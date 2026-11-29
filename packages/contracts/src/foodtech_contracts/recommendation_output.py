@@ -13,6 +13,32 @@ from .recommendation_guard import Evidence, JeyukProposal, TonkatsuProposal, jey
 SCHEMA_VERSION = "synthetic-recommendation-output-v1"
 MAX_OUTPUT_BYTES = 16_384
 
+_FIXED_FIELDS = {
+    "TONKATSU": {"temperature_c": "number", "duration_seconds": "integer"},
+    "JEYUK": {
+        "temperature_c": "number",
+        "rpm": "number",
+        "duration_seconds": "integer",
+        "load_kg": "number",
+        "vegetable_interval_seconds": "integer",
+        "sauce_interval_seconds": "integer",
+    },
+}
+
+
+def recommendation_schema(fields: dict) -> dict:
+    return {
+        "type": "object",
+        "properties": {name: ({"type": kind} if isinstance(kind, str) else kind) for name, kind in fields.items()},
+        "required": list(fields),
+        "additionalProperties": False,
+    }
+
+
+def fixed_recommendation_schema(feature: str) -> dict:
+    """Return the exact wire schema for a fixed-schema recommendation feature."""
+    return recommendation_schema(_FIXED_FIELDS[feature])
+
 
 @dataclass(frozen=True)
 class TonkatsuBaseline:
@@ -55,16 +81,27 @@ def _integer(value):
     return value
 
 
+def _reject_constant(_: str):
+    raise ValueError("nonfinite")
+
+
+def parse_recommendation_output(raw: str) -> dict:
+    """Parse the bounded JSON object passed to the recommendation validators."""
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_OUTPUT_BYTES:
+        raise ValueError("invalid output size")
+    value = json.loads(raw, parse_float=Decimal, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    if not isinstance(value, dict):
+        raise ValueError("object required")
+    return value
+
+
 def validate(raw: str, evidence: Evidence, baseline: TonkatsuBaseline | JeyukBaseline | CombiBaseline) -> dict:
     """Return an empty data object on invalid, indeterminate, or rejected output."""
     schema_version = COMBI_SCHEMA_VERSION if isinstance(baseline, CombiBaseline) else SCHEMA_VERSION
     try:
-        if not isinstance(evidence, Evidence) or not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_OUTPUT_BYTES:
-            raise ValueError("invalid output size")
-        value = json.loads(raw, parse_float=Decimal, object_pairs_hook=_unique,
-                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
-        if not isinstance(value, dict):
-            raise ValueError("object required")
+        if not isinstance(evidence, Evidence):
+            raise ValueError("invalid evidence")
+        value = parse_recommendation_output(raw)
         if isinstance(baseline, TonkatsuBaseline):
             if set(value) != {"temperature_c", "duration_seconds"}:
                 raise ValueError("unexpected fields")
