@@ -8,7 +8,7 @@ import re
 import maintenance_publish as common
 
 def workload(service):
-    if service in ("customer-web", "credential-registration"):
+    if service in ("customer-web", "admin-web", "credential-registration"):
         return service
     if service == "business-api":
         return "claim-business-api"
@@ -74,7 +74,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=['inspect', 'target', 'verify-repository', 'manifest'])
     parser.add_argument('--service', choices=['broker', 'gateway', 'ollama', 'withdrawal', 'business-api',
-                        'customer-web', 'credential-registration'], default='broker')
+                        'customer-web', 'admin-web', 'credential-registration'], default='broker')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--input', type=Path)
     options = parser.parse_args()

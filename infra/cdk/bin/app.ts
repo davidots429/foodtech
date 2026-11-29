@@ -70,7 +70,7 @@ import { AiClaimSweepTaskStack } from "./ai-claim-sweep-task.js";
 import { WithdrawalChatRecoveryTaskStack } from "./withdrawal-chat-recovery-task.js";
 import { WithdrawalReservationTaskStack } from "./withdrawal-reservation-task.js";
 import { CollectionPublishingStack } from "./collection-publishing.js";
-import { TonkatsuBrokerPublishingStack, TonkatsuGatewayPublishingStack, TonkatsuOllamaPublishingStack, WithdrawalGatewayPublishingStack, AiClaimBusinessPublishingStack, CustomerWebPublishingStack, CredentialRegistrationPublishingStack } from "./tonkatsu-broker-publishing.js";
+import { TonkatsuBrokerPublishingStack, TonkatsuGatewayPublishingStack, TonkatsuOllamaPublishingStack, WithdrawalGatewayPublishingStack, AiClaimBusinessPublishingStack, CustomerWebPublishingStack, AdminWebPublishingStack, CredentialRegistrationPublishingStack } from "./tonkatsu-broker-publishing.js";
 
 import { MockPublishingStack } from "./mock-publishing.js";
 import { PrivateRestTrialStack } from "./private-rest-trial.js";
@@ -1609,6 +1609,11 @@ if (app.node.tryGetContext("provisionCredentialVault") === "true") {
 }
 if (app.node.tryGetContext("provisionCustomerWebPublishing") === "true") {
   const publishing = new CustomerWebPublishingStack(app, `FoodtechCustomerWebPublishing-${stage}`, { env }, stage);
+  Tags.of(publishing).add("Project", "foodtech");
+  Tags.of(publishing).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionAdminWebPublishing") === "true") {
+  const publishing = new AdminWebPublishingStack(app, `FoodtechAdminWebPublishing-${stage}`, { env }, stage);
   Tags.of(publishing).add("Project", "foodtech");
   Tags.of(publishing).add("Environment", stage);
 }

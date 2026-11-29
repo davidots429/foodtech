@@ -4,7 +4,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 
 class PrivatePublishingStack extends Stack {
-  constructor(scope: Construct, id: string, props: StackProps, stage: string, service: "broker" | "gateway" | "ollama" | "withdrawal" | "business-api" | "customer-web" | "credential-registration") {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string, service: "broker" | "gateway" | "ollama" | "withdrawal" | "business-api" | "customer-web" | "admin-web" | "credential-registration") {
     super(scope, id, props);
     if (stage !== "dev" || Token.isUnresolved(this.account) ||
         !/^\d{12}$/.test(this.account) || this.region !== "ap-southeast-2") {
@@ -17,6 +17,7 @@ class PrivatePublishingStack extends Stack {
       withdrawal: ["WithdrawalGateway", "ai-gateway", "withdrawal-gateway"],
       "business-api": ["ClaimBusinessApi", "business-api", "claim-business-api"],
       "customer-web": ["CustomerWeb", "customer-web-dev", "customer-web"],
+      "admin-web": ["AdminWeb", "admin-web-dev", "admin-web"],
       "credential-registration": ["CredentialRegistration", "credential-registration", "credential-registration"],
     }[service];
     const [prefix, image, workload] = target;
@@ -63,6 +64,7 @@ class PrivatePublishingStack extends Stack {
       withdrawal: "Manual main-branch publication for the withdrawal Gateway image",
       "business-api": "Manual main-branch publication for the private AI claim Business API image",
       "customer-web": "Manual main-branch publication for the customer web image",
+      "admin-web": "Manual main-branch publication for the private administrator web image",
       "credential-registration": "Manual main-branch publication for the credential registration image",
     };
     this.templateOptions.description = descriptions[service]
@@ -106,6 +108,12 @@ export class AiClaimBusinessPublishingStack extends PrivatePublishingStack {
 export class CustomerWebPublishingStack extends PrivatePublishingStack {
   constructor(scope: Construct, id: string, props: StackProps, stage: string) {
     super(scope, id, props, stage, "customer-web");
+  }
+}
+
+export class AdminWebPublishingStack extends PrivatePublishingStack {
+  constructor(scope: Construct, id: string, props: StackProps, stage: string) {
+    super(scope, id, props, stage, "admin-web");
   }
 }
 
