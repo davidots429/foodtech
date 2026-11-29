@@ -554,6 +554,7 @@ jobs:
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_tonkatsu_trial_tls*.py' -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_ai_claim_intake_tls*.py' -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config -p test_credential_registration_tls.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_ai_claim_business_entrypoint.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_trial_preflight.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_worker_policy_update.py -v
