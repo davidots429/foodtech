@@ -1,0 +1,19 @@
+{
+  "source": "SYNTHETIC",
+  "readOnly": true,
+  "title": "예시 조리 데이터",
+  "message": "고객별 작업과 분리된 읽기 전용 시연 자료입니다.",
+  "menu": "돈까스",
+  "observations": [
+    {"sequence": 1, "elapsed_seconds": 0, "oil_temperature_c": 181},
+    {"sequence": 2, "elapsed_seconds": 5, "oil_temperature_c": 181},
+    {"sequence": 3, "elapsed_seconds": 10, "oil_temperature_c": 181},
+    {"sequence": 4, "elapsed_seconds": 15, "oil_temperature_c": 181},
+    {"sequence": 5, "elapsed_seconds": 20, "oil_temperature_c": 181}
+  ],
+  "expected_process": {
+    "status": "FAILED",
+    "temperature_status": "HIGH_PROCESS_FAILURE",
+    "failure_sequence": 5
+  }
+}

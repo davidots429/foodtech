@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from importlib.resources import files
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -607,10 +608,11 @@ async def me(surface: str, request: Request) -> Response:
 
 
 @router.get("/customer/example")
-async def example(request: Request) -> dict:
+async def example(request: Request) -> Response:
     await _session(request, "customer")
-    return {"source": "SYNTHETIC", "readOnly": True,
-            "title": "예시 조리 데이터", "message": "고객별 작업과 분리된 읽기 전용 시연 자료입니다."}
+    # Packaged projection of fixtures/tonkatsu-process-high-v1.json. No tenant storage is read.
+    data = files(__package__).joinpath("customer_example.json").read_bytes()
+    return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/customer/demo-plan")

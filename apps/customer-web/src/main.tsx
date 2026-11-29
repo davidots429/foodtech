@@ -15,7 +15,11 @@ type Session = {
   tier: "FREE" | "DEMO_PAID"; combi_source_mode?: "FILE_ONLY" | "DISABLED";
   local_chat_enabled?: boolean; cooking_chat_enabled?: boolean;
 };
-type Example = { source: "SYNTHETIC"; readOnly: true; title: string; message: string };
+type Example = {
+  source: "SYNTHETIC"; readOnly: true; title: string; message: string; menu?: string;
+  observations?: { sequence: number; elapsed_seconds: number; oil_temperature_c: number }[];
+  expected_process?: { status: "FAILED"; temperature_status: "HIGH_PROCESS_FAILURE"; failure_sequence: number };
+};
 const notice = "실제 과금이 발생하지 않으며 사업자 진위 조회를 수행하지 않는 비영리 시연 기능입니다.";
 
 function App() {
@@ -42,9 +46,15 @@ function App() {
 
   useEffect(() => {
     if (!session) return;
-    fetch("/api/customer/example", { credentials: "same-origin" })
-      .then(async (response) => response.ok ? setExample(await response.json()) : setError("예시 자료를 읽지 못했습니다."))
-      .catch(() => setError("예시 자료를 읽지 못했습니다."));
+    const controller = new AbortController();
+    fetch("/api/customer/example", { credentials: "same-origin", cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error();
+        const data = await response.json() as Example;
+        if (!controller.signal.aborted) setExample(data);
+      })
+      .catch(() => { if (!controller.signal.aborted) setError("예시 자료를 읽지 못했습니다."); });
+    return () => controller.abort();
   }, [session]);
 
   async function logout() {
@@ -110,7 +120,17 @@ function App() {
     {loading ? <p>로그인 상태를 확인하는 중입니다.</p> : session ? <>
       <section className="account-summary"><div><h2>계정</h2><p>{session.email ?? "고객"}님 · {session.tier === "DEMO_PAID" ? "시연용 유료 티어 · 00원" : "무료 티어"}</p>{session.tier === "DEMO_PAID" && <p>{notice}</p>}</div>
         <button onClick={logout}>로그아웃</button>
-        {example && <div className="card"><h3>{example.title}</h3><p>{example.message}</p><small>합성 예시 · 읽기 전용</small></div>}
+        {example && <div className="card">
+          <h3>{example.title}{example.menu && ` · ${example.menu}`}</h3><p>{example.message}</p><small>합성 예시 · 읽기 전용</small>
+          {!!example.observations?.length && <table className="example-observations" aria-label="합성 기름 온도 관측값">
+            <thead><tr><th scope="col">관측 순서</th><th scope="col">경과 시간 (초)</th><th scope="col">기름 온도 (°C)</th></tr></thead>
+            <tbody>{example.observations.map(value => <tr key={value.sequence}>
+              <td>{value.sequence}</td><td>{value.elapsed_seconds}</td><td>{value.oil_temperature_c}</td>
+            </tr>)}</tbody>
+          </table>}
+          {example.expected_process?.status === "FAILED" && example.expected_process.temperature_status === "HIGH_PROCESS_FAILURE" &&
+            <p><strong>예상 공정 판정</strong> · {example.expected_process.failure_sequence}번째 관측에서 고온으로 공정 실패</p>}
+        </div>}
         {session.local_chat_enabled !== false && <p className="small">조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다.</p>}
       </section>
       {session.local_chat_enabled === false ? <section><h2>AI 조리 상담</h2>

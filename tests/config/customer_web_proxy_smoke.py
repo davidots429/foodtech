@@ -167,6 +167,8 @@ def verify(port, customer, claim):
     assert status == 302 and headers["Location"] == "https://login.example.test/"
     assert headers["Set-Cookie"] == "ft_login_flow=synthetic; Path=/api; HttpOnly; Secure; SameSite=Lax"
     assert request(port, "GET", "/api/customer/me")[::2] == (200, b"customer")
+    assert request(port, "GET", "/api/customer/example", headers={"Cookie": COOKIE})[::2] == (200, b"customer")
+    assert customer.request == ("/api/customer/example", COOKIE, None, None, b"")
     assert request(port, "GET", "/api/customer/credentials/transfer-key")[::2] == (200, b"customer")
     for path in ("/api/admin/me", "/api/auth/admin/login", "/api/internal/identity",
                  "/api/customer/../admin/me", "/api/customer/%2e%2e/admin/me",
@@ -225,7 +227,8 @@ def main():
     with backend("customer") as customer, backend("claim") as claim, proxy(options, customer, claim) as (port, process):
         wait_for_ready(port, process)
         verify(port, customer, claim)
-    print("Customer proxy verified: static UI, session redirect, bounded Combi import, four claim routes, unbuffered SSE, and private path isolation")
+    print("Customer proxy verified: static UI, session redirect, synthetic example routing, bounded Combi import, "
+          "four claim routes, unbuffered SSE, and private path isolation")
 
 
 if __name__ == "__main__":
