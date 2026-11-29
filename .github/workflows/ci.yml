@@ -366,8 +366,9 @@ jobs:
         run: |
           for mode in isolated cognito-access; do
             CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c includeCustomerWebIngress=true -c includeCustomerWebProxy=true -c aiClaimPrivateFoundationMode="$mode" -c includeAiClaimWorkerEgress=true --output "/tmp/foodtech-claim-worker-network-$mode" > /dev/null
+            CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechAiClaimPrivateFoundation-dev --strict --no-lookups -c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode="$mode" -c includeAiClaimWorkerAwsOnly=true --output "/tmp/foodtech-claim-worker-aws-only-$mode" > /dev/null
           done
-          python3 ../../tests/config/check_ai_claim_worker_network.py /tmp/foodtech-claim-worker-network-isolated/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-claim-worker-network-cognito-access/FoodtechAiClaimPrivateFoundation-dev.template.json
+          python3 ../../tests/config/check_ai_claim_worker_network.py /tmp/foodtech-claim-worker-network-isolated/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-claim-worker-network-cognito-access/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-claim-worker-aws-only-isolated/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-claim-worker-aws-only-cognito-access/FoodtechAiClaimPrivateFoundation-dev.template.json
       - name: Check bounded AI Claim Check expiry sweep task
         working-directory: infra/cdk
         run: |

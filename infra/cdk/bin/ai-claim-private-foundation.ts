@@ -21,6 +21,11 @@ export class AiClaimPrivateFoundationStack extends Stack {
       throw new Error("AI claim private foundation mode must be isolated or cognito-access");
     }
     const cognitoAccess = mode === "cognito-access";
+    const workerEgress = this.node.tryGetContext("includeAiClaimWorkerEgress") === "true";
+    const workerAwsOnly = this.node.tryGetContext("includeAiClaimWorkerAwsOnly") === "true";
+    if (workerEgress && workerAwsOnly) {
+      throw new Error("Choose one AI Claim Worker network option");
+    }
     new CfnParameter(this, "AvailabilityZone", {
       type: "AWS::EC2::AvailabilityZone::Name", allowedPattern: "^ap-southeast-2[a-z]$",
     });
@@ -98,13 +103,15 @@ export class AiClaimPrivateFoundationStack extends Stack {
       new CfnOutput(this, "BusinessSubnetId", { value: vpc.privateSubnets[0].subnetId });
     }
 
-    if (this.node.tryGetContext("includeAiClaimWorkerEgress") === "true") {
-      const workerSubnet = addClaimWorkerSubnet(this, vpc, cognitoAccess);
+    if (workerEgress || workerAwsOnly) {
+      const workerSubnet = workerEgress ? addClaimWorkerSubnet(this, vpc, cognitoAccess) : vpc.isolatedSubnets[0];
       const worker = group("ClaimWorker", "Dedicated external AI claim Worker");
       connectEndpoints(worker);
-      worker.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Reviewed external AI provider HTTPS via NAT");
       worker.addEgressRule(ec2.Peer.prefixList(dynamoPrefix), ec2.Port.tcp(443), "Private DynamoDB route");
-      gatewaySubnets.push({ subnets: [workerSubnet] });
+      if (workerEgress) {
+        worker.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Reviewed external AI provider HTTPS via NAT");
+        gatewaySubnets.push({ subnets: [workerSubnet] });
+      }
       new CfnOutput(this, "ClaimWorkerSubnetId", { value: workerSubnet.subnetId });
       new CfnOutput(this, "ClaimWorkerSecurityGroupId", { value: worker.securityGroupId });
     }
