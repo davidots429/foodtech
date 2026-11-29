@@ -86,6 +86,16 @@ def main() -> None:
         raise ValueError("Invalid transport probe mode")
     if service == "tonkatsu-gateway" and "FOODTECH_TONKATSU_OLLAMA_PRIVATE_ORIGIN" in os.environ:
         paths.update(tonkatsu_tls_paths("OLLAMA_SERVER_CERT", "OLLAMA_CLIENT_CERT", "OLLAMA_CLIENT_KEY"))
+    if service == "customer-core-business-api":
+        registration = os.environ.get("FOODTECH_PRIVATE_REGISTRATION_ENABLED", "false")
+        if registration not in ("false", "true"):
+            raise ValueError("Invalid private credential registration mode")
+        if registration == "true":
+            paths.update({f"{name}_PEM": name for name in (
+                "FOODTECH_REGISTRATION_PINNED_SERVER_CERT",
+                "FOODTECH_REGISTRATION_CORE_CLIENT_CERT",
+                "FOODTECH_REGISTRATION_CORE_CLIENT_KEY",
+            )})
     if probe == "true":
         needed = {
             "tonkatsu-business-api": ("BROKER_SERVER_CERT", "BFF_CERT", "BFF_KEY", "GATEWAY_RECORDS_SERVER_CERT",
@@ -105,7 +115,7 @@ def main() -> None:
         materials[path_name] = material
 
     if materials:
-        volume = "/run/foodtech-tls" if service == "claim-business-api" else None
+        volume = "/run/foodtech-tls" if service in {"claim-business-api", "customer-core-business-api"} else None
         directory = tempfile.mkdtemp(prefix="foodtech-tls-", dir=volume)
         os.chmod(directory, 0o700)
     for path_name, material in materials.items():
