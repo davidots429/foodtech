@@ -26,6 +26,7 @@ http {
         ~^GET:/api/admin/session/refresh-context$ 1;
         ~^POST:/api/admin/session/refresh$ 1;
         ~^POST:/api/admin/logout$ 1;
+        ~^POST:/api/admin/model-reviews/trial$ 1;
         ~^GET:/api/admin/tier-requests/pending$ 1;
         "~^POST:/api/admin/tier-requests/[A-Za-z0-9_-]{1,128}/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/decision$" 1;
     }

@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette._utils import get_route_path
 from starlette.routing import compile_path
 
+from .admin_model_trial import DynamoModelTrialStore, TRIAL_ROUTE, router as model_trial_router
 from .auth import AdminSessionSettings, router as auth_router
 from .auth_store import get_admin_store
 from .tier import router as tier_router
@@ -28,8 +29,10 @@ TIER_DECISION = compile_path("/api/admin/tier-requests/{subject}/{application_id
 app = FastAPI(title="Foodtech Admin", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 app.state.admin_session_settings = AdminSessionSettings.from_env
 app.state.admin_auth_store = get_admin_store
+app.state.admin_model_trial_store = None
 app.include_router(auth_router)
 app.include_router(tier_router)
+app.include_router(model_trial_router)
 
 
 @app.exception_handler(RequestValidationError)
@@ -46,6 +49,11 @@ async def admin_routes(request: Request, call_next):
         return JSONResponse({"status": "ok"})
     if (method, path) in ALLOWED or (method == "POST" and TIER_DECISION.fullmatch(path)):
         return await call_next(request)
+    if (method == "POST" and path == TRIAL_ROUTE and request.scope.get("raw_path") == TRIAL_ROUTE.encode()
+            and not request.scope.get("query_string") and app.state.admin_model_trial_store is not None):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
     return JSONResponse({"detail": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
 
 
@@ -62,6 +70,11 @@ def main() -> None:
         AdminSessionSettings.from_env()
     except HTTPException:
         raise SystemExit("Admin API authentication must be configured.") from None
+    if os.getenv("FOODTECH_ADMIN_MODEL_TRIAL_ENABLED") == "true":
+        try:
+            app.state.admin_model_trial_store = DynamoModelTrialStore.from_env()
+        except ValueError:
+            raise SystemExit("Admin model trial registration requires the strict development registry.") from None
     uvicorn.run(app, host="0.0.0.0", port=8080, ws="none", proxy_headers=False, access_log=False)
 
 

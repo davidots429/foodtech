@@ -8,8 +8,14 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
+from boto3.dynamodb.types import TypeDeserializer
+from botocore.session import get_session
+from botocore.validate import validate_parameters
 
+from foodtech_ai_gateway.policy import _active
+from foodtech_ai_gateway.registry import DynamoRegistry
 from foodtech_business_api import auth, serve_admin_business_api as admin, tier
+from foodtech_business_api.admin_model_trial import AUTH_TABLE, REGISTRY_TABLE, TRIAL_ROUTE, DynamoModelTrialStore
 from foodtech_business_api.auth_store import DynamoAuthStore, LoginFlow, MemoryStore, Session
 from foodtech_business_api.tier_store import MemoryTierStore
 
@@ -51,6 +57,25 @@ class AdminContainerTests(unittest.TestCase):
                 admin.main()
             run.assert_called_once_with(admin.app, host="0.0.0.0", port=8080, ws="none",
                                         proxy_headers=False, access_log=False)
+
+    def test_model_trial_startup_only_enables_exact_opt_in_tables(self):
+        opt_in = {"FOODTECH_ADMIN_MODEL_TRIAL_ENABLED": "true", "FOODTECH_AI_REGISTRY_TABLE": REGISTRY_TABLE}
+        with (patch.object(admin.uvicorn, "run") as run,
+              patch.object(admin.app.state, "admin_model_trial_store", None),
+              patch("foodtech_business_api.admin_model_trial.boto3.client") as client):
+            with patch.dict(os.environ, ENV | (opt_in | {"FOODTECH_ADMIN_MODEL_TRIAL_ENABLED": "false"}), clear=True):
+                admin.main()
+            self.assertIsNone(admin.app.state.admin_model_trial_store)
+            client.assert_not_called()
+            with (patch.dict(os.environ, ENV | opt_in | {"FOODTECH_AI_REGISTRY_TABLE": "arbitrary"}, clear=True),
+                  self.assertRaises(SystemExit)):
+                admin.main()
+            run.assert_called_once()
+            with patch.dict(os.environ, ENV | opt_in, clear=True):
+                admin.main()
+            self.assertIsInstance(admin.app.state.admin_model_trial_store, DynamoModelTrialStore)
+            self.assertEqual(client.call_args.args, ("dynamodb",))
+            self.assertEqual(client.call_args.kwargs["region_name"], "ap-southeast-2")
 
     def test_entrypoint_selects_admin_launcher(self):
         path = Path(__file__).resolve().parents[3] / "infra/containers/ai_service_entrypoint.py"
@@ -126,7 +151,7 @@ class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
             ("POST", "/api/admin/users/demo-admin/suspend"),
             ("POST", "/api/admin/users/demo-admin/revoke-admin"),
             ("GET", "/api/auth/admin/password"), ("GET", "/api/admin/tier-requests/pending/"),
-            ("GET", "/api/internal/jobs"), ("GET", "/docs"),
+            ("GET", "/api/internal/jobs"), ("GET", "/docs"), ("POST", TRIAL_ROUTE),
         ]
         for method, path in paths:
             with self.subTest(method=method, path=path):
@@ -136,6 +161,111 @@ class AdminBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.client.cookies.set(auth.SESSION_COOKIE, "customer-cookie")
         self.assertEqual((await self.client.get("/api/admin/me")).status_code, 401)
         self.assertIn("customer-cookie", self.store.sessions)
+
+    async def test_model_trial_uses_only_admin_session_and_atomic_review_registration(self):
+        client = get_session().create_client("dynamodb", region_name="ap-southeast-2",
+                                             aws_access_key_id="synthetic", aws_secret_access_key="synthetic")
+        trial_store = DynamoModelTrialStore(client)
+        body = {"provider": "google", "provider_model_id": "synthetic/custom-v1", "artifact_sha256": "a" * 64,
+                "requested_tier": "TIER_2"}
+        headers = {"X-CSRF-Token": "trial-csrf", "Idempotency-Key": str(uuid4())}
+        session = Session("admin", "demo-admin", None, "trial-csrf", int(time.time()) + 600, 7)
+        self.store.principals[session.subject]["epoch"] = session.epoch
+        self.store.save_session("admin-trial", session)
+        with (patch.object(admin.app.state, "admin_model_trial_store", trial_store),
+              patch.object(client, "transact_write_items") as transaction):
+            self.assertEqual((await self.client.post(TRIAL_ROUTE, headers=headers, json=body)).status_code, 401)
+            self.store.save_session("customer-trial", Session(
+                "customer", session.subject, None, session.csrf, session.expires, session.epoch))
+            self.client.cookies.set(auth.SESSION_COOKIE, "customer-trial")
+            self.assertEqual((await self.client.post(TRIAL_ROUTE, headers=headers, json=body)).status_code, 401)
+            self.client.cookies.set(auth.SESSION_COOKIE, "admin-trial")
+            self.assertTrue((await self.client.get("/api/admin/me")).json()["model_trial_enabled"])
+            self.assertEqual((await self.client.post(TRIAL_ROUTE, headers={"Idempotency-Key": headers["Idempotency-Key"]},
+                                                     json=body)).status_code, 403)
+            self.assertEqual((await self.client.post(TRIAL_ROUTE, headers={"X-CSRF-Token": "trial-csrf"},
+                                                     json=body)).status_code, 422)
+            for path in (TRIAL_ROUTE + "/", TRIAL_ROUTE + "?x=1", TRIAL_ROUTE.replace("trial", "%74rial"),
+                         TRIAL_ROUTE.replace("trial", "regression"), TRIAL_ROUTE.replace("trial", "approval"),
+                         TRIAL_ROUTE.replace("trial", "activate")):
+                self.assertEqual((await self.client.post(path, headers=headers, json=body)).status_code, 404)
+            self.assertEqual((await self.client.get(TRIAL_ROUTE)).status_code, 404)
+            rejected = await self.client.post(TRIAL_ROUTE, headers=headers, json=body | {"approved_by": "forged"})
+            self.assertEqual(rejected.status_code, 422)
+            self.assertNotIn("forged", rejected.text)
+            rejected = await self.client.post(TRIAL_ROUTE, headers=headers,
+                                              json=body | {"provider_model_id": "https://example.test/model"})
+            self.assertEqual(rejected.status_code, 422)
+            transaction.assert_not_called()
+
+            response = await self.client.post(TRIAL_ROUTE, headers=headers, json=body)
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            receipt = response.json()
+            self.assertEqual(receipt, {"model_id": receipt["model_id"], "revision": 1, "state": "TRIAL"})
+            self.assertRegex(receipt["model_id"], r"^admin-trial-[a-f0-9-]{36}$")
+            params = transaction.call_args.kwargs
+            shape = client.meta.service_model.operation_model("TransactWriteItems").input_shape
+            validate_parameters(params, shape)
+            authorization, current, audit = params["TransactItems"]
+            check = authorization["ConditionCheck"]
+            self.assertEqual((check["TableName"], check["Key"], check["ReturnValuesOnConditionCheckFailure"]),
+                             (AUTH_TABLE, {"pk": {"S": "USER#demo-admin"}}, "NONE"))
+            self.assertEqual(check["ExpressionAttributeValues"][":epoch"], {"N": "7"})
+            for field in ("attribute_exists(pk)", "#epoch = :epoch", "deletion_lock_request", "suspended", "admin_blocked"):
+                self.assertIn(field, check["ConditionExpression"])
+            decode = TypeDeserializer().deserialize
+            rows = []
+            for item in (current["Put"], audit["Put"]):
+                self.assertEqual(item["TableName"], REGISTRY_TABLE)
+                self.assertEqual(item["ConditionExpression"], "attribute_not_exists(pk)")
+                self.assertEqual(item["ReturnValuesOnConditionCheckFailure"], "NONE")
+                rows.append({key: decode(value) for key, value in item["Item"].items()})
+            self.assertEqual((rows[0]["pk"], rows[0]["sk"]), ("MODEL#" + receipt["model_id"], "META"))
+            self.assertEqual(rows[0]["provider_model_id"], body["provider_model_id"])
+            self.assertEqual(rows[0]["artifact_sha256"], body["artifact_sha256"])
+            self.assertFalse(rows[0]["regression_passed"])
+            self.assertEqual(rows[1]["changed_by"], session.subject)
+            self.assertEqual(rows[1]["pk"], "MODELREVIEW#" + receipt["model_id"])
+            resource = Mock()
+            resource.Table.return_value.get_item.return_value = {"Item": rows[0]}
+            registry = DynamoRegistry(REGISTRY_TABLE, "2026-11", resource=resource, client=client)
+            model = registry.model(receipt["model_id"])
+            self.assertEqual(model.model_id, receipt["model_id"])
+            self.assertTrue(model.custom)
+            self.assertFalse(_active(model))
+            rows[0].pop("review_schema")
+            now = "2026-11-30T00:00:00+00:00"
+            rows[0].update(state="ACTIVE", regression_passed=True, approved_at=now, activated_at=now, custom=False)
+            self.assertFalse(_active(registry.model(receipt["model_id"])))
+
+            def canceled(*codes):
+                return client.exceptions.TransactionCanceledException(
+                    {"Error": {"Code": "TransactionCanceledException"},
+                     "CancellationReasons": [{"Code": code} for code in codes]}, "TransactWriteItems")
+
+            transaction.side_effect = canceled("None", "ConditionalCheckFailed", "ConditionalCheckFailed")
+            for attempted in (body, body | {"requested_tier": "TIER_1"}):
+                replay = await self.client.post(TRIAL_ROUTE, headers=headers, json=attempted)
+                self.assertEqual(replay.status_code, 409)
+                self.assertEqual(replay.json()["detail"]["model_id"], receipt["model_id"])
+                self.assertEqual(transaction.call_args.kwargs["TransactItems"][1]["Put"]["Item"]["pk"],
+                                 current["Put"]["Item"]["pk"])
+            transaction.side_effect = canceled("None", "ConditionalCheckFailed", "None")
+            partial = await self.client.post(TRIAL_ROUTE, headers=headers, json=body)
+            self.assertEqual(partial.status_code, 409)
+            self.assertNotIn(receipt["model_id"], partial.text)
+            transaction.side_effect = None
+            fresh = await self.client.post(TRIAL_ROUTE, headers=headers | {"Idempotency-Key": str(uuid4())}, json=body)
+            self.assertEqual(fresh.status_code, 201)
+            self.assertNotEqual(fresh.json()["model_id"], receipt["model_id"])
+
+            transaction.side_effect = canceled("ConditionalCheckFailed", "ConditionalCheckFailed", "ConditionalCheckFailed")
+            denied = await self.client.post(TRIAL_ROUTE, headers=headers, json=body)
+            self.assertEqual(denied.status_code, 401)
+            self.assertEqual(denied.headers["cache-control"], "no-store")
+            self.assertNotIn(receipt["model_id"], denied.text)
+        self.assertNotIn("model_trial_enabled", (await self.client.get("/api/admin/me")).json())
 
     async def test_direct_totp_refresh_tier_review_and_logout_use_admin_settings(self):
         claims = [{"sub": "demo-admin", "email": "demo@example.test"},
