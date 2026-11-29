@@ -199,8 +199,8 @@ function timeLabel(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ko-KR");
 }
-function localDateTime(value: Date): string {
-  return new Date(value.getTime() - value.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+function localDateTime(value: Date, includeSeconds = false): string {
+  return new Date(value.getTime() - value.getTimezoneOffset() * 60_000).toISOString().slice(0, includeSeconds ? 19 : 16);
 }
 function scoreLabel(value: number): string {
   return ["", "매우 나쁨", "나쁨", "보통", "좋음", "매우 좋음"][value] ?? "";
@@ -222,8 +222,8 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true, preboundSour
   const [jeyukSize, setJeyukSize] = useState<"small" | "medium" | "large">("small");
   const [recipeVersion, setRecipeVersion] = useState("synthetic-v1");
   const [thicknessCm, setThicknessCm] = useState("1.20");
-  const [placedAt, setPlacedAt] = useState(() => localDateTime(new Date()));
-  const [liftedAt, setLiftedAt] = useState(() => localDateTime(new Date()));
+  const [placedAt, setPlacedAt] = useState(() => localDateTime(new Date(), true));
+  const [liftedAt, setLiftedAt] = useState(() => localDateTime(new Date(), true));
   const [batchId, setBatchId] = useState("batch-a-001");
   const [validationForm, setValidationForm] = useState(emptyValidationFields);
   const [conditionHeating, setConditionHeating] = useState("");
@@ -959,11 +959,11 @@ export function CookingWorkspace({ csrf, cookingChatEnabled = true, preboundSour
             {job.source_job_id && <p className="small">원 작업 ID: <code>{job.source_job_id}</code> · 재조리 사유: {job.recook_reason}{" "}
               <button type="button" className="text-button" onClick={() => void loadJob(job.source_job_id!)} disabled={busy || loadingJob}>원 작업 열기</button></p>}
             {job.status === "READY" && <div className="field-row"><label>합성 재료 투입 시각
-              <input type="datetime-local" value={placedAt} onChange={(event) => setPlacedAt(event.target.value)} />
-            </label><button type="button" className="secondary" onClick={() => setPlacedAt(localDateTime(new Date()))}>현재 시각 입력</button></div>}
+              <input type="datetime-local" step="1" value={placedAt} onChange={(event) => setPlacedAt(event.target.value)} />
+            </label><button type="button" className="secondary" onClick={() => setPlacedAt(localDateTime(new Date(), true))}>현재 시각 입력</button></div>}
             {job.status === "RUNNING" && <div className="field-row"><label>{job.menu === "JEYUK" ? "합성 배출 시작 시각" : "합성 바스켓 인양 시각"}
-              <input type="datetime-local" value={liftedAt} onChange={(event) => setLiftedAt(event.target.value)} />
-            </label><button type="button" className="secondary" onClick={() => setLiftedAt(localDateTime(new Date()))}>현재 시각 입력</button></div>}
+              <input type="datetime-local" step="1" value={liftedAt} onChange={(event) => setLiftedAt(event.target.value)} />
+            </label><button type="button" className="secondary" onClick={() => setLiftedAt(localDateTime(new Date(), true))}>현재 시각 입력</button></div>}
             {(job.status === "READY" || job.status === "RUNNING") &&
               <p className="small">시연용 합성 시각입니다. 실제 조리시간은 인양 시각에서 투입 시각을 뺀 값이며, 두께별 승인 경계로 판정합니다.</p>}
             <div className="actions">
