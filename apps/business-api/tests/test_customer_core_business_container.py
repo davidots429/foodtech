@@ -247,9 +247,16 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
         path = "/api/customer/combi-meals"
         create = {"equipment_size": "MEDIUM_FIXED_RACK_10", "rack_count": 1, "pan_count": 10, "dry_rice_kg": "20",
                   "drained_rice_kg": "24", "added_water_kg": "20", "pan_tare_kg": "10", "rack_tare_kg": "0"}
+        prep_started = datetime.now(timezone.utc) - timedelta(minutes=40)
+        preparation = {"expected_version": 1, "wash_count": 3, "soaking_water_celsius": "20",
+                       "washed_rice_kg": "21", "soaked_rice_kg": "25", "soaking_started_at": prep_started.isoformat(),
+                       "soaking_completed_at": (prep_started + timedelta(minutes=30)).isoformat(),
+                       "draining_completed_at": (prep_started + timedelta(minutes=35)).isoformat()}
+        arbitrary_preparation_path = f"{path}/{EXECUTION}/rice-preparation"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=core.app),
                                      base_url="https://customer.example.test") as client:
             self.assertEqual((await client.get("/api/customer/me")).status_code, 401)
+            self.assertEqual((await client.post(arbitrary_preparation_path, json=preparation)).status_code, 401)
             client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
             csrf = {"X-CSRF-Token": "csrf"}
             description = await client.get("/api/customer/me")
@@ -257,6 +264,7 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(description.headers["cache-control"], "no-store")
             self.assertEqual(description.json()["combi_source_mode"], "DISABLED")
             self.assertEqual((await client.post(path, headers=csrf, json=create)).status_code, 503)
+            self.assertEqual((await client.post(arbitrary_preparation_path, headers=csrf, json=preparation)).status_code, 503)
             store.assert_not_called()
             os.environ[core.COMBI_FILE_SETTING] = "true"
             description = await client.get("/api/customer/me")
@@ -276,6 +284,33 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
             meal = response.json()["meal"]
             meal_id = meal["meal_batch_id"]
             meal_path = f"{path}/{meal_id}"
+            prep_path = f"{meal_path}/rice-preparation"
+            self.assertEqual((await client.post(prep_path, json=preparation)).status_code, 403)
+            client.cookies.set(auth.SESSION_COOKIE, "B" * 43)
+            self.assertEqual((await client.post(prep_path, headers=csrf, json=preparation)).status_code, 404)
+            client.cookies.set(auth.SESSION_COOKIE, "A" * 43)
+            owners[SUBJECT] = {"epoch": 5}
+            self.assertEqual((await client.post(prep_path, headers=csrf, json=preparation)).status_code, 401)
+            owners[SUBJECT] = {"epoch": 4}
+            recorded = await client.post(prep_path, headers=csrf, json=preparation)
+            self.assertEqual(recorded.status_code, 201, recorded.text)
+            data = recorded.json()
+            self.assertEqual(data["meal"]["status"], "PREPARING_RICE")
+            self.assertEqual(data["event"]["event"], "RICE_PREPARATION_RECORDED")
+            self.assertEqual(data["event"]["actor"], SUBJECT)
+            self.assertEqual((data["step"]["rice_preparation"]["soaking_seconds"],
+                              data["step"]["rice_preparation"]["draining_seconds"]), ("1800", "300"))
+            self.assertEqual((await client.post(prep_path, headers=csrf, json=preparation)).status_code, 409)
+            updated_version = {**preparation, "expected_version": data["meal"]["version"]}
+            self.assertEqual((await client.post(prep_path, headers=csrf, json=updated_version)).status_code, 422)
+            revised = await client.post(prep_path, headers=csrf, json=updated_version | {
+                "wash_count": 2, "reason": "기록 정정",
+            })
+            self.assertEqual(revised.status_code, 201, revised.text)
+            self.assertEqual(revised.json()["event"]["previous"]["wash_count"], 3)
+            current = (await client.get(meal_path)).json()
+            self.assertEqual(current["rice"]["rice_preparation"]["wash_count"], 2)
+            meal = current["meal"]
             file_path = f"{meal_path}/source-observations"
             window_path = f"{meal_path}/source-windows?phase=RICE"
             lines = []
@@ -323,7 +358,9 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
             for method, endpoint, body in (
                 ("GET", file_path, None),
                 ("POST", f"{meal_path}/source-live", {"expected_cursor": 0, "device_id": "combi-demo", "records": lines}),
-                ("POST", f"{meal_path}/source-assessment/rice", {"expected_version": 2}),
+                ("POST", f"{meal_path}/source-assessment/rice", {"expected_version": meal["version"]}),
+                ("POST", f"{meal_path}/events", {"expected_version": meal["version"], "event": "RICE_STARTED",
+                                                "observed_at": preparation["draining_completed_at"]}),
             ):
                 with self.subTest(endpoint=endpoint):
                     self.assertEqual((await client.request(method, endpoint, headers=csrf, json=body)).status_code, 503)
@@ -353,6 +390,13 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in transaction if "Put" in item},
                          {meal, f"{meal}#SOURCE"})
         self.assertEqual(transaction[-1]["Update"]["Key"]["pk"], {"S": f"SCOPE#USER#{SUBJECT}#COMBI_MEALS"})
+
+        store.advance_meal(meal, 2, {"sk": "META", "version": 3}, {"sk": f"JOB#RICE#{EXECUTION}"},
+                           {"sk": "EVENT#03"}, expected_epoch=4)
+        preparation = client.transact_write_items.call_args.kwargs["TransactItems"]
+        self.assertEqual([item["ConditionCheck"] for item in preparation if "ConditionCheck" in item], [user_check])
+        self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in preparation if "Put" in item}, {meal})
+        self.assertEqual(preparation[-1]["Update"]["Key"], transaction[-1]["Update"]["Key"])
 
     async def test_core_cooking_uses_only_opted_in_owned_storage(self):
         session = AsyncMock(return_value=Session("customer", SUBJECT, None, "csrf", int(time.time()) + 300, 0))
