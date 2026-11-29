@@ -2,6 +2,17 @@
 
 `simulate-tonkatsu-probes --fixture fixtures/tonkatsu-probes-normal-v1.json --output <파일>`은 제품마다 독립 탐침 ID와 인양 후 0~60초의 합성 심부온도 표본을 만든다. fixture의 `productCount`는 1~18이며 `scenario`는 `NORMAL`, `LOW_CORE`, `MISSING_SAMPLE`, `EXPIRED_CALIBRATION` 중 하나다. 고객 화면에서 이 결과 파일을 불러오며 생성기는 판정하지 않는다. 고객 안전 API가 판정하고 탐침 ID·분리 순번·논리 측정시간·생성기 버전·seed를 보존한다. 실제 측정 또는 제조사 호환 사양이 아니다.
 
+개발 고객 Core에서 합성 돈까스 v2 정상 공정의 원천을 미리 연결하려면 먼저 `synthetic-tonkatsu-baseline-v1` 작업을 만들고, 두께 1.25cm와 계획 수량 4개, 제품별 160g인 `PARTIAL` 배치를 기록한다. 저장소 루트에서 작업과 소유자의 UUID, 배치 기록 후 작업 버전, 등록된 계정 epoch 및 검토한 AWS 개발 계정 번호로 다음 명령을 실행한다. 매 합성 실행은 새 `RUN_ID`를 사용한다.
+
+```sh
+uv run --package foodtech-business-api python -m foodtech_business_api.tonkatsu_demo_binding \
+  --account-id "$DEV_ACCOUNT" --subject "$DEMO_SUBJECT" --job-id "$JOB_ID" \
+  --run-id "$RUN_ID" --start-at "$START_AT" --expected-version "$JOB_VERSION" \
+  --expected-epoch "$AUTH_EPOCH"
+```
+
+기본 명령은 검토만 수행한다. Mock을 Release로 빌드하고 `--prepare-output <새 파일>`을 붙이면 체크섬으로 고정한 정상 fixture를 C# Mock이 63개 REST 레코드로 생성한다. 승인된 개발 시연 범위에서 `--apply <준비한 파일>`을 붙이면 같은 C# 실행 결과와 파일 내용을 비교한 뒤 개발 표의 작업과 배치를 연결한다. 기존에 수집된 배치나 다른 작업에 연결된 배치는 거부한다. `BOUND` 또는 `ALREADY_BOUND`를 확인한 뒤 준비한 파일로 `serve --fixture`를 시작한다. 작업의 합성 투입은 UTC `START_AT`+10초, 인양은 +310초 기준이다. 심부온도는 별도 검증을 거쳐야 하며 이 연결 도구에서 안전 판정이나 AI 권고를 실행하지 않는다.
+
 `mockprofile-100-a-001`은 실제 제조사 호환 구현이 아닌 `SYNTHETIC` 시험 프로파일이다. .NET 10의 ASP.NET Core 공유 프레임워크로 HTTPS GET과 OAuth 2.0 Client Credentials의 필요한 부분만 제공한다. 장비 제어·쓰기 기능과 GUI는 없다.
 
 ```bash
