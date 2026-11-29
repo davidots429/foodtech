@@ -45,7 +45,9 @@ def verify_runtime(template, account):
         for name in ("SERVER_CERT", "SERVER_KEY", "BUSINESS_CA")
     }
     service = resources["RegistrationService"]["Properties"]
-    assert service["DesiredCount"] == 0 and service["EnableExecuteCommand"] is False
+    assert service["DesiredCount"] == {"Ref": "DesiredCount"} and service["EnableExecuteCommand"] is False
+    desired = template["Parameters"]["DesiredCount"]
+    assert (desired["Type"], desired["Default"], set(desired["AllowedValues"])) == ("Number", 0, {"0", "1"})
     assert service["PlatformVersion"] == "1.4.0" and "LoadBalancers" not in service
     assert service["NetworkConfiguration"]["AwsvpcConfiguration"] == {
         "AssignPublicIp": "DISABLED",

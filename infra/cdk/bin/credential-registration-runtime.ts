@@ -137,13 +137,17 @@ export class CredentialRegistrationRuntimeStack extends Stack {
       }],
     });
 
+    const desired = new CfnParameter(this, "DesiredCount", {
+      type: "Number", default: 0, allowedValues: ["0", "1"],
+      description: "Keep stopped until the credential registration service start is reviewed",
+    });
     const records = new discovery.CfnService(this, "RegistrationRecords", {
       name: dnsLabel, namespaceId: namespace,
       dnsConfig: { routingPolicy: "MULTIVALUE", dnsRecords: [{ type: "A", ttl: 10 }] },
       healthCheckCustomConfig: { failureThreshold: 1 },
     });
     const service = new ecs.CfnService(this, "RegistrationService", {
-      serviceName, cluster, taskDefinition: task.ref, desiredCount: 0,
+      serviceName, cluster, taskDefinition: task.ref, desiredCount: desired.valueAsNumber,
       launchType: "FARGATE", platformVersion: "1.4.0", enableExecuteCommand: false,
       deploymentController: { type: "ECS" },
       deploymentConfiguration: {

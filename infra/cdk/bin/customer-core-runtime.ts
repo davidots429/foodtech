@@ -233,6 +233,11 @@ export class CustomerCoreRuntimeStack extends Stack {
       } } : {}),
     };
     if (!image || !browser || !network) return;
+
+    const desired = new CfnParameter(this, "DesiredCount", {
+      type: "Number", default: 0, allowedValues: ["0", "1"],
+      description: "Keep stopped until the Customer Core service start is reviewed",
+    });
     const { domain, customerId, adminId, customerWeb, adminWeb } = browser;
     const { subnet, core, namespace, cluster } = network;
 
@@ -303,7 +308,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       healthCheckCustomConfig: { failureThreshold: 1 },
     });
     const service = new ecs.CfnService(this, "CoreService", {
-      serviceName, cluster, taskDefinition: task.ref, desiredCount: 0,
+      serviceName, cluster, taskDefinition: task.ref, desiredCount: desired.valueAsNumber,
       launchType: "FARGATE", platformVersion: "1.4.0",
       deploymentController: { type: "ECS" },
       deploymentConfiguration: {

@@ -20,7 +20,7 @@
 
 `infra/scripts/credential_registration_tls_initialize.py --reviewed-plan <파일>`의 기본 동작은 개발 스택과 두 저장소의 메타데이터 확인이다. 계획에는 `request_id`, `template_sha256`, `stores`와 그 아래 `registration`·`customer-core`의 `arn`·`key`가 필요하다. 별도로 검토한 `--apply`에서는 빈 저장소에 메모리에서 생성한 시연용 TLS 자료를 등록하고 만료 시각과 인증서 지문을 기록한다. 두 저장소 중 하나만 등록된 상태에서 재실행하면 중단하고 별도 복구 검토를 요구한다.
 
-`-c provisionCredentialRegistrationRuntime=true`는 등록기 이미지 digest와 서버 TLS 버전을 고정한 Fargate Service를 실행 수 0으로 정의한다. 기존 사설 namespace·클러스터, 등록 전용 보안 그룹과 격리 서브넷, 그리고 현행 Vault 스택의 정확한 등록 Task 역할·키 출력을 사용한다. 서비스 시작 전 등록 역할에 인증 테이블의 `USER#` 조건 검사 권한이 적용되었는지 확인한다. 이 템플릿은 기존 Vault 역할에 정책을 추가하지 않는다.
+`-c provisionCredentialRegistrationRuntime=true`는 등록기 이미지 digest와 서버 TLS 버전을 고정한 Fargate Service를 정의한다. `DesiredCount` 기본값은 0이고 1은 승인된 기동에 사용한다. 시험 종료 시 같은 입력을 0으로 복원한다. 기존 사설 namespace·클러스터, 등록 전용 보안 그룹과 격리 서브넷, 그리고 현행 Vault 스택의 정확한 등록 Task 역할·키 출력을 사용한다. 서비스 시작 전 등록 역할에 인증 테이블의 `USER#` 조건 검사 권한이 적용되었는지 확인한다. 이 템플릿은 기존 Vault 역할에 정책을 추가하지 않는다.
 
 `-c provisionCredentialVault=true -c provisionAiServiceTasks=true`는 별도 `FoodtechAiServiceTasks-dev` 스택에 자격증명 등록기와 AI Gateway의 Fargate Task Definition을 만든다. 각 Task는 기존 Vault 스택의 **서로 다른** 업무 역할을 사용한다. 실행 역할은 해당 ECR 이미지와 Secrets Manager TLS 자료를 읽고 CloudWatch Logs에 기록한다. 등록기는 Vault 쓰기와 KMS 전송·저장·가명화 권한, Gateway는 Vault 읽기와 저장 키 복호화 권한을 유지한다. 외부 공급자 실행은 기본 비활성이다.
 
@@ -643,7 +643,7 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 두 서비스의 기본 실행 수는 0이고 최대 1이다. 사설 시험 시 `AdminApiDesiredCount=1`로 BFF를 먼저 기동하고 권한과 `admin-api.ai-claim.foodtech.internal:8080`을 대조한 뒤 `AdminWebDesiredCount=1`을 검토한다. `AdminWebProbeOrigin`은 별도 승인된 사설 Probe에 사용할 Web DNS 주소다. 이 스택은 Web 인바운드, 공인 IP, 로드 밸런서, HTTPS 종료, ECS Exec 권한을 만들지 않는다. 초기 Web 확인은 Task 자체 건강 상태를 사용한다. 승인된 사설 시험을 마치면 Web과 BFF 실행 수를 0으로 돌리고 실행 중인 Task와 등록된 인스턴스가 사라졌는지 확인한다.
 
-`provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 실행 수 0인 Service를 합성한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
+`provisionCustomerCoreRuntime=true`는 고객 로그인·세션·홈 확인을 위한 사설 Fargate Task와 Service를 합성한다. 서비스 모드에서 `DesiredCount` 기본값은 0이며, 시연 기동과 종료는 승인된 변경 세트에서 각각 1과 0으로 지정한다. 고객 Core 실행 모드와 `CUSTOMER#FLOW#`·`CUSTOMER#SESSION#` 키를 지원하는 업무 API 이미지 digest가 필요하다. 전환 시 Core와 Claim에 이 이미지와 검토된 역할을 함께 지정하고 고객 세션을 새 로그인으로 발급한다. 전환 전 발급된 로그인 요청은 다시 시작한다. 고객 프록시에 Core 스택의 `CustomerCoreApiHostname`·`CustomerCoreApiPort`와 기반 스택의 `CustomerCoreApiSecurityGroupId`를 전달하면 기존 프록시 스택이 Core로 향하는 8080 연결을 추가한다.
 
 `customerCoreRuntimeMode=access-only`를 함께 지정하면 같은 스택에서 실행 역할과 업무 역할, 각 인라인 정책, 7일 보존 로그만 검토할 수 있다. 기존 Cognito `UserPoolId`와 `AuthRefreshKeyArn`을 전달한다. 조리 및 Combi 파일 권한은 기존 옵션으로 선택할 수 있다. 채팅과 자격증명 등록 TLS는 서비스 단계에서 별도로 검토한다.
 
