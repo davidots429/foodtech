@@ -13,7 +13,8 @@ COPY --from=build /app/apps/customer-web/dist /usr/share/nginx/html
 COPY infra/containers/customer-web.nginx.conf.template /etc/nginx/customer-web.conf.template
 COPY --chmod=755 infra/containers/customer-web-entrypoint.sh /usr/local/bin/customer-web-entrypoint
 USER 0:0
-RUN chmod 1777 /tmp
+RUN apk add --no-cache --upgrade 'zlib>=1.4-r0' 'libxml2>=2.13.9-r5' 'libexpat>=2.11.0-r0' \
+    && chmod 1777 /tmp
 VOLUME ["/tmp"]
 USER 101:101
 EXPOSE 8080
