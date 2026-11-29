@@ -635,10 +635,20 @@ Claim Worker 이미지와 Task 역할은 함께 검토한다. Worker는 실행 �
 
 ### 개발용 고객 로컬 채팅 런타임
 
-`includeCustomerLocalChat=true`는 Foundation과 Core를 연결하고, `provisionCustomerChatRuntime=true`는 별도 Gateway Task와 기본 실행 수 0인 Service를 등록한다. Gateway는 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. Foundation의 사설 A 레코드와 Gateway의 송신 규칙은 같은 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹의 TCP 8449, 추론 릴레이 수신은 Gateway 보안 그룹의 TCP 8450으로 제한한다.
+`includeCustomerLocalChat=true`는 Foundation과 Core를 연결하고, `provisionCustomerChatRuntime=true`는 별도 Gateway Task와 기본 실행 수 0인 Service를 등록한다. Gateway는 사설 Cloud Map의 `chat-gateway.ai-claim.foodtech.internal:8449`를 사용한다. 기본 고정 호스트 모드에서는 Foundation의 사설 A 레코드와 Gateway의 송신 규칙이 같은 추론 호스트 IPv4를 참조한다. Gateway 수신은 Core 보안 그룹의 TCP 8449, 추론 릴레이 수신은 Gateway 보안 그룹의 TCP 8450으로 제한한다.
 
 1. Foundation이 `REVIEW_IN_PROGRESS`이면 먼저 `includeCustomerLocalChat`을 끈 기본 Foundation의 변경 세트를 검토하고 별도 승인 후 적용한다. VPC·격리 서브넷·클러스터와 Core 보안 그룹의 실제 출력을 확인한다.
 2. Intake 네트워크에서 `ai-claim.foodtech.internal` 사설 Cloud Map namespace를 준비하고 namespace와 hosted zone이 모두 해당 VPC에 연결됐는지 확인한다. 추론 호스트를 같은 VPC에 별도 준비한다. 고정 사설 IP는 `CustomerChatInferencePrivateIp`, 해당 ENI의 전용 보안 그룹은 `CustomerChatInferenceHostSecurityGroupId`로 대조한다. Ollama는 루프백에 바인딩하고, 검토한 추론 서버 Secret 버전의 인증서와 키는 승인된 초기화 경로를 통해 호스트에 전달한다. 호스트에 인스턴스 프로파일·Task 역할·AWS 자격증명이 없는지 확인한다.
 3. `includeCustomerLocalChat=true`를 켜고 Foundation의 추가 변경과 Core·Gateway의 정지 상태 Task/Service 정의를 검토한다. Core 클라이언트·Gateway 서버·Gateway 추론 클라이언트의 완전한 Secret ARN과 버전 ID를 Foundation의 Secrets Manager 엔드포인트 정책과 해당 Task에 동일하게 설정한다. 추론 서버 번들은 호스트에만 전달한다. 실행 역할의 허용 버전과 KMS 암호화 문맥을 대조하고 승인된 이미지 digest를 사용한다.
 4. Gateway 실제 역할로 명시적 프로젝션의 실행 메타데이터 조회가 허용되고, 프로젝션 없는 요청과 `response_text` 조회가 거부되는지 확인한다. 모델 승인, 월 공급자·프로젝트·고객 한도, 인증서 유효 기간을 확인한다. 고객 한도 자동 준비를 켜면 승인된 월 호출 횟수를 명시한다. 별도 기동 승인 후 Gateway부터 올리고 ECS 상태, 사설 DNS, 릴레이 mTLS와 승인된 합성 채팅을 확인한다. Gateway 검증이 통과한 뒤 채팅 설정이 포함된 Core를 시작하고 고객 화면에서 로그인·채팅을 검증한다.
 Gateway 역할은 전용 `CHATEXEC#`·`CHATACTIVE#` 파티션을 사용한다. 고객 월 호출 기록은 지정 속성과 트랜잭션 쓰기로 제한한다. 공급자와 프로젝트의 공유 월 한도는 승인 판단과 예약에서 조건 검사만 한다. 이 역할로 일반 실행·외부 공급자 마커를 수정할 수 없어야 한다. 실제 Task 역할로 투영 조회와 일반 실행 읽기·쓰기 거부, 공유 한도 값·버전 유지, 고객 호출 횟수 차감과 만료 정리를 확인한 뒤 서비스를 기동한다.
+
+
+
+#### Fargate CPU 추론 시험
+
+별도 호스트 준비 대신 승인된 CPU 시험을 진행하려면 Foundation의 채팅 옵션과 함께 `customerChatInferenceMode=managed-fargate`를 지정하고, `provisionCustomerChatInferenceRuntime=true`로 추론 스택을 합성한다. Foundation과 Intake가 제공하는 동일 VPC의 클러스터·격리 서브넷·사설 namespace를 사용한다. 이 모드에서 `chat-inference.ai-claim.foodtech.internal`의 A 레코드를 Cloud Map이 관리한다. 고정 IP 모드에서 전환할 때는 기존 DNS 레코드와 연결을 정리한 뒤 관리형 Service를 준비한다.
+
+추론 Service의 기본 실행 수는 0이다. Task는 4 vCPU·12 GiB, 별도 비루트 Ollama와 릴레이 컨테이너를 사용한다. 릴레이의 TCP 8450은 Gateway 보안 그룹에서만 연결한다. Ollama는 루프백에 바인딩되며, 모델 manifest SHA-256 확인과 모델 조회를 통과하면 릴레이를 시작한다. 격리 경로에서 ECR·이미지 계층·로그·Secrets Manager에 필요한 시작 트래픽을 허용한다. 실행 역할에는 검토한 두 이미지 저장소, 지정 TLS 버전과 암호화 문맥, 전용 로그 권한만 부여한다. 애플리케이션 Task 역할은 생략한다.
+
+`RelayImageUri`는 `foodtech/ai-gateway`, `OllamaImageUri`는 `foodtech/tonkatsu-ollama-dev`의 검토한 OCI 이미지 digest다. 기존 Ollama 빌드가 검증한 패키지 경로와 manifest SHA-256을 사용한다. ECR 게시·스캔, 모델 이용 자격과 이미지 출처, 충분한 수명의 TLS 버전을 먼저 검토한다. 별도 기동 승인 뒤 실제 사설 AWS 시험에서 릴레이 mTLS, 첫 응답과 반복 응답이 기존 시간 한도 안에 들어오는지 확인한다.
