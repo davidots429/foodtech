@@ -29,19 +29,6 @@ export class AiClaimBusinessTaskStack extends Stack {
       "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
       "Exact reviewed immutable version of the Business API TLS bundle");
     const pool = parameter("UserPoolId", `^${region}_[A-Za-z0-9]+$`, "Existing customer Cognito pool ID");
-    const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
-    const webOrigin = `https://${label}(?:[.]${label})+`;
-    const callback = `^${webOrigin}/[A-Za-z0-9/_-]+$`;
-    const auth = {
-      FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
-      FOODTECH_COGNITO_DOMAIN: parameter("CognitoDomain", `^${webOrigin}$`, "Existing managed login domain"),
-      FOODTECH_CUSTOMER_CLIENT_ID: parameter("CustomerClientId", "^[A-Za-z0-9]{1,128}$", "Customer App Client ID"),
-      FOODTECH_ADMIN_CLIENT_ID: parameter("AdminClientId", "^[A-Za-z0-9]{1,128}$", "Admin App Client ID"),
-      FOODTECH_CUSTOMER_CALLBACK: parameter("CustomerCallback", callback, "Registered customer callback"),
-      FOODTECH_ADMIN_CALLBACK: parameter("AdminCallback", callback, "Registered admin callback"),
-      FOODTECH_CUSTOMER_WEB: parameter("CustomerWeb", `^${webOrigin}$`, "Customer web origin"),
-      FOODTECH_ADMIN_WEB: parameter("AdminWeb", `^${webOrigin}$`, "Admin web origin"),
-    };
 
     const taskPrincipal = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com", { conditions: {
       StringEquals: { "aws:SourceAccount": account },
@@ -89,7 +76,7 @@ export class AiClaimBusinessTaskStack extends Stack {
     ]));
 
     const variables = {
-      ...auth,
+      FOODTECH_COGNITO_ISSUER: Fn.join("", [`https://cognito-idp.${region}.amazonaws.com/`, pool]),
       FOODTECH_SERVICE: "claim-business-api",
       FOODTECH_STAGE: stage,
       FOODTECH_AUTH_TABLE: "foodtech-auth-sessions-dev",

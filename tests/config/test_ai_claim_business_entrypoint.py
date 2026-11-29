@@ -2,15 +2,27 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from fastapi import HTTPException, Request
 
+from foodtech_business_api import ai, auth
 from foodtech_business_api import serve_claim_business_api as serve
+from foodtech_business_api.auth_store import MemoryStore, Session
+from foodtech_business_api.external_status_events import ExternalStatus
 from foodtech_business_api.main import app as full_app
 
 ROOT = Path(__file__).resolve().parents[2]
+EXECUTION = "509b8265-192c-4978-8464-2ca02fb56a4c"
+STATUS_ROUTE = f"/api/customer/ai/executions/{EXECUTION}/status"
+SUBJECT = "e87e2fef-845f-4835-ac0b-d941ede66f08"
+AUTH_ENV = {
+    "FOODTECH_COGNITO_ISSUER": "https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_FixtureId",
+    "FOODTECH_AUTH_TABLE": "foodtech-auth-sessions-dev",
+}
 SPEC = importlib.util.spec_from_file_location("service_entrypoint", ROOT / "infra/containers/ai_service_entrypoint.py")
 entrypoint = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(entrypoint)
@@ -38,9 +50,63 @@ class ClaimBusinessEntrypointTests(unittest.IsolatedAsyncioTestCase):
             response = await client.get(prefix + "/executions/509b8265-192c-4978-8464-2ca02fb56a4c/events")
             self.assertEqual(response.status_code, 401)
 
+    async def test_customer_session_uses_only_private_app_issuer_and_shared_store(self):
+        store = MemoryStore()
+        expires = int(time.time()) + 60
+        store.principals[SUBJECT] = {"epoch": 7}
+        store.save_session("customer-id", Session("customer", SUBJECT, None, "csrf", expires, 7))
+        store.save_session("admin-id", Session("admin", SUBJECT, None, "csrf", expires, 7))
+        cognito = Mock()
+        cognito.admin_get_user.return_value = {
+            "Enabled": True, "UserStatus": "CONFIRMED", "UserAttributes": [{"Name": "sub", "Value": SUBJECT}],
+        }
+        status = AsyncMock(return_value=ExternalStatus(execution_id=EXECUTION, state="PENDING"))
+        with patch.dict(os.environ, AUTH_ENV, clear=True), patch.object(auth, "get_store", return_value=store), \
+                patch.object(auth.boto3, "client", return_value=cognito) as cognito_client, \
+                patch.object(ai, "_external_execution_status", status):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serve.app),
+                                         base_url="https://example.test") as client:
+                headers = {"Cookie": "ft_session=customer-id"}
+                response = await client.get(STATUS_ROUTE, headers=headers)
+                self.assertEqual((response.status_code, response.json()["state"]), (200, "PENDING"))
+                response = await client.get(STATUS_ROUTE, headers={"Cookie": "ft_session=admin-id"})
+                self.assertEqual(response.status_code, 401)
+                request = Request({"type": "http", "app": serve.app,
+                                   "headers": [(b"cookie", b"ft_session=admin-id")]})
+                with self.assertRaises(HTTPException) as admin:
+                    await auth._session(request, "admin")
+                self.assertEqual(admin.exception.status_code, 404)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app),
+                                             base_url="https://example.test") as full_client:
+                    self.assertEqual((await full_client.get(STATUS_ROUTE, headers=headers)).status_code, 503)
+                store.principals[SUBJECT]["epoch"] = 8
+                self.assertEqual((await client.get(STATUS_ROUTE, headers=headers)).status_code, 401)
+
+        cognito_client.assert_called_once_with("cognito-idp", region_name="ap-southeast-2")
+        cognito.admin_get_user.assert_called_once_with(UserPoolId="ap-southeast-2_FixtureId", Username=SUBJECT)
+        cognito.get_paginator.assert_not_called()
+        status.assert_awaited_once_with(EXECUTION, SUBJECT)
+        self.assertIsNone(store.read_session("customer-id"))
+
+    async def test_malformed_private_settings_fail_before_accessing_store(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serve.app),
+                                     base_url="https://example.test") as client:
+            for changes in (
+                {"FOODTECH_AUTH_TABLE": ""},
+                {"FOODTECH_AUTH_TABLE": "other-auth-table"},
+                {"FOODTECH_COGNITO_ISSUER": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Fixture"},
+                {"FOODTECH_COGNITO_ISSUER": AUTH_ENV["FOODTECH_COGNITO_ISSUER"] + "?redirect=1"},
+            ):
+                with self.subTest(changes=changes), patch.dict(os.environ, AUTH_ENV | changes, clear=True), \
+                        patch.object(auth, "get_store") as get_store:
+                    response = await client.get(STATUS_ROUTE, headers={"Cookie": "ft_session=customer-id"})
+                    self.assertEqual(response.status_code, 503)
+                    get_store.assert_not_called()
+
     def test_private_mode_requires_the_reviewed_origin_and_three_tls_files(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(serve.uvicorn, "run") as run:
-            env = {"FOODTECH_EXTERNAL_GATEWAY_ENABLED": "true", "FOODTECH_EXTERNAL_GATEWAY_URL": serve.INTAKE_ORIGIN}
+            env = {"FOODTECH_EXTERNAL_GATEWAY_ENABLED": "true",
+                   "FOODTECH_EXTERNAL_GATEWAY_URL": serve.INTAKE_ORIGIN, **AUTH_ENV}
             for name in serve.TLS_PATHS:
                 path = Path(directory, name)
                 path.touch()
@@ -50,6 +116,7 @@ class ClaimBusinessEntrypointTests(unittest.IsolatedAsyncioTestCase):
                 {"FOODTECH_EXTERNAL_GATEWAY_URL": "https://other.internal:8443"},
                 {"FOODTECH_EXTERNAL_GATEWAY_URL": serve.INTAKE_ORIGIN + "/"},
                 {serve.TLS_PATHS[2]: ""},
+                {"FOODTECH_AUTH_TABLE": ""},
             ):
                 with self.subTest(changes=changes), patch.dict(os.environ, env | changes, clear=True):
                     with self.assertRaises(SystemExit):

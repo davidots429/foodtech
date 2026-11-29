@@ -29,6 +29,9 @@ def verify(template, account):
     assert env["FOODTECH_EXTERNAL_GATEWAY_URL"] == "https://intake.ai-claim.foodtech.internal:8443"
     assert env["FOODTECH_AUTH_TABLE"] == "foodtech-auth-sessions-dev"
     assert env["FOODTECH_COGNITO_ISSUER"]["Fn::Join"][1][-1] == {"Ref": "UserPoolId"}
+    assert {name for name in env if name.startswith((
+        "FOODTECH_COGNITO_", "FOODTECH_CUSTOMER_", "FOODTECH_ADMIN_",
+    ))} == {"FOODTECH_COGNITO_ISSUER"}
     fields = [
         ("SERVER_CERT", "server_cert_pem"),
         ("CLIENT_CERT", "client_cert_pem"),
@@ -43,6 +46,10 @@ def verify(template, account):
     zone = "ap-southeast-2"
     uri = f"{account}.dkr.ecr.{zone}.amazonaws.com/foodtech/business-api"
     patterns = template["Parameters"]
+    assert set(patterns) == {
+        "BootstrapVersion", "BusinessImageUri", "BusinessTlsBundleArn", "BusinessTlsKeyArn",
+        "BusinessTlsVersion", "UserPoolId",
+    }
     for name, valid, invalid in (
         ("BusinessImageUri", f"{uri}@sha256:" + "e" * 64, uri + ":latest"),
         ("BusinessTlsVersion", "5afcdf5e-8088-42ce-9fd8-2121fab5593f", "AWSCURRENT"),
