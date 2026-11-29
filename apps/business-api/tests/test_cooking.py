@@ -10,7 +10,7 @@ from boto3.dynamodb.types import TypeSerializer
 
 from foodtech_business_api import cooking
 from foodtech_business_api.auth_store import Session
-from foodtech_business_api.cooking_store import DynamoCookingStore, MemoryCookingStore
+from foodtech_business_api.cooking_store import Conflict, DynamoCookingStore, MemoryCookingStore
 from foodtech_contracts import stream_binding_key
 from foodtech_contracts.tonkatsu_process import cooking_time_status, process_status, thickness_profile
 from foodtech_business_api.main import app
@@ -33,11 +33,12 @@ class CookingTests(unittest.IsolatedAsyncioTestCase):
         self.env.start()
         self.store = MemoryCookingStore()
         self.subject = "customer-1"
+        self.epoch = 0
 
         async def session(_request, surface):
             if surface != "customer":
                 raise AssertionError("customer route required")
-            return Session("customer", self.subject, None, "test-csrf", 9999999999, 0)
+            return Session("customer", self.subject, None, "test-csrf", 9999999999, self.epoch)
 
         self.session_patch = patch.object(cooking, "_session", side_effect=session)
         self.store_patch = patch.object(cooking, "get_cooking_store", return_value=self.store)
@@ -535,6 +536,29 @@ class CookingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(path + "/refresh-aggregates", headers=CSRF)).json()
                          ["refreshed_group_count"], 1)
         self.assertNotEqual((await self.client.get(current_path)).json()["result_id"], created["result_id"])
+
+    async def test_authenticated_listing_and_derived_refreshes_pass_session_epoch(self):
+        job = await self.create()
+        path = f"/api/customer/cooking-jobs/{job['job_id']}"
+        pk = cooking._pk(self.subject, job["job_id"])
+        self.epoch = 7
+        with patch.object(self.store, "ensure_listed", side_effect=Conflict) as ensure:
+            rejected = await self.client.post(path + "/list-entry", headers=CSRF)
+            self.assertEqual(rejected.status_code, 409)
+            ensure.assert_called_once_with(pk, job, expected_epoch=7)
+        with patch("foodtech_business_api.assessment_aggregate.refresh_dependents", new_callable=AsyncMock) as aggregate, \
+                patch("foodtech_business_api.comparison.refresh_dependents", new_callable=AsyncMock) as comparison:
+            aggregate.return_value = 0
+            comparison.return_value = {"refreshed_group_count": 0, "blocked_group_count": 0}
+            await self.transition(job, "PREHEAT_COMPLETED")
+            aggregate.assert_awaited_once_with(self.store, pk, expected_epoch=7)
+            comparison.assert_awaited_once_with(self.store, pk, expected_epoch=7)
+            aggregate.reset_mock()
+            comparison.reset_mock()
+            self.assertEqual((await self.client.post(path + "/refresh-aggregates", headers=CSRF)).status_code, 200)
+            self.assertEqual((await self.client.post(path + "/refresh-comparisons", headers=CSRF)).status_code, 200)
+            aggregate.assert_awaited_once_with(self.store, pk, expected_epoch=7)
+            comparison.assert_awaited_once_with(self.store, pk, expected_epoch=7)
 
     async def test_assessment_change_refreshes_comparison_and_safety_blocks_new_comparison(self):
         baseline = await self.completed_with_safety()

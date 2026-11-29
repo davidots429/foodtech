@@ -116,8 +116,8 @@ async def _commit(session, store, pk: str, previous: dict, meta: dict,
     from .assessment_aggregate import refresh_dependents as refresh_aggregates
     from .comparison import refresh_dependents as refresh_comparisons
     try:
-        await refresh_aggregates(store, pk)
-        await refresh_comparisons(store, pk)
+        await refresh_aggregates(store, pk, expected_epoch=session.epoch)
+        await refresh_comparisons(store, pk, expected_epoch=session.epoch)
     except Exception as exc:
         logger.exception("Dependent derived-result refresh failed after cooking job commit")
         raise HTTPException(503, "작업 변경은 저장되었으나 관련 파생 결과 갱신을 완료하지 못했습니다."
@@ -126,16 +126,16 @@ async def _commit(session, store, pk: str, previous: dict, meta: dict,
 
 @router.post("/{job_id}/refresh-aggregates")
 async def refresh_job_aggregates(job_id: str, request: Request) -> dict:
-    _, store, pk, _, _ = await _read(request, job_id, write=True)
+    session, store, pk, _, _ = await _read(request, job_id, write=True)
     from .assessment_aggregate import refresh_dependents
-    return {"refreshed_group_count": await refresh_dependents(store, pk)}
+    return {"refreshed_group_count": await refresh_dependents(store, pk, expected_epoch=session.epoch)}
 
 
 @router.post("/{job_id}/refresh-comparisons")
 async def refresh_job_comparisons(job_id: str, request: Request) -> dict:
-    _, store, pk, _, _ = await _read(request, job_id, write=True)
+    session, store, pk, _, _ = await _read(request, job_id, write=True)
     from .comparison import refresh_dependents
-    return await refresh_dependents(store, pk)
+    return await refresh_dependents(store, pk, expected_epoch=session.epoch)
 
 
 class StrictModel(BaseModel):
@@ -449,9 +449,9 @@ async def list_jobs(request: Request, limit: int = Query(20, ge=1, le=50),
 
 @router.post("/{job_id}/list-entry")
 async def register_job_in_list(job_id: str, request: Request) -> dict:
-    _, store, pk, meta, _ = await _read(request, job_id, write=True)
+    session, store, pk, meta, _ = await _read(request, job_id, write=True)
     try:
-        await _store_call(store, store.ensure_listed, pk, meta)
+        await _store_call(store, store.ensure_listed, pk, meta, expected_epoch=session.epoch)
     except Conflict as exc:
         raise _conflict() from exc
     return {"job_id": meta["job_id"]}

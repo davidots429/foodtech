@@ -443,8 +443,9 @@ class AggregateTransactionContractTests(unittest.TestCase):
         pointer = {"version": 1, "usable": True, "safety_version": 1}
         store.save_aggregate("SCOPE#USER#owner#AGGREGATE#group", [("SCOPE#USER#owner#JOB#job-1", meta, pointer, None), ("SCOPE#USER#owner#JOB#job-2", meta, None, None)],
                              {"group_id": "g" * 64, "selection": {},
-                              "result_id": "a" * 64, "sample_count": 1, "created_at": "2026-11-14T00:00:00Z"})
+                              "result_id": "a" * 64, "sample_count": 1, "created_at": "2026-11-14T00:00:00Z"}, 7)
         operations = store.client.transact_write_items.call_args.kwargs["TransactItems"]
+        self.assertEqual(operations[0]["ConditionCheck"]["ExpressionAttributeValues"][":expected"], {"N": "7"})
         self.assertEqual(len(operations), 11)
         self.assertEqual(sum("ConditionCheck" in operation for operation in operations), 7)
         self.assertEqual(sum("Put" in operation for operation in operations), 4)
