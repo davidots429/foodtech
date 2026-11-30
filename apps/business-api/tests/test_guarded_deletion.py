@@ -98,6 +98,25 @@ class GuardedDeletionTests(unittest.TestCase):
         self.assertEqual(registry['pk'], {'S': f'SYNTHETIC_WITHDRAWAL#{self.request_id}'})
         self.assertEqual(registry['sk'], {'S': f'REQ#{self.request_id}'})
 
+    def test_indexed_lock_requires_canonical_deleting_marker_and_no_trial_markers(self):
+        requested = int(time.time()) - 604801
+        snapshot = replace(self.snapshot, auth_epoch=2, withdrawal_request_id=self.request_id,
+                           withdrawal_requested_at=requested, withdrawal_deadline=requested + 604800)
+        args = {**self.arguments, 'snapshot': snapshot,
+                'requested_at': datetime.fromtimestamp(requested, timezone.utc).isoformat(),
+                'indexed_only': True}
+        with self.assertRaises(ValueError):
+            self.store.lock_and_register(**args, synthetic_expiry=True)
+        self.assertEqual(self.client.requests, [])
+        self.store.lock_and_register(**args)
+        actions = self.client.requests[-1]['TransactItems']
+        update = actions[0]['Update']
+        self.assertIn('#dispatch = :deleting', update['ConditionExpression'])
+        self.assertIn('attribute_not_exists(#legacy_trial)', update['ConditionExpression'])
+        self.assertIn('attribute_not_exists(#trial)', update['ConditionExpression'])
+        self.assertIn('REMOVE #dispatch', update['UpdateExpression'])
+        self.assertEqual(actions[3]['Put']['Item']['pk'], {'S': 'REGISTRY'})
+
     def test_owner_mismatch_and_invalid_snapshot_fail_before_any_write(self):
         for snapshot in (replace(self.snapshot, authenticated_subject=str(uuid4())),
                          replace(self.snapshot, vault_revision=0),

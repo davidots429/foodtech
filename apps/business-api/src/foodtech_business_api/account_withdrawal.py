@@ -111,6 +111,12 @@ def regular_withdrawal_change(record, *, customer_scope=False, **transition):
     return withdrawal_change(record, **transition)
 
 
+def indexed_withdrawal(record):
+    state = record.get('withdrawal_status') if isinstance(record, dict) else None
+    return (state in ('PENDING', 'DELETING') and record.get(DISPATCH_STATE) == state and
+            LEGACY_WITHDRAWAL_TRIAL_MARKER not in record and SYNTHETIC_EXPIRY_MARKER not in record)
+
+
 class DynamoWithdrawalStore:
     """Apply one transition; no writes or retries on a missing account.
 
@@ -122,12 +128,16 @@ class DynamoWithdrawalStore:
         self.table = table
         self.customer_scope = customer_scope
 
-    def transition(self, *, subject, request_id, now, action, expected_epoch=None, synthetic_vault_id=None):
+    def transition(self, *, subject, request_id, now, action, expected_epoch=None, synthetic_vault_id=None,
+                   indexed_only=False):
         _identity(subject, request_id, now)
         if self.customer_scope and (action not in ('request', 'cancel') or expected_epoch is None):
             raise WithdrawalConflict('customer withdrawal requires an authorized session')
         key = {'pk': f'USER#{subject}'}
         record = self.table.get_item(Key=key, ConsistentRead=True).get('Item')
+        if indexed_only and (self.customer_scope or action != 'expire' or expected_epoch is None or
+                             synthetic_vault_id is not None or not indexed_withdrawal(record)):
+            raise WithdrawalConflict('indexed withdrawal target no longer matches')
         if synthetic_vault_id is not None and (
                 action != 'expire' or expected_epoch is None or not record
                 or record.get(SYNTHETIC_EXPIRY_MARKER) != request_id
@@ -170,6 +180,10 @@ class DynamoWithdrawalStore:
         if index_regular and not self.customer_scope:
             names['#trial'] = SYNTHETIC_EXPIRY_MARKER
             conditions.append('attribute_not_exists(#trial)')
+        if indexed_only:
+            names.update({'#dispatch': DISPATCH_STATE, '#legacy_trial': LEGACY_WITHDRAWAL_TRIAL_MARKER})
+            values[':observed_dispatch'] = record[DISPATCH_STATE]
+            conditions.extend(('#dispatch = :observed_dispatch', 'attribute_not_exists(#legacy_trial)'))
         if index_regular and action != 'cancel':
             changes[DISPATCH_STATE] = changes['withdrawal_status']
         updates = []

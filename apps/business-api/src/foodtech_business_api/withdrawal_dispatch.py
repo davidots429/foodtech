@@ -5,6 +5,7 @@ Successful locking does not prove writer quiescence or deletion completion.
 Discovery can be restarted because account transitions and locks are conditional.
 """
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -12,8 +13,9 @@ from uuid import uuid4
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .account_withdrawal import (DISPATCH_STATE, DynamoWithdrawalStore, SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict,
-                                 _integer, _identity)
+from .account_withdrawal import (DISPATCH_STATE, DynamoWithdrawalStore, LEGACY_WITHDRAWAL_TRIAL_MARKER,
+                                 SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict, _integer, _identity,
+                                 indexed_withdrawal)
 from .identity_vault import IdentityVaultConflict
 
 
@@ -66,7 +68,9 @@ class WithdrawalDispatcher:
         self.withdrawal = DynamoWithdrawalStore(table=auth_table)
         self.clock = clock
 
-    def step(self, *, subject, request_id, synthetic_target=None):
+    def step(self, *, subject, request_id, synthetic_target=None, indexed_only=False):
+        if indexed_only and synthetic_target is not None:
+            raise ValueError('indexed and synthetic withdrawal scopes cannot be combined')
         now = int(self.clock())
         _identity(subject, request_id, now)
         record = self.auth_table.get_item(Key={'pk': f'USER#{subject}'}, ConsistentRead=True).get('Item')
@@ -74,7 +78,8 @@ class WithdrawalDispatcher:
                 not isinstance(record.get('withdrawal_status'), str) or \
                 record['withdrawal_status'] not in {'PENDING', 'DELETING'}:
             return {'state': 'STALE'}
-        if synthetic_target is None and SYNTHETIC_EXPIRY_MARKER in record:
+        if (synthetic_target is None and SYNTHETIC_EXPIRY_MARKER in record) or (
+                indexed_only and LEGACY_WITHDRAWAL_TRIAL_MARKER in record):
             return {'state': 'STALE'}
         if synthetic_target is not None:
             vault_id, capsule_locator = synthetic_target
@@ -84,6 +89,8 @@ class WithdrawalDispatcher:
             # A previous response might have been lost. An independent guarded
             # recovery boundary must verify all locks and ciphertext ownership.
             return {'state': 'RECOVERY_REQUIRED'}
+        if indexed_only and not indexed_withdrawal(record):
+            return {'state': 'STALE'}
         if _integer(record.get('withdrawal_deadline'), 1) > now:
             return {'state': 'NOT_DUE'}
         if synthetic_target is not None:
@@ -94,6 +101,8 @@ class WithdrawalDispatcher:
             if not vault or vault.get('capsule_locator') != {'S': capsule_locator}:
                 return {'state': 'STALE'}
         expiry_scope = {'synthetic_vault_id': vault_id} if synthetic_target is not None else {}
+        if indexed_only:
+            expiry_scope['indexed_only'] = True
         expired = self.withdrawal.transition(subject=subject, request_id=request_id, now=now,
             action='expire', expected_epoch=_integer(record.get('epoch')), **expiry_scope)
         snapshot, internal_id = self.identity.resolve_deletion(authenticated_subject=subject,
@@ -102,6 +111,8 @@ class WithdrawalDispatcher:
             internal_id[:] = b'\x00' * len(internal_id)
             raise IdentityVaultConflict('synthetic identity linkage changed')
         lock_scope = {'synthetic_expiry': True} if synthetic_target is not None else {}
+        if indexed_only:
+            lock_scope['indexed_only'] = True
         locator = bytearray(snapshot.capsule_locator.encode('ascii'))
         try:
             encrypted = self.cipher.seal(request_id, internal_id, locator)
@@ -149,6 +160,45 @@ class WithdrawalDispatcher:
         next_cursor = WithdrawalDueCursor(self.auth_table.name, state, cutoff,
                                           _due_continuation(key, state, cutoff)) if key else None
         return {'candidates': candidates, 'blocked': blocked, 'next_cursor': next_cursor}
+
+    def dispatch_due_pass(self, *, page_size=20, max_pages_per_state=3):
+        """Process a bounded pass across both index partitions without returning identities."""
+        if (type(page_size) is not int or not 1 <= page_size <= 100 or
+                type(max_pages_per_state) is not int or not 1 <= max_pages_per_state <= 10):
+            raise ValueError('invalid withdrawal pass limits')
+        cursors = {'DELETING': None, 'PENDING': None}
+        seen = set()
+        counts = Counter()
+        pages = 0
+        for _ in range(max_pages_per_state):
+            if not cursors:
+                break
+            for state, cursor in tuple(cursors.items()):
+                page = self.discover_due_page(state=state, limit=page_size, cursor=cursor)
+                pages += 1
+                if page['blocked']:
+                    counts['BLOCKED'] += page['blocked']
+                for candidate in page['candidates']:
+                    key = (candidate.subject, candidate.request_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    try:
+                        outcome = self.step(subject=candidate.subject, request_id=candidate.request_id,
+                                            indexed_only=True)['state']
+                    except (ValueError, WithdrawalConflict, IdentityVaultConflict):
+                        outcome = 'BLOCKED'
+                    except (BotoCoreError, ClientError):
+                        outcome = 'RECONCILIATION_REQUIRED'
+                    if outcome not in {'LOCKED', 'STALE', 'NOT_DUE', 'RECOVERY_REQUIRED', 'BLOCKED',
+                                       'RECONCILIATION_REQUIRED'}:
+                        raise ValueError('unexpected withdrawal pass outcome')
+                    counts[outcome] += 1
+                if page['next_cursor'] is None:
+                    del cursors[state]
+                else:
+                    cursors[state] = page['next_cursor']
+        return {'counts': dict(counts), 'pages': pages, 'truncated': bool(cursors)}
 
     def scan_page(self, *, limit=20, cursor=None):
         """Process at most one bounded Scan page; empty pages can have a cursor.

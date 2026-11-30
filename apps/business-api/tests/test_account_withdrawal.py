@@ -218,6 +218,29 @@ class WithdrawalTests(unittest.TestCase):
         self.assertNotIn(DISPATCH_STATE, write['ExpressionAttributeNames'].values())
         self.assertNotIn(DISPATCH_STATE, updated)
 
+    def test_indexed_expiry_checks_marker_in_same_conditional_write(self):
+        table = Mock()
+        pending = self.pending()
+        store = DynamoWithdrawalStore(table=table)
+        args = dict(subject=self.subject, request_id=self.request, now=pending['withdrawal_deadline'],
+                    action='expire', expected_epoch=pending['epoch'], indexed_only=True)
+        for fields in ({}, {DISPATCH_STATE: 'DELETING'},
+                       {DISPATCH_STATE: 'PENDING', 'synthetic_withdrawal_test': False},
+                       {DISPATCH_STATE: 'PENDING', 'withdrawal_expiry_trial_id': self.request}):
+            table.get_item.return_value = {'Item': {**pending, **fields}}
+            with self.subTest(fields=fields), self.assertRaises(WithdrawalConflict):
+                store.transition(**args)
+        table.update_item.assert_not_called()
+        table.get_item.return_value = {'Item': {**pending, DISPATCH_STATE: 'PENDING'}}
+        updated = store.transition(**args)
+        write = table.update_item.call_args.kwargs
+        self.assertTrue(table.get_item.call_args.kwargs['ConsistentRead'])
+        self.assertIn('#dispatch = :observed_dispatch', write['ConditionExpression'])
+        self.assertIn('attribute_not_exists(#legacy_trial)', write['ConditionExpression'])
+        self.assertIn('attribute_not_exists(#trial)', write['ConditionExpression'])
+        self.assertEqual(write['ExpressionAttributeValues'][':observed_dispatch'], 'PENDING')
+        self.assertEqual(updated[DISPATCH_STATE], 'DELETING')
+
     def test_unscoped_legacy_writers_do_not_create_an_index_marker(self):
         table = Mock()
         store = DynamoWithdrawalStore(table=table)

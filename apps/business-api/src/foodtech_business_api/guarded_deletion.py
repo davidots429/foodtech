@@ -15,7 +15,8 @@ import boto3
 from boto3.dynamodb.types import TypeSerializer
 
 from .capsule_writer import CapsuleWriter
-from .account_withdrawal import DISPATCH_STATE, GRACE_SECONDS, SYNTHETIC_EXPIRY_MARKER
+from .account_withdrawal import (DISPATCH_STATE, GRACE_SECONDS, LEGACY_WITHDRAWAL_TRIAL_MARKER,
+                                 SYNTHETIC_EXPIRY_MARKER)
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ class GuardedDeletion:
     def lock_and_register(self, *, subject: str, request_id: str, snapshot: VaultSnapshot,
                           encrypted_user_id: bytes, encrypted_capsule_locator: bytes,
                           requested_at: str, policy_version: str, attempt_id: str | None = None,
-                          synthetic_expiry: bool = False) -> None:
+                          synthetic_expiry: bool = False, indexed_only: bool = False) -> None:
         """Atomically lock auth, Vault and Capsule and register encrypted tombstone.
 
         Ciphertexts must be made from the same trusted snapshot and request. All
@@ -148,6 +149,8 @@ class GuardedDeletion:
             auth_values.update({':deleting': 'DELETING', ':withdrawal_at': snapshot.withdrawal_requested_at,
                                 ':deadline': snapshot.withdrawal_deadline})
         auth_update = 'SET suspended = :yes, deletion_lock_request = :request ADD #epoch :one'
+        if indexed_only and (synthetic_expiry or snapshot.withdrawal_request_id is None):
+            raise ValueError('indexed deletion requires a regular expired withdrawal')
         if snapshot.withdrawal_request_id is not None:
             auth_names['#trial'] = SYNTHETIC_EXPIRY_MARKER
             if synthetic_expiry:
@@ -156,6 +159,9 @@ class GuardedDeletion:
                 eligibility += ' AND attribute_not_exists(#trial)'
                 auth_names['#dispatch'] = DISPATCH_STATE
                 auth_update += ' REMOVE #dispatch'
+                if indexed_only:
+                    auth_names['#legacy_trial'] = LEGACY_WITHDRAWAL_TRIAL_MARKER
+                    eligibility += ' AND #dispatch = :deleting AND attribute_not_exists(#legacy_trial)'
         elif synthetic_expiry:
             raise ValueError('synthetic withdrawal must be an expired request')
         auth_names['#withdrawal'] = 'withdrawal_status'
