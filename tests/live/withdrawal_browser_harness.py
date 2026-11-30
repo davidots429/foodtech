@@ -7,6 +7,7 @@ import argparse
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from unittest.mock import patch
 import uvicorn
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi import HTTPException
 
 from foodtech_business_api import auth
 from foodtech_business_api.auth_store import MemoryStore, Session
@@ -56,6 +58,10 @@ def main():
     def fixture_claims(token, settings, client_id, use):
         return {'sub': subject, 'email': 'synthetic@example.invalid', 'auth_time': int(time.time()),
                 'exp': int(time.time()) + 3600}
+    async def fixture_link(*, subject: str, epoch: int):
+        principal = store.principal_record(subject)
+        if principal is None or principal.get('epoch') != epoch or principal.get('suspended', False):
+            raise HTTPException(409, '합성 계정 상태가 변경되었습니다.')
 
     @app.get('/fixture/start')
     async def start():
@@ -82,7 +88,8 @@ def main():
             patch.object(auth, '_cognito_access', return_value=True), \
             patch.object(auth, '_flow', side_effect=fixture_flow), \
             patch.object(auth, '_exchange', side_effect=fixture_exchange), \
-            patch.object(auth, '_claims', side_effect=fixture_claims):
+            patch.object(auth, '_claims', side_effect=fixture_claims), \
+            patch.object(app.state, 'customer_identity_link', SimpleNamespace(ensure=fixture_link), create=True):
         print(f'Synthetic withdrawal UI: {origin}/fixture/start', flush=True)
         uvicorn.run(app, host='127.0.0.1', port=args.port, access_log=False)
 

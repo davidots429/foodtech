@@ -359,6 +359,15 @@ async def callback(surface: str, request: Request, code: str = "", state: str = 
     if flow.purpose != 'login':
         raise HTTPException(400, '로그인 목적이 올바르지 않습니다.')
     principal = await _login_principal(settings, store, identity['sub'], surface)
+    if surface == 'customer':
+        link = getattr(request.app.state, 'customer_identity_link', None)
+        if link is not None:
+            from .account_withdrawal import WithdrawalConflict, _integer
+            try:
+                epoch = _integer(principal.get('epoch'))
+            except WithdrawalConflict:
+                raise HTTPException(503, '계정 연결을 확인할 수 없습니다.') from None
+            await link.ensure(subject=identity['sub'], epoch=epoch)
     old_session_id = request.cookies.get(SESSION_COOKIE, "")
     if old_session_id:
         await asyncio.to_thread(store.delete_session, old_session_id)

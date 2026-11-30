@@ -12,6 +12,7 @@ from .auth_store import CUSTOMER_AUTH_TABLE, get_customer_store
 from .cooking_store import get_cooking_store
 from .customer_surface import CustomerSurface
 from .customer_local_chat import CustomerLocalChat
+from .customer_identity_link import CustomerIdentityLink
 from .main import create_app
 
 COOKING_TABLE = "foodtech-cooking-jobs-dev"
@@ -61,6 +62,7 @@ business_app.state.customer_core_cooking_store = _cooking_store
 business_app.state.customer_combi_source_mode = _combi_source_mode
 business_app.state.customer_cooking_source_mode = _cooking_source_mode
 business_app.state.customer_local_chat = None
+business_app.state.customer_identity_link = None
 app = CustomerSurface(
     business_app,
     excluded_paths=tuple(CUSTOMER_AI_PREFIX + route.path for route in external_router.routes),
@@ -89,6 +91,10 @@ def main() -> None:
         business_app.state.customer_local_chat = CustomerLocalChat.configured(os.environ)
     except ValueError:
         raise SystemExit("Customer chat TLS configuration is invalid.") from None
+    try:
+        business_app.state.customer_identity_link = CustomerIdentityLink.configured(os.environ)
+    except ValueError:
+        raise SystemExit("Customer identity link TLS configuration is invalid.") from None
     uvicorn.run(app, host="0.0.0.0", port=8080,
                 proxy_headers=False, access_log=False)
 
