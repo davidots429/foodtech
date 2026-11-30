@@ -47,9 +47,12 @@ class WithdrawalDispatchTests(unittest.TestCase):
 
     def transition(self, **kwargs):
         kwargs.pop('synthetic_vault_id', None)
+        indexed = kwargs.pop('indexed_only', False)
         changes = withdrawal_change(self.record, **kwargs)
         if changes:
             self.record.update(changes)
+            if indexed:
+                self.record['withdrawal_dispatch_state'] = changes['withdrawal_status']
         return copy.deepcopy(self.record)
 
     def resolve(self, **kwargs):
@@ -135,6 +138,35 @@ class WithdrawalDispatchTests(unittest.TestCase):
         self.record = None
         self.assertEqual(self.worker.step(subject=self.subject, request_id=self.request), {'state': 'STALE'})
         self.assertEqual(self.calls, [])
+
+    def test_indexed_dispatch_rejects_stale_markers_and_both_trial_types(self):
+        transition = Mock(side_effect=self.transition)
+        self.worker.withdrawal.transition = transition
+        args = dict(subject=self.subject, request_id=self.request, indexed_only=True)
+        original = self.record
+        for fields in ({}, {'withdrawal_dispatch_state': 'DELETING'},
+                       {'withdrawal_dispatch_state': 'PENDING', 'synthetic_withdrawal_test': False},
+                       {'withdrawal_dispatch_state': 'PENDING', 'withdrawal_expiry_trial_id': self.request}):
+            self.record = {**original, **fields}
+            with self.subTest(fields=fields):
+                self.assertEqual(self.worker.step(**args), {'state': 'STALE'})
+        transition.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.record = {**original, 'deletion_lock_request': self.request}
+        self.assertEqual(self.worker.step(**args), {'state': 'RECOVERY_REQUIRED'})
+        transition.assert_not_called()
+
+    def test_due_pass_connects_index_to_regular_lock_path(self):
+        self.record['withdrawal_dispatch_state'] = 'PENDING'
+        candidate = {'pk': self.record['pk'], 'withdrawal_request_id': self.request}
+        self.table.query = Mock(side_effect=({'Items': []}, {'Items': [candidate]}))
+        self.assertEqual(self.worker.dispatch_due_pass(),
+                         {'counts': {'LOCKED': 1}, 'pages': 2, 'truncated': False})
+        self.assertEqual(self.record['withdrawal_dispatch_state'], 'DELETING')
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0]['indexed_only'])
+        self.assertNotIn('synthetic_expiry', self.calls[0])
+        self.assertTrue(all(not any(buffer) for buffer in self.buffers))
 
     def test_due_query_projects_candidate_and_revalidates_on_primary_table(self):
         resource = boto3.resource('dynamodb', region_name='ap-southeast-2',
