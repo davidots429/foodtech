@@ -38,6 +38,10 @@ def service_settings():
         "ai-claim-worker": ("foodtech_ai_gateway.run_claim_worker", {}),
         "ai-claim-sweeper": ("foodtech_ai_gateway.run_claim_sweeper", {}),
         "customer-core-business-api": ("foodtech_business_api.serve_customer_core_api", {}),
+        "identity-link": (
+            "foodtech_business_api.serve_identity_link",
+            tls_paths("FOODTECH_IDENTITY_LINK_", "SERVER_CERT", "SERVER_KEY", "CLIENT_CA", "CLIENT_CERT"),
+        ),
         "admin-business-api": ("foodtech_business_api.serve_admin_business_api", {}),
         "tonkatsu-gateway": (
             "foodtech_ai_gateway.serve_tonkatsu",
@@ -89,6 +93,10 @@ def chat_tls_paths(*names: str) -> dict[str, str]:
     return {f"FOODTECH_CUSTOMER_CHAT_{name}_PEM": f"FOODTECH_CUSTOMER_CHAT_{name}" for name in names}
 
 
+def tls_paths(prefix: str, *names: str) -> dict[str, str]:
+    return {f"{prefix}{name}_PEM": f"{prefix}{name}" for name in names}
+
+
 def main() -> None:
     service = os.environ["FOODTECH_SERVICE"]
     module, paths = service_settings()[service]
@@ -108,6 +116,11 @@ def main() -> None:
             raise ValueError("Invalid customer chat mode")
         if chat == "true":
             paths.update(chat_tls_paths("SERVER_CERT", "CLIENT_CERT", "CLIENT_KEY"))
+        link = os.environ.get("FOODTECH_CUSTOMER_IDENTITY_LINK_ENABLED", "false")
+        if link not in ("false", "true"):
+            raise ValueError("Invalid customer identity link mode")
+        if link == "true":
+            paths.update(tls_paths("FOODTECH_CUSTOMER_IDENTITY_LINK_", "SERVER_CERT", "CLIENT_CERT", "CLIENT_KEY"))
         if registration == "true":
             paths.update({f"{name}_PEM": name for name in (
                 "FOODTECH_REGISTRATION_PINNED_SERVER_CERT",
@@ -141,6 +154,7 @@ def main() -> None:
     if materials:
         volume = "/run/foodtech-tls" if service in {
             "claim-business-api", "customer-core-business-api", "customer-chat-gateway", "customer-chat-inference",
+            "identity-link",
         } else None
         directory = tempfile.mkdtemp(prefix="foodtech-tls-", dir=volume)
         os.chmod(directory, 0o700)

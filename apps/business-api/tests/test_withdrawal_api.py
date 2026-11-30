@@ -3,8 +3,9 @@ import time
 import unittest
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 import httpx
 
 from foodtech_business_api import auth
@@ -24,8 +25,10 @@ class WithdrawalApiTests(unittest.IsolatedAsyncioTestCase):
         self.environment = patch.dict(os.environ, {**ENV, 'FOODTECH_ACCOUNT_WITHDRAWAL_ENABLED': 'true',
                                                    'FOODTECH_PRINCIPAL_PROVISIONING_ENABLED': 'true'})
         self.environment.start()
+        self.link = AsyncMock()
         self.patches = [patch.object(auth, 'get_store', return_value=self.store),
-                        patch.object(auth, '_cognito_access', return_value=True)]
+                        patch.object(auth, '_cognito_access', return_value=True),
+                        patch.object(app.state, 'customer_identity_link', self.link, create=True)]
         for context in self.patches:
             context.start()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
@@ -59,12 +62,15 @@ class WithdrawalApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_and_fresh_recovery_cancel_without_general_access(self):
         request = await self.request_withdrawal()
         self.assertEqual(request.status_code, 200)
+        self.link.ensure.assert_awaited_once_with(subject=self.subject, epoch=0)
+        self.link.ensure.side_effect = HTTPException(503)
         self.assertEqual(request.json()['cancel_before'] - request.json()['requested_at'], 604800)
         self.assertEqual(request.headers['Cache-Control'], 'no-store')
         # Even a retained copy of the old cookie loses authorization immediately.
         self.client.cookies.clear()
         self.client.cookies.set(auth.SESSION_COOKIE, 'existing', domain='127.0.0.1', path='/api')
         self.assertEqual((await self.client.get('/api/customer/me')).status_code, 401)
+        self.link.ensure.assert_awaited_once_with(subject=self.subject, epoch=0)
         self.assertEqual((await self.recover()).status_code, 303)
         for path in ('/api/customer/me', '/api/customer/example', '/api/admin/me'):
             self.assertEqual((await self.client.get(path)).status_code, 401)
@@ -119,6 +125,15 @@ class WithdrawalApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.store, 'enrollment_fence', side_effect=PrincipalEnrollmentConflict('unavailable')):
             self.assertEqual((await self.request_withdrawal()).status_code, 503)
         self.assertNotIn('withdrawal_status', self.store.principal(self.subject))
+        self.link.ensure.assert_not_awaited()
+
+    async def test_link_failure_preserves_original_session_and_blocks_withdrawal(self):
+        self.link.ensure.side_effect = HTTPException(409)
+        self.assertEqual((await self.request_withdrawal()).status_code, 409)
+        with patch.object(app.state, 'customer_identity_link', None):
+            self.assertEqual((await self.request_withdrawal()).status_code, 503)
+        self.assertNotIn('withdrawal_status', self.store.principal(self.subject))
+        self.assertIsNotNone(self.store.read_session('existing'))
 
     async def test_disabled_flow_and_missing_principal_fail_closed(self):
         with patch.dict(os.environ, {'FOODTECH_ACCOUNT_WITHDRAWAL_ENABLED': 'false'}):

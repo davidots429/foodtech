@@ -594,7 +594,11 @@ Capsule 사용자 키 META에는 tenant 범위의 목적·기간·HMAC 키 버�
 
 기한이 지난 일반 탈퇴는 요청 ID를 명시해 `IdentityVault.resolve_deletion`에서 `DELETING`·정지 상태, 요청 시각·168시간 기한과 계정 epoch를 대조한 스냅샷만 해결한다. `GuardedDeletion.lock_and_register`는 같은 요청·시각·기한·epoch·Vault/Capsule revision을 네 저장소 트랜잭션에서 다시 검사한다. 기존 활성 계정용 내부 삭제는 탈퇴 상태가 있는 계정에 적용되지 않는다. 유예·취소 상태를 활성 계정으로 간주해 우회하지 않는다.
 
-내부 연결 준비에는 인증한 고객의 subject와 현재 epoch로 `IdentityVault.ensure_linked`를 호출한다. 포인터가 없는 정상 계정과 탈퇴를 취소한 활성 계정은 인증 포인터·Vault META·Capsule META를 한 번에 생성할 수 있다. 쓰기 응답 유실이나 동시 생성 충돌 뒤에는 같은 계정의 커밋된 연결을 강한 일관성으로 검증한다. 기존 포인터가 끊겼거나 계정이 정지·잠금된 상태면 요청을 거부한다. 반환값에 내부 식별자는 포함하지 않는다. 일반 로그인 및 탈퇴 요청에서 이 메서드를 호출할 별도 내부 서비스와 AWS 권한은 후속 연결 범위다.
+내부 연결 준비에는 인증한 고객의 subject와 현재 epoch로 `IdentityVault.ensure_linked`를 호출한다. 포인터가 없는 정상 계정과 탈퇴를 취소한 활성 계정은 인증 포인터·Vault META·Capsule META를 한 번에 생성할 수 있다. 쓰기 응답 유실이나 동시 생성 충돌 뒤에는 같은 계정의 커밋된 연결을 강한 일관성으로 검증한다. 기존 포인터가 끊겼거나 계정이 정지·잠금된 상태면 요청을 거부한다. 반환값에 내부 식별자는 포함하지 않는다.
+
+고객 Core에 전용 연결 서비스가 설정되면 Cognito 확인을 마친 일반 고객 로그인은 세션 발급 전에 연결을 확인한다. 탈퇴 신청은 기존 세션도 동일한 계정 epoch로 확인한 뒤에만 상태를 전이한다. 서비스가 없거나 확인에 실패하면 신청은 실패하고 기존 세션은 유지한다. 이미 진행 중인 탈퇴의 취소에는 기존의 전용 재인증 경로를 사용한다.
+
+`customer-core-business-api`의 `FOODTECH_CUSTOMER_IDENTITY_LINK_ENABLED` 옵션은 기본 비활성이다. 활성화하려면 고정 Origin `https://identity-link.ai-claim.foodtech.internal:8451`과 전용 서버 인증서 및 고객 Core 클라이언트 인증서·키를 설정한다. 연결 작업은 전용 `identity-link` 컨테이너가 수행한다. 이 컨테이너는 mTLS에서 전용 클라이언트 인증서 지문과 URI SAN을 확인하고 지정 개발 작업 역할로만 DynamoDB를 사용한다. 인증서 자원·정책·네트워크와 실제 배포 및 시험은 별도 검토 대상이다.
 
 `tests/live/withdrawal_lock_dynamodb_check.py`로 기존 네 개발 테이블과 KMS에서 합성 계정의 유예 중 거부, 조회 후 기한 변경 시 전체 트랜잭션 거부, 만료 후 계정·Vault·Capsule 잠금과 암호화된 삭제 기록의 동시 생성을 확인했다. 모든 생성 항목을 삭제하고 부재를 확인했다. 요청 시각을 과거로 이동시킨 합성 시험이며 실제 가입·Cognito 삭제·이메일 재사용·업무 자료 전체 삭제·복원·배포 역할은 검증하지 않는다. 만료 작업자의 예약 배포와 계정 초기화·최종 제거 경계의 운영 적용은 후속 작업이다.
 

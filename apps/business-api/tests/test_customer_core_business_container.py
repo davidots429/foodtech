@@ -108,6 +108,31 @@ class CustomerCoreBusinessContainerTests(unittest.TestCase):
                 self.assertEqual(target.read_text(), material)
                 self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
+    def test_identity_link_launcher_materializes_only_its_dedicated_tls_files(self):
+        path = ROOT / "infra/containers/ai_service_entrypoint.py"
+        spec = importlib.util.spec_from_file_location("identity_service_entrypoint", path)
+        entrypoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entrypoint)
+        lanes = (
+            ("customer-core-business-api", "FOODTECH_CUSTOMER_IDENTITY_LINK_", ("SERVER_CERT", "CLIENT_CERT", "CLIENT_KEY"),
+             "foodtech_business_api.serve_customer_core_api"),
+            ("identity-link", "FOODTECH_IDENTITY_LINK_", ("SERVER_CERT", "SERVER_KEY", "CLIENT_CA", "CLIENT_CERT"),
+             "foodtech_business_api.serve_identity_link"),
+        )
+        for service, prefix, fields, module in lanes:
+            with self.subTest(service=service), tempfile.TemporaryDirectory() as directory:
+                env = {"FOODTECH_SERVICE": service, prefix + "ENABLED": "true",
+                       **{prefix + name + "_PEM": "-----BEGIN TEST MATERIAL-----\n" for name in fields}}
+                with patch.dict(os.environ, env, clear=True), \
+                     patch.object(entrypoint.tempfile, "mkdtemp", return_value=directory), \
+                     patch.object(entrypoint.os, "execvpe") as execute:
+                    entrypoint.main()
+                    self.assertEqual(execute.call_args.args[1], ["python", "-m", module])
+                    exported = execute.call_args.args[2]
+                    for name in fields:
+                        self.assertNotIn(prefix + name + "_PEM", exported)
+                        self.assertEqual(Path(exported[prefix + name]).stat().st_mode & 0o777, 0o600)
+
     def test_customer_refresh_uses_only_the_namespaced_session_key(self):
         resource = Mock()
         table = resource.Table.return_value

@@ -1,12 +1,13 @@
 import os
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 
 from foodtech_business_api import auth
 from foodtech_business_api.auth_store import MemoryStore
@@ -87,6 +88,21 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("/api/customer/logout")).status_code, 403)
         self.assertEqual((await self.client.post("/api/customer/logout", headers={"X-CSRF-Token": me["csrf"]})).status_code, 200)
         self.assertEqual((await self.client.get("/api/customer/me")).status_code, 401)
+
+    async def test_customer_callback_requires_link_before_creating_session_when_configured(self):
+        link = AsyncMock()
+        with patch.object(app.state, "customer_identity_link", link, create=True):
+            link.ensure.side_effect = HTTPException(503)
+            state = (await self.login())["state"][0]
+            self.assertEqual((await self.callback("customer", state)).status_code, 503)
+            self.assertEqual(self.store.sessions, {})
+            link.ensure.assert_awaited_once_with(subject="subject-1", epoch=0)
+
+            link.ensure.side_effect = None
+            state = (await self.login())["state"][0]
+            self.assertEqual((await self.callback("customer", state)).status_code, 303)
+            self.assertEqual(len(self.store.sessions), 1)
+            self.assertEqual(link.ensure.await_count, 2)
 
     async def test_admin_requires_group_and_admin_client(self):
         state = (await self.login("admin"))["state"][0]

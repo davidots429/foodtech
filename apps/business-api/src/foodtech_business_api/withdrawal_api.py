@@ -127,6 +127,10 @@ async def request_withdrawal(request: Request, body: WithdrawalRequest):
         await asyncio.to_thread(store.enrollment_fence)
     except (PrincipalEnrollmentConflict, WithdrawalConflict, BotoCoreError, ClientError):
         raise HTTPException(503, '계정 삭제 경합을 보호하는 저장소가 준비되지 않았습니다.') from None
+    link = getattr(request.app.state, 'customer_identity_link', None)
+    if link is None:
+        raise HTTPException(503, '계정 연결을 확인할 수 없습니다.')
+    await link.ensure(subject=session.subject, epoch=session.epoch)
     try:
         state = await asyncio.to_thread(store.withdrawal_transition, subject=session.subject,
             request_id=str(body.request_id), now=int(time.time()), action='request', expected_epoch=session.epoch)
