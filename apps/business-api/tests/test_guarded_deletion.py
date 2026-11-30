@@ -115,7 +115,14 @@ class GuardedDeletionTests(unittest.TestCase):
         self.assertIn('attribute_not_exists(#legacy_trial)', update['ConditionExpression'])
         self.assertIn('attribute_not_exists(#trial)', update['ConditionExpression'])
         self.assertIn('REMOVE #dispatch', update['UpdateExpression'])
-        self.assertEqual(actions[3]['Put']['Item']['pk'], {'S': 'REGISTRY'})
+        registry = actions[3]['Update']
+        self.assertEqual(registry['Key'], {'pk': {'S': 'REGISTRY'}, 'sk': {'S': f'REQ#{self.request_id}'}})
+        self.assertEqual(registry['ConditionExpression'], 'attribute_not_exists(pk) AND attribute_not_exists(sk)')
+        self.assertEqual(set(registry['ExpressionAttributeNames'].values()), {
+            'request_id', 'requested_at', 'status', 'encrypted_user_id', 'encrypted_capsule_locator',
+            'policy_version', 'version',
+        })
+        self.assertTrue(all(action['Update']['ReturnValuesOnConditionCheckFailure'] == 'NONE' for action in actions))
 
     def test_owner_mismatch_and_invalid_snapshot_fail_before_any_write(self):
         for snapshot in (replace(self.snapshot, authenticated_subject=str(uuid4())),
@@ -174,6 +181,12 @@ class GuardedDeletionTests(unittest.TestCase):
         with Stubber(client) as stubber:
             stubber.add_response("transact_write_items", {}, {"ClientRequestToken": self.request_id, "TransactItems": ANY})
             store.lock_and_register(**self.arguments)
+            requested = int(time.time()) - 604801
+            snapshot = replace(self.snapshot, auth_epoch=2, withdrawal_request_id=self.request_id,
+                               withdrawal_requested_at=requested, withdrawal_deadline=requested + 604800)
+            stubber.add_response("transact_write_items", {}, {"ClientRequestToken": self.request_id, "TransactItems": ANY})
+            store.lock_and_register(**{**self.arguments, "snapshot": snapshot, "indexed_only": True,
+                                       "requested_at": datetime.fromtimestamp(requested, timezone.utc).isoformat()})
             stubber.assert_no_pending_responses()
 
 

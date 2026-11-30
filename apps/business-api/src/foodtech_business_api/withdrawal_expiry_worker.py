@@ -49,7 +49,7 @@ def _configuration():
     return subject, request_id, (vault_id, locator), role_id, key
 
 
-def _dispatcher(role_id, key):
+def _dispatcher(role_id, key, *, role_name=ROLE_NAME):
     session = boto3.Session(region_name=REGION)
     credentials = session.get_credentials()
     if credentials is None or credentials.method != "container-role":
@@ -57,7 +57,7 @@ def _dispatcher(role_id, key):
     config = Config(retries={"total_max_attempts": 1}, connect_timeout=3, read_timeout=5,
                     ignore_configured_endpoint_urls=True, account_id_endpoint_mode="disabled")
     caller = session.client("sts", config=config).get_caller_identity()
-    target = re.fullmatch(rf"arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE_NAME}/([A-Za-z0-9+=,.@_-]{{2,64}})",
+    target = re.fullmatch(rf"arn:aws:sts::{ACCOUNT}:assumed-role/{re.escape(role_name)}/([A-Za-z0-9+=,.@_-]{{2,64}})",
                           caller.get("Arn", ""))
     if caller.get("Account") != ACCOUNT or not target or caller.get("UserId") != f"{role_id}:{target[1]}":
         raise ValueError("unexpected withdrawal worker role")

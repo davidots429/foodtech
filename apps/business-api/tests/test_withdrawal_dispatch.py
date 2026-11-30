@@ -77,8 +77,10 @@ class WithdrawalDispatchTests(unittest.TestCase):
             raise ReadTimeoutError(endpoint_url='https://synthetic.invalid')
 
     def test_expiry_dispatch_locks_without_claiming_erasure_and_clears_buffers(self):
+        self.table.get_item = Mock(side_effect=self.read)
         result = self.worker.step(subject=self.subject, request_id=self.request)
         self.assertEqual(result, {'state': 'LOCKED'})
+        self.table.get_item.assert_called_once_with(Key={"pk": self.record["pk"]}, ConsistentRead=True)
         self.assertEqual(self.record['withdrawal_status'], 'DELETING')
         self.assertEqual(len(self.calls), 1)
         self.assertNotEqual(self.calls[0]['attempt_id'], self.request)
@@ -157,6 +159,8 @@ class WithdrawalDispatchTests(unittest.TestCase):
         transition.assert_not_called()
 
     def test_due_pass_connects_index_to_regular_lock_path(self):
+        self.table.get_item = Mock(side_effect=self.read)
+        self.identity.resolve_deletion = Mock(side_effect=self.resolve)
         self.record['withdrawal_dispatch_state'] = 'PENDING'
         candidate = {'pk': self.record['pk'], 'withdrawal_request_id': self.request}
         self.table.query = Mock(side_effect=({'Items': []}, {'Items': [candidate]}))
@@ -164,6 +168,16 @@ class WithdrawalDispatchTests(unittest.TestCase):
                          {'counts': {'LOCKED': 1}, 'pages': 2, 'truncated': False})
         self.assertEqual(self.record['withdrawal_dispatch_state'], 'DELETING')
         self.assertEqual(len(self.calls), 1)
+        fields = ("pk", "epoch", "withdrawal_status", "withdrawal_request_id", "withdrawal_deadline",
+                  "deletion_lock_request", "withdrawal_dispatch_state", "withdrawal_expiry_trial_id",
+                  "synthetic_withdrawal_test")
+        names = {f"#read{index}": field for index, field in enumerate(fields)}
+        self.table.get_item.assert_called_once_with(Key={"pk": self.record["pk"]}, ConsistentRead=True,
+                                                    ProjectionExpression=", ".join(names),
+                                                    ExpressionAttributeNames=names)
+        self.identity.resolve_deletion.assert_called_once_with(
+            authenticated_subject=self.subject, expected_epoch=self.record["epoch"],
+            withdrawal_request_id=self.request, indexed_only=True)
         self.assertTrue(self.calls[0]['indexed_only'])
         self.assertNotIn('synthetic_expiry', self.calls[0])
         self.assertTrue(all(not any(buffer) for buffer in self.buffers))

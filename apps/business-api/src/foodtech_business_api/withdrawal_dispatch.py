@@ -15,7 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .account_withdrawal import (DISPATCH_STATE, DynamoWithdrawalStore, LEGACY_WITHDRAWAL_TRIAL_MARKER,
                                  SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict, _integer, _identity,
-                                 indexed_withdrawal)
+                                 indexed_withdrawal, withdrawal_read_projection)
 from .identity_vault import IdentityVaultConflict
 
 
@@ -29,6 +29,10 @@ class WithdrawalScanCursor:
 
 DUE_INDEX = "WithdrawalDue"
 DUE_STATES = ("PENDING", "DELETING")
+_INDEXED_DISPATCH_FIELDS = (
+    "pk", "epoch", "withdrawal_status", "withdrawal_request_id", "withdrawal_deadline",
+    "deletion_lock_request", DISPATCH_STATE, SYNTHETIC_EXPIRY_MARKER, LEGACY_WITHDRAWAL_TRIAL_MARKER,
+)
 
 
 @dataclass(frozen=True)
@@ -73,7 +77,8 @@ class WithdrawalDispatcher:
             raise ValueError('indexed and synthetic withdrawal scopes cannot be combined')
         now = int(self.clock())
         _identity(subject, request_id, now)
-        record = self.auth_table.get_item(Key={'pk': f'USER#{subject}'}, ConsistentRead=True).get('Item')
+        projection = withdrawal_read_projection(_INDEXED_DISPATCH_FIELDS) if indexed_only else {}
+        record = self.auth_table.get_item(Key={'pk': f'USER#{subject}'}, ConsistentRead=True, **projection).get('Item')
         if not isinstance(record, dict) or record.get('withdrawal_request_id') != request_id or \
                 not isinstance(record.get('withdrawal_status'), str) or \
                 record['withdrawal_status'] not in {'PENDING', 'DELETING'}:
@@ -105,8 +110,9 @@ class WithdrawalDispatcher:
             expiry_scope['indexed_only'] = True
         expired = self.withdrawal.transition(subject=subject, request_id=request_id, now=now,
             action='expire', expected_epoch=_integer(record.get('epoch')), **expiry_scope)
+        indexed_scope = {'indexed_only': True} if indexed_only else {}
         snapshot, internal_id = self.identity.resolve_deletion(authenticated_subject=subject,
-            expected_epoch=_integer(expired['epoch']), withdrawal_request_id=request_id)
+            expected_epoch=_integer(expired['epoch']), withdrawal_request_id=request_id, **indexed_scope)
         if synthetic_target is not None and (snapshot.vault_id, snapshot.capsule_locator) != synthetic_target:
             internal_id[:] = b'\x00' * len(internal_id)
             raise IdentityVaultConflict('synthetic identity linkage changed')
