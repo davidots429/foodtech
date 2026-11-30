@@ -19,6 +19,20 @@ from .account_withdrawal import (DISPATCH_STATE, GRACE_SECONDS, LEGACY_WITHDRAWA
                                  SYNTHETIC_EXPIRY_MARKER)
 
 
+def create_absent_item_update(table_name, item):
+    """Create one keyed item with an attribute-scoped, conditional Update."""
+    key = {field: item[field] for field in ("pk", "sk")}
+    fields = [field for field in item if field not in key]
+    names = {f"#field{i}": name for i, name in enumerate(fields)}
+    values = {f":field{i}": item[name] for i, name in enumerate(fields)}
+    assignments = [f"#field{i} = :field{i}" for i in range(len(fields))]
+    return {"Update": {"TableName": table_name, "Key": key,
+                       "UpdateExpression": "SET " + ", ".join(assignments),
+                       "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)",
+                       "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
+                       "ReturnValuesOnConditionCheckFailure": "NONE"}}
+
+
 @dataclass(frozen=True)
 class VaultSnapshot:
     """Trusted server-side resolution; never populate from a request body."""
@@ -172,7 +186,14 @@ class GuardedDeletion:
                      "encrypted_user_id": encrypted_user_id, "encrypted_capsule_locator": encrypted_capsule_locator,
                      "reconcile_until": None, "expires_at": None, "ttl_delete_after": None,
                      "policy_version": policy_version, "version": 1}
-        self.client.transact_write_items(ClientRequestToken=attempt_id or request_id, TransactItems=[
+        if indexed_only:
+            for field in ("completed_at", "reconcile_until", "expires_at", "ttl_delete_after"):
+                del tombstone[field]
+            registry_action = create_absent_item_update(self.registry_table, self._item(tombstone))
+        else:
+            registry_action = {"Put": {"TableName": self.registry_table, "Item": self._item(tombstone),
+                                       "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}}
+        actions = [
             {"Update": {"TableName": self.auth_table, "Key": self._item({"pk": f"USER#{subject}"}),
                         "UpdateExpression": auth_update,
                         "ConditionExpression": "attribute_not_exists(deletion_lock_request) AND vault_id = :vault "
@@ -188,6 +209,9 @@ class GuardedDeletion:
                             ":expected": snapshot.vault_revision, ":next": snapshot.vault_revision + 1,
                             ":locator": snapshot.capsule_locator, ":request": request_id})}},
             capsule_action,
-            {"Put": {"TableName": self.registry_table, "Item": self._item(tombstone),
-                     "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}},
-        ])
+            registry_action,
+        ]
+        if indexed_only:
+            for action in actions:
+                action["Update"]["ReturnValuesOnConditionCheckFailure"] = "NONE"
+        self.client.transact_write_items(ClientRequestToken=attempt_id or request_id, TransactItems=actions)

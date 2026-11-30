@@ -15,9 +15,10 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError, ConnectionClosedError, ReadTimeoutError
 
 from .capsule_writer import CapsuleWriter
-from .guarded_deletion import VaultSnapshot
-from .account_withdrawal import (LEGACY_WITHDRAWAL_TRIAL_MARKER, SYNTHETIC_EXPIRY_MARKER,
-                                 WithdrawalConflict, deleting_withdrawal)
+from .guarded_deletion import VaultSnapshot, create_absent_item_update
+from .account_withdrawal import (INDEXED_WITHDRAWAL_FIELDS, LEGACY_WITHDRAWAL_TRIAL_MARKER,
+                                 SYNTHETIC_EXPIRY_MARKER, WithdrawalConflict, deleting_withdrawal,
+                                 indexed_withdrawal, withdrawal_read_projection)
 
 
 _UNCERTAIN_COMMIT_CODES = {"InternalServerError", "TransactionCanceledException",
@@ -30,7 +31,11 @@ _READINESS_VAULT_FIELDS = (
     "pk", "sk", "internal_user_id", "capsule_locator", "provision_request_id",
     "state", "revision", "deletion_request_id",
 )
-_READINESS_CAPSULE_FIELDS = ("pk", "sk", "state", "revision", "deletion_request_id")
+_CAPSULE_METADATA_FIELDS = ("pk", "sk", "state", "revision", "deletion_request_id")
+_INDEXED_LOCK_AUTH_FIELDS = (*INDEXED_WITHDRAWAL_FIELDS, "vault_id")
+_INDEXED_LOCK_VAULT_FIELDS = (
+    "pk", "sk", "internal_user_id", "capsule_locator", "state", "revision", "deletion_request_id",
+)
 
 
 class IdentityVaultConflict(Exception):
@@ -120,32 +125,14 @@ class IdentityVault:
         capsule_action = prepared.capsule_action
         if require_active:
             auth_action["Update"]["ReturnValuesOnConditionCheckFailure"] = "NONE"
-            vault_action = self._create_metadata(vault_action["Put"])
-            capsule_action = self._create_metadata(capsule_action["Put"])
+            vault_action = create_absent_item_update(self.vault_table, vault_action["Put"]["Item"])
+            capsule_action = create_absent_item_update(self.capsule_table, capsule_action["Put"]["Item"])
         self.client.transact_write_items(ClientRequestToken=prepared.request_id, TransactItems=[
             auth_action, vault_action, capsule_action,
         ])
 
-    @staticmethod
-    def _create_metadata(put):
-        """Use attribute-scoped UpdateItem without replacing an existing row."""
-        item = put["Item"]
-        key = {field: item[field] for field in ("pk", "sk")}
-        fields = [field for field in item if field not in key]
-        names = {f"#field{i}": name for i, name in enumerate(fields)}
-        values = {f":field{i}": item[name] for i, name in enumerate(fields)}
-        assignments = [f"#field{i} = :field{i}" for i in range(len(fields))]
-        return {"Update": {"TableName": put["TableName"], "Key": key,
-                           "UpdateExpression": "SET " + ", ".join(assignments),
-                           "ConditionExpression": put["ConditionExpression"],
-                           "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
-                           "ReturnValuesOnConditionCheckFailure": "NONE"}}
-
     def _read(self, table, key, *, fields=()):
-        projection = {}
-        if fields:
-            names = {f"#read{index}": field for index, field in enumerate(fields)}
-            projection = {"ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names}
+        projection = withdrawal_read_projection(fields)
         raw = self.client.get_item(TableName=table, Key=self._item(key), ConsistentRead=True, **projection).get("Item")
         if not raw:
             return None
@@ -185,20 +172,28 @@ class IdentityVault:
         internal_id[:] = b"\x00" * len(internal_id)
 
     def resolve_deletion(self, *, authenticated_subject: str, expected_epoch: int,
-                         withdrawal_request_id: str | None = None) -> tuple[VaultSnapshot, bytearray]:
+                         withdrawal_request_id: str | None = None,
+                         indexed_only: bool = False) -> tuple[VaultSnapshot, bytearray]:
         """Resolve only one authenticated owner; reject changes or inaccessible records.
 
         The caller must verify the session, use a role scoped to that owner, and
         ensure every identity/Capsule writer respects locks and revisions.
         """
         self._identity(authenticated_subject, str(UUID(int=0)), expected_epoch)
-        if withdrawal_request_id is not None:
+        if indexed_only or withdrawal_request_id is not None:
             self._identity(authenticated_subject, withdrawal_request_id, expected_epoch)
-        return self._resolve(authenticated_subject, expected_epoch, withdrawal_request_id, require_active=False)
+        return self._resolve(authenticated_subject, expected_epoch, withdrawal_request_id, require_active=False,
+                             indexed_only=indexed_only)
 
-    def _resolve(self, authenticated_subject, expected_epoch, withdrawal_request_id, *, require_active):
+    def _resolve(self, authenticated_subject, expected_epoch, withdrawal_request_id, *, require_active,
+                 indexed_only=False):
         auth_key = {"pk": f"USER#{authenticated_subject}"}
-        auth_fields = _READINESS_AUTH_FIELDS if require_active else ()
+        auth_fields, vault_fields = (), ()
+        if require_active:
+            auth_fields, vault_fields = _READINESS_AUTH_FIELDS, _READINESS_VAULT_FIELDS
+        elif indexed_only:
+            auth_fields, vault_fields = _INDEXED_LOCK_AUTH_FIELDS, _INDEXED_LOCK_VAULT_FIELDS
+        capsule_fields = _CAPSULE_METADATA_FIELDS if require_active or indexed_only else ()
 
         def valid_principal(value):
             if not value or "deletion_lock_request" in value or \
@@ -208,6 +203,8 @@ class IdentityVault:
             if require_active:
                 return self._active_principal(value, authenticated_subject, expected_epoch)
             if withdrawal_request_id is not None:
+                if indexed_only and (value.get("pk") != auth_key["pk"] or not indexed_withdrawal(value)):
+                    return False
                 deleting_withdrawal(value, request_id=withdrawal_request_id, now=int(time.time()))
                 return True
             return 'withdrawal_status' not in value and ("suspended" not in value or value["suspended"] is False)
@@ -216,7 +213,7 @@ class IdentityVault:
             if not valid_principal(first) or str(UUID(first["vault_id"])) != first["vault_id"]:
                 raise ValueError
             vault = self._read(self.vault_table, {"pk": first["vault_id"], "sk": "META"},
-                               fields=_READINESS_VAULT_FIELDS if require_active else ())
+                               fields=vault_fields)
             if not vault or vault.get("pk") != first["vault_id"] or vault.get("sk") != "META" or \
                     vault.get("state") != "ACTIVE" or "deletion_request_id" in vault or \
                     str(UUID(vault.get("internal_user_id"))) != vault.get("internal_user_id"):
@@ -226,7 +223,7 @@ class IdentityVault:
             locator = vault.get("capsule_locator")
             self.capsule._locator(locator)
             capsule = self._read(self.capsule_table, {"pk": locator, "sk": "META"},
-                                 fields=_READINESS_CAPSULE_FIELDS if require_active else ())
+                                 fields=capsule_fields)
             if not capsule or capsule.get("pk") != locator or capsule.get("sk") != "META" or \
                     capsule.get("state") != "ACTIVE" or "deletion_request_id" in capsule:
                 raise ValueError

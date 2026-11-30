@@ -13,6 +13,11 @@ GRACE_SECONDS = 7 * 24 * 60 * 60
 SYNTHETIC_EXPIRY_MARKER = "withdrawal_expiry_trial_id"
 DISPATCH_STATE = "withdrawal_dispatch_state"
 LEGACY_WITHDRAWAL_TRIAL_MARKER = "synthetic_withdrawal_test"
+INDEXED_WITHDRAWAL_FIELDS = (
+    "pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id", "withdrawal_requested_at",
+    "withdrawal_deadline", "withdrawal_epoch", "deletion_lock_request", DISPATCH_STATE,
+    SYNTHETIC_EXPIRY_MARKER, LEGACY_WITHDRAWAL_TRIAL_MARKER,
+)
 
 
 class WithdrawalConflict(Exception):
@@ -117,6 +122,13 @@ def indexed_withdrawal(record):
             LEGACY_WITHDRAWAL_TRIAL_MARKER not in record and SYNTHETIC_EXPIRY_MARKER not in record)
 
 
+def withdrawal_read_projection(fields):
+    if not fields:
+        return {}
+    names = {f"#read{index}": field for index, field in enumerate(fields)}
+    return {"ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names}
+
+
 class DynamoWithdrawalStore:
     """Apply one transition; no writes or retries on a missing account.
 
@@ -134,7 +146,8 @@ class DynamoWithdrawalStore:
         if self.customer_scope and (action not in ('request', 'cancel') or expected_epoch is None):
             raise WithdrawalConflict('customer withdrawal requires an authorized session')
         key = {'pk': f'USER#{subject}'}
-        record = self.table.get_item(Key=key, ConsistentRead=True).get('Item')
+        projection = withdrawal_read_projection(INDEXED_WITHDRAWAL_FIELDS) if indexed_only else {}
+        record = self.table.get_item(Key=key, ConsistentRead=True, **projection).get('Item')
         if indexed_only and (self.customer_scope or action != 'expire' or expected_epoch is None or
                              synthetic_vault_id is not None or not indexed_withdrawal(record)):
             raise WithdrawalConflict('indexed withdrawal target no longer matches')

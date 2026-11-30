@@ -289,6 +289,48 @@ class IdentityVaultTests(unittest.TestCase):
             stubber.assert_no_pending_responses()
 
 
+    def test_indexed_deletion_uses_only_the_required_strong_projections(self):
+        boto = boto3.client("dynamodb", region_name="ap-southeast-2",
+                            aws_access_key_id="synthetic", aws_secret_access_key="synthetic")
+        identity = IdentityVault(auth_table="auth", vault_table="vault", capsule_table="capsule",
+                                 approved_purposes=frozenset({"BILLING"}), client=boto)
+        principal, vault, capsule = self.items()
+        requested = int(time.time()) - 604801
+        principal.update({"epoch": {"N": "2"}, "suspended": {"BOOL": True},
+                          "withdrawal_status": {"S": "DELETING"}, "withdrawal_request_id": {"S": self.request_id},
+                          "withdrawal_requested_at": {"N": str(requested)},
+                          "withdrawal_deadline": {"N": str(requested + 604800)}, "withdrawal_epoch": {"N": "1"},
+                          "withdrawal_dispatch_state": {"S": "DELETING"}})
+        del vault["provision_request_id"]
+        auth = ("pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id", "withdrawal_requested_at",
+                "withdrawal_deadline", "withdrawal_epoch", "deletion_lock_request", "withdrawal_dispatch_state",
+                "withdrawal_expiry_trial_id", "synthetic_withdrawal_test", "vault_id")
+        capsule_fields = ("pk", "sk", "state", "revision", "deletion_request_id")
+        vault_fields = ("pk", "sk", "internal_user_id", "capsule_locator", "state", "revision", "deletion_request_id")
+        with Stubber(boto) as stub:
+            for table, fields, row in (("auth", auth, principal), ("vault", vault_fields, vault),
+                                       ("capsule", capsule_fields, capsule), ("auth", auth, principal)):
+                keys = ("pk",) if table == "auth" else ("pk", "sk")
+                names = {f"#read{index}": name for index, name in enumerate(fields)}
+                stub.add_response("get_item", {"Item": row}, {
+                    "TableName": table, "Key": {field: row[field] for field in keys}, "ConsistentRead": True,
+                    "ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names,
+                })
+            snapshot, internal_id = identity.resolve_deletion(authenticated_subject=self.subject, expected_epoch=2,
+                                                               withdrawal_request_id=self.request_id, indexed_only=True)
+            self.assertEqual(snapshot.capsule_locator, self.prepared.locator)
+            self.assertEqual(internal_id, self.prepared.internal_id.encode("ascii"))
+            internal_id[:] = b"\x00" * len(internal_id)
+            stub.assert_no_pending_responses()
+
+        for changed in ({}, {"withdrawal_dispatch_state": {"S": "PENDING"}},
+                        {"withdrawal_dispatch_state": {"S": "DELETING"}, "synthetic_withdrawal_test": {"BOOL": False}}):
+            self.client.responses = [{k: v for k, v in principal.items() if k != "withdrawal_dispatch_state"} | changed]
+            with self.subTest(changed=changed), self.assertRaises(IdentityVaultConflict):
+                self.vault.resolve_deletion(authenticated_subject=self.subject, expected_epoch=2,
+                                            withdrawal_request_id=self.request_id, indexed_only=True)
+            self.assertEqual(self.client.responses, [])
+
     def test_due_withdrawal_resolves_only_the_matching_expired_request(self):
         principal, vault, capsule = self.items()
         requested = int(time.time()) - 604801

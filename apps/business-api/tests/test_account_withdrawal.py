@@ -209,6 +209,7 @@ class WithdrawalTests(unittest.TestCase):
         table.update_item.assert_not_called()
         updated = store.transition(**args, synthetic_vault_id=vault_id)
         self.assertEqual(updated['withdrawal_status'], 'DELETING')
+        self.assertEqual(table.get_item.call_args.kwargs, {"Key": {"pk": record["pk"]}, "ConsistentRead": True})
         write = table.update_item.call_args.kwargs
         self.assertEqual(write['ReturnValues'], 'NONE')
         self.assertIn('#trial = :trial', write['ConditionExpression'])
@@ -234,7 +235,13 @@ class WithdrawalTests(unittest.TestCase):
         table.get_item.return_value = {'Item': {**pending, DISPATCH_STATE: 'PENDING'}}
         updated = store.transition(**args)
         write = table.update_item.call_args.kwargs
-        self.assertTrue(table.get_item.call_args.kwargs['ConsistentRead'])
+        read = table.get_item.call_args.kwargs
+        fields = ("pk", "epoch", "suspended", "withdrawal_status", "withdrawal_request_id",
+                  "withdrawal_requested_at", "withdrawal_deadline", "withdrawal_epoch", "deletion_lock_request",
+                  "withdrawal_dispatch_state", "withdrawal_expiry_trial_id", "synthetic_withdrawal_test")
+        names = {f"#read{index}": field for index, field in enumerate(fields)}
+        self.assertEqual(read, {"Key": {"pk": pending["pk"]}, "ConsistentRead": True,
+                                "ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names})
         self.assertIn('#dispatch = :observed_dispatch', write['ConditionExpression'])
         self.assertIn('attribute_not_exists(#legacy_trial)', write['ConditionExpression'])
         self.assertIn('attribute_not_exists(#trial)', write['ConditionExpression'])
