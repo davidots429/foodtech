@@ -4,9 +4,6 @@ import json
 from pathlib import Path
 import sys
 
-from check_ai_claim_intake_tls import verify
-
-
 ACCOUNT = "573693340100"
 PEERS = {
     "IdentityLink": "foodtech/identity-link-dev/tls",
@@ -15,7 +12,6 @@ PEERS = {
 
 
 def check(template):
-    verify(template, ACCOUNT, set(PEERS.values()))
     resources = {
         name: item for name, item in template["Resources"].items() if item["Type"] != "AWS::CDK::Metadata"
     }
@@ -26,12 +22,15 @@ def check(template):
         secret, key = resources[secret_name], resources[key_name]
         assert secret["Type"] == "AWS::SecretsManager::Secret"
         assert secret["Properties"]["Name"] == name
+        assert not {"SecretString", "GenerateSecretString"}.intersection(secret["Properties"])
         key_arn = {"Fn::GetAtt": [key_name, "Arn"]}
         assert secret["Properties"]["KmsKeyId"] == key_arn
         assert template["Outputs"][secret_name + "Arn"]["Value"] == {"Ref": secret_name}
         assert template["Outputs"][key_name + "Arn"]["Value"] == key_arn
-        assert secret["UpdateReplacePolicy"] == key["UpdateReplacePolicy"] == "Retain"
+        assert all(resource[directive] == "Retain" for resource in (secret, key)
+                   for directive in ("DeletionPolicy", "UpdateReplacePolicy"))
         assert key["Properties"]["MultiRegion"] is False
+        assert key["Properties"]["EnableKeyRotation"] is True
         statements = key["Properties"]["KeyPolicy"]["Statement"]
         assert {statement["Sid"] for statement in statements} == {
             "AccountAdministration", "CryptographyThroughOwnSecretNamespace",
@@ -39,6 +38,13 @@ def check(template):
         assert all(statement["Principal"] == {"AWS": f"arn:aws:iam::{ACCOUNT}:root"} for statement in statements)
         crypto, = (statement for statement in statements if statement["Sid"] == "CryptographyThroughOwnSecretNamespace")
         assert set(crypto["Action"]) == {"kms:Decrypt", "kms:GenerateDataKey"}
+        arn = f"arn:aws:secretsmanager:ap-southeast-2:{ACCOUNT}:secret:{name}-"
+        assert crypto["Condition"] == {
+            "StringEquals": {"kms:ViaService": "secretsmanager.ap-southeast-2.amazonaws.com",
+                             "kms:CallerAccount": ACCOUNT},
+            "StringLike": {"kms:EncryptionContext:SecretARN": arn + "*"},
+            "StringNotLike": {"kms:EncryptionContext:SecretARN": arn + "???????*"},
+        }
 
 
 if __name__ == "__main__":
