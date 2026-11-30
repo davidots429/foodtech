@@ -22,6 +22,15 @@ from .account_withdrawal import (LEGACY_WITHDRAWAL_TRIAL_MARKER, SYNTHETIC_EXPIR
 
 _UNCERTAIN_COMMIT_CODES = {"InternalServerError", "TransactionCanceledException",
                            "TransactionInProgressException"}
+_READINESS_AUTH_FIELDS = (
+    "pk", "epoch", "suspended", "deletion_lock_request", "withdrawal_status",
+    SYNTHETIC_EXPIRY_MARKER, LEGACY_WITHDRAWAL_TRIAL_MARKER, "vault_id",
+)
+_READINESS_VAULT_FIELDS = (
+    "pk", "sk", "internal_user_id", "capsule_locator", "provision_request_id",
+    "state", "revision", "deletion_request_id",
+)
+_READINESS_CAPSULE_FIELDS = ("pk", "sk", "state", "revision", "deletion_request_id")
 
 
 class IdentityVaultConflict(Exception):
@@ -100,20 +109,48 @@ class IdentityVault:
             update += ", #epoch = if_not_exists(#epoch, :zero)"
             condition += " AND ((attribute_not_exists(#epoch) AND :expected = :zero) OR #epoch = :expected)"
             values[":zero"] = 0
+        auth_action = {"Update": {"TableName": self.auth_table,
+                                  "Key": self._item({"pk": f"USER#{authenticated_subject}"}),
+                                  "UpdateExpression": update,
+                                  "ConditionExpression": condition,
+                                  "ExpressionAttributeNames": {"#epoch": "epoch"},
+                                  "ExpressionAttributeValues": self._item(values)}}
+        vault_action = {"Put": {"TableName": self.vault_table, "Item": self._item(vault),
+                                "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}}
+        capsule_action = prepared.capsule_action
+        if require_active:
+            auth_action["Update"]["ReturnValuesOnConditionCheckFailure"] = "NONE"
+            vault_action = self._create_metadata(vault_action["Put"])
+            capsule_action = self._create_metadata(capsule_action["Put"])
         self.client.transact_write_items(ClientRequestToken=prepared.request_id, TransactItems=[
-            {"Update": {"TableName": self.auth_table, "Key": self._item({"pk": f"USER#{authenticated_subject}"}),
-                        "UpdateExpression": update,
-                        "ConditionExpression": condition,
-                        "ExpressionAttributeNames": {"#epoch": "epoch"},
-                        "ExpressionAttributeValues": self._item(values)}},
-            {"Put": {"TableName": self.vault_table, "Item": self._item(vault),
-                     "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}},
-            prepared.capsule_action,
+            auth_action, vault_action, capsule_action,
         ])
 
-    def _read(self, table, key):
-        raw = self.client.get_item(TableName=table, Key=self._item(key), ConsistentRead=True).get("Item")
-        return {name: self.deserializer.deserialize(value) for name, value in raw.items()} if raw else None
+    @staticmethod
+    def _create_metadata(put):
+        """Use attribute-scoped UpdateItem without replacing an existing row."""
+        item = put["Item"]
+        key = {field: item[field] for field in ("pk", "sk")}
+        fields = [field for field in item if field not in key]
+        names = {f"#field{i}": name for i, name in enumerate(fields)}
+        values = {f":field{i}": item[name] for i, name in enumerate(fields)}
+        assignments = [f"#field{i} = :field{i}" for i in range(len(fields))]
+        return {"Update": {"TableName": put["TableName"], "Key": key,
+                           "UpdateExpression": "SET " + ", ".join(assignments),
+                           "ConditionExpression": put["ConditionExpression"],
+                           "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
+                           "ReturnValuesOnConditionCheckFailure": "NONE"}}
+
+    def _read(self, table, key, *, fields=()):
+        projection = {}
+        if fields:
+            names = {f"#read{index}": field for index, field in enumerate(fields)}
+            projection = {"ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names}
+        raw = self.client.get_item(TableName=table, Key=self._item(key), ConsistentRead=True, **projection).get("Item")
+        if not raw:
+            return None
+        return {name: self.deserializer.deserialize(value) for name, value in raw.items()
+                if not fields or name in fields}
 
     @staticmethod
     def _active_principal(value, subject, epoch):
@@ -129,7 +166,8 @@ class IdentityVault:
     def ensure_linked(self, *, authenticated_subject: str, expected_epoch: int) -> None:
         """Establish or verify a live account link, returning no private identifiers."""
         self._identity(authenticated_subject, str(UUID(int=0)), expected_epoch)
-        principal = self._read(self.auth_table, {"pk": f"USER#{authenticated_subject}"})
+        principal = self._read(self.auth_table, {"pk": f"USER#{authenticated_subject}"},
+                               fields=_READINESS_AUTH_FIELDS)
         if not self._active_principal(principal, authenticated_subject, expected_epoch):
             raise IdentityVaultConflict("identity linkage is unavailable or changed")
         if "vault_id" not in principal:
@@ -160,6 +198,7 @@ class IdentityVault:
 
     def _resolve(self, authenticated_subject, expected_epoch, withdrawal_request_id, *, require_active):
         auth_key = {"pk": f"USER#{authenticated_subject}"}
+        auth_fields = _READINESS_AUTH_FIELDS if require_active else ()
 
         def valid_principal(value):
             if not value or "deletion_lock_request" in value or \
@@ -173,10 +212,11 @@ class IdentityVault:
                 return True
             return 'withdrawal_status' not in value and ("suspended" not in value or value["suspended"] is False)
         try:
-            first = self._read(self.auth_table, auth_key)
+            first = self._read(self.auth_table, auth_key, fields=auth_fields)
             if not valid_principal(first) or str(UUID(first["vault_id"])) != first["vault_id"]:
                 raise ValueError
-            vault = self._read(self.vault_table, {"pk": first["vault_id"], "sk": "META"})
+            vault = self._read(self.vault_table, {"pk": first["vault_id"], "sk": "META"},
+                               fields=_READINESS_VAULT_FIELDS if require_active else ())
             if not vault or vault.get("pk") != first["vault_id"] or vault.get("sk") != "META" or \
                     vault.get("state") != "ACTIVE" or "deletion_request_id" in vault or \
                     str(UUID(vault.get("internal_user_id"))) != vault.get("internal_user_id"):
@@ -185,14 +225,15 @@ class IdentityVault:
                 raise ValueError
             locator = vault.get("capsule_locator")
             self.capsule._locator(locator)
-            capsule = self._read(self.capsule_table, {"pk": locator, "sk": "META"})
+            capsule = self._read(self.capsule_table, {"pk": locator, "sk": "META"},
+                                 fields=_READINESS_CAPSULE_FIELDS if require_active else ())
             if not capsule or capsule.get("pk") != locator or capsule.get("sk") != "META" or \
                     capsule.get("state") != "ACTIVE" or "deletion_request_id" in capsule:
                 raise ValueError
             for value in (vault.get("revision"), capsule.get("revision")):
                 if not isinstance(value, Decimal) or not value.is_finite() or not 1 <= value < 2**63 - 1 or value != int(value):
                     raise ValueError
-            last = self._read(self.auth_table, auth_key)
+            last = self._read(self.auth_table, auth_key, fields=auth_fields)
             if not valid_principal(last) or last != first:
                 raise ValueError
             return (VaultSnapshot(authenticated_subject, first["vault_id"], int(vault["revision"]), locator,

@@ -13,6 +13,7 @@ from foodtech_business_api.identity_vault import IdentityVault, IdentityVaultCon
 class Client:
     def __init__(self):
         self.requests = []
+        self.reads = []
         self.responses = []
 
     def transact_write_items(self, **kwargs):
@@ -20,6 +21,7 @@ class Client:
 
     def get_item(self, **kwargs):
         assert kwargs["ConsistentRead"] is True
+        self.reads.append(kwargs)
         return {"Item": self.responses.pop(0)}
 
 
@@ -64,6 +66,8 @@ class IdentityVaultTests(unittest.TestCase):
         self.assertEqual((snapshot.vault_id, snapshot.vault_revision, snapshot.capsule_revision, snapshot.auth_epoch),
                          (self.prepared.vault_id, 1, 1, 0))
         self.assertNotIn(self.prepared.locator, repr(snapshot))
+        self.assertTrue(all(set(request) == {"TableName", "Key", "ConsistentRead"}
+                            for request in self.client.reads))
         internal_id[:] = b"\0" * len(internal_id)
 
     def test_fresh_service_can_resolve_persisted_link_without_prepared_request(self):
@@ -78,6 +82,50 @@ class IdentityVaultTests(unittest.TestCase):
             self.assertEqual(bytes(internal_id), self.prepared.internal_id.encode())
         finally:
             internal_id[:] = b"\0" * len(internal_id)
+
+    def test_readiness_uses_exact_projected_gets_without_session_or_capsule_payloads(self):
+        boto = boto3.client("dynamodb", region_name="ap-southeast-2",
+                            aws_access_key_id="synthetic", aws_secret_access_key="synthetic")
+        identity = IdentityVault(auth_table="auth", vault_table="vault", capsule_table="capsule",
+                                 approved_purposes=frozenset({"BILLING"}), client=boto)
+        principal, vault, capsule = self.items()
+        auth_fields = ("pk", "epoch", "suspended", "deletion_lock_request", "withdrawal_status",
+                       "withdrawal_expiry_trial_id", "synthetic_withdrawal_test", "vault_id")
+        vault_fields = ("pk", "sk", "internal_user_id", "capsule_locator", "provision_request_id",
+                        "state", "revision", "deletion_request_id")
+        capsule_fields = ("pk", "sk", "state", "revision", "deletion_request_id")
+        auth_key = {"pk": principal["pk"]}
+        vault_key = {field: vault[field] for field in ("pk", "sk")}
+        capsule_key = {field: capsule[field] for field in ("pk", "sk")}
+
+        with Stubber(boto) as stub:
+            for table, key, fields, response in (
+                ("auth", auth_key, auth_fields, principal),
+                ("auth", auth_key, auth_fields, principal),
+                ("vault", vault_key, vault_fields, vault),
+                ("capsule", capsule_key, capsule_fields, capsule),
+                ("auth", auth_key, auth_fields, principal),
+            ):
+                aliases = {f"#read{index}": name for index, name in enumerate(fields)}
+                stub.add_response("get_item", {"Item": response}, {
+                    "TableName": table, "Key": key, "ConsistentRead": True,
+                    "ProjectionExpression": ", ".join(aliases), "ExpressionAttributeNames": aliases,
+                })
+            self.assertIsNone(identity.ensure_linked(authenticated_subject=self.subject, expected_epoch=0))
+            stub.assert_no_pending_responses()
+
+    def test_readiness_does_not_deserialize_unexpected_private_response_values(self):
+        principal, vault, capsule = self.items()
+        # A malformed extra value proves the restricted reader never tries to decode it.
+        extra = {"UNRECOGNIZED_TYPE": b"synthetic"}
+        self.client.responses = [
+            principal, {**principal, "refresh_token": extra},
+            {**vault, "private_metadata": extra}, {**capsule, "encrypted_user_dek": extra},
+            {**principal, "session_id": extra},
+        ]
+        self.assertIsNone(self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=0))
+        self.assertEqual(self.client.responses, [])
+        self.assertEqual(self.client.requests, [])
 
     def test_concurrent_or_unacknowledged_commit_recovers_the_persisted_link(self):
         principal, vault, capsule = self.items()
@@ -119,6 +167,18 @@ class IdentityVaultTests(unittest.TestCase):
         self.assertIn("attribute_not_exists(withdrawal_expiry_trial_id)", update["ConditionExpression"])
         self.assertEqual(update["UpdateExpression"], "SET vault_id = :vault")
         self.assertEqual(update["ExpressionAttributeValues"][":expected"], {"N": "2"})
+        actions = self.client.requests[0]["TransactItems"]
+        self.assertEqual([tuple(action) for action in actions], [("Update",)] * 3)
+        self.assertTrue(all(action["Update"]["ReturnValuesOnConditionCheckFailure"] == "NONE" for action in actions))
+        for action, expected_table, expected_item in (
+                (actions[1]["Update"], "vault", vault), (actions[2]["Update"], "capsule", capsule)):
+            self.assertEqual(action["TableName"], expected_table)
+            self.assertEqual(action["Key"], {field: expected_item[field] for field in ("pk", "sk")})
+            self.assertEqual(action["ConditionExpression"], "attribute_not_exists(pk) AND attribute_not_exists(sk)")
+            names = action["ExpressionAttributeNames"]
+            values = action["ExpressionAttributeValues"]
+            restored = {field: values[name.replace("#", ":")] for name, field in names.items()}
+            self.assertEqual(restored, {field: value for field, value in expected_item.items() if field not in ("pk", "sk")})
 
     def test_malformed_or_closed_link_denies_readiness_without_repair(self):
         principal, vault, capsule = self.items()
