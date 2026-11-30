@@ -588,6 +588,16 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechIdentityLinkAccess-dev --strict --no-lookups -c provisionIdentityLinkAccess=true --output /tmp/foodtech-identity-link-access > /dev/null
           python3 ../../tests/config/check_identity_link_access.py /tmp/foodtech-identity-link-access/FoodtechIdentityLinkAccess-dev.template.json
+      - name: Check stopped private identity link runtime and network
+        working-directory: infra/cdk
+        run: |
+          export CDK_DEFAULT_ACCOUNT=573693340100
+          cdk=(npx cdk --app 'node --import tsx bin/app.ts' synth --strict --no-lookups)
+          common=(-c provisionAiClaimPrivateFoundation=true -c aiClaimPrivateFoundationMode=cognito-access -c includeCustomerWebProxy=true -c includeCustomerCoreApi=true)
+          "${cdk[@]}" FoodtechAiClaimPrivateFoundation-dev "${common[@]}" --output /tmp/foodtech-link-foundation-off > /dev/null
+          "${cdk[@]}" FoodtechAiClaimPrivateFoundation-dev FoodtechIdentityLinkRuntime-dev FoodtechCustomerCoreRuntime-dev "${common[@]}" -c includePrivateIdentityLink=true -c provisionIdentityLinkRuntime=true -c provisionCustomerCoreRuntime=true --output /tmp/foodtech-link-runtime > /dev/null
+          "${cdk[@]}" FoodtechCustomerCoreRuntime-dev -c provisionCustomerCoreRuntime=true -c customerCoreRuntimeMode=access-only -c includePrivateIdentityLink=true --output /tmp/foodtech-link-core-access > /dev/null
+          python3 ../../tests/config/check_identity_link_runtime.py /tmp/foodtech-link-runtime/FoodtechIdentityLinkRuntime-dev.template.json /tmp/foodtech-link-runtime/FoodtechCustomerCoreRuntime-dev.template.json /tmp/foodtech-link-core-access/FoodtechCustomerCoreRuntime-dev.template.json /tmp/foodtech-link-foundation-off/FoodtechAiClaimPrivateFoundation-dev.template.json /tmp/foodtech-link-runtime/FoodtechAiClaimPrivateFoundation-dev.template.json
       - name: Check manual identity role read probe
         working-directory: infra/cdk
         run: |

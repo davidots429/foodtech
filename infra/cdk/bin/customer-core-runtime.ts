@@ -9,6 +9,8 @@ import { customerCoreChatTlsName } from "./customer-chat-tls.js";
 import { customerChatClientFields, customerChatGatewayOrigin, customerChatTlsInjection,
   customerChatTlsParameters } from "./customer-chat-network-contract.js";
 import { customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
+import { identityLinkOrigin, identityLinkTlsParameters } from "./identity-link-runtime.js";
+import { customerCoreIdentityLinkTlsName } from "./identity-link-tls.js";
 
 const serviceName = "foodtech-customer-core-api-dev";
 const dnsLabel = "core";
@@ -136,6 +138,10 @@ export class CustomerCoreRuntimeStack extends Stack {
     const withdrawalEnabled = withdrawalMode === "true";
     const chatEnabled = this.node.tryGetContext("includeCustomerLocalChat") === "true";
     const registrationEnabled = this.node.tryGetContext("includePrivateCredentialRegistration") === "true";
+    const identityLinkEnabled = this.node.tryGetContext("includePrivateIdentityLink") === "true";
+    if (identityLinkEnabled && account !== "573693340100") {
+      throw new Error("Customer Core identity link requires the Foodtech Sydney development account");
+    }
     if (accessOnly && (chatEnabled || registrationEnabled)) {
       throw new Error("Customer Core access-only mode cannot include chat or registration TLS");
     }
@@ -157,6 +163,9 @@ export class CustomerCoreRuntimeStack extends Stack {
       `^arn:aws:kms:${region}:${account}:key/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`,
       "Reviewed refresh key matching the Core VPC endpoint and shared session writer");
     const chat = chatEnabled ? customerChatTlsParameters(this, "CustomerCoreChat", customerCoreChatTlsName) : undefined;
+    const identityLink = identityLinkEnabled && !accessOnly
+      ? identityLinkTlsParameters(this, "CustomerCoreIdentityLink", customerCoreIdentityLinkTlsName)
+      : undefined;
     const cookingEnabled = this.node.tryGetContext("includeCustomerCoreCooking") === "true";
     const combiFileEnabled = this.node.tryGetContext("includeCustomerCoreCombiFile") === "true";
     if (combiFileEnabled && !cookingEnabled) {
@@ -194,6 +203,11 @@ export class CustomerCoreRuntimeStack extends Stack {
           assert: Fn.conditionNot(Fn.conditionEquals(other, chat.key!)),
           assertDescription: "Core chat TLS must use its own storage key",
         })) : []),
+        ...(identityLink ? [refreshKey, ...(registration ? [registration.key] : []), ...(chat?.key ? [chat.key] : [])]
+          .map(other => ({
+            assert: Fn.conditionNot(Fn.conditionEquals(other, identityLink.key)),
+            assertDescription: "Core identity link must use its own TLS storage key",
+          })) : []),
       ] });
     }
 
@@ -215,7 +229,7 @@ export class CustomerCoreRuntimeStack extends Stack {
     allow(execution, ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
       `arn:aws:ecr:${region}:${account}:repository/${businessRepository}`);
     allow(execution, ["logs:CreateLogStream", "logs:PutLogEvents"], logStreamArn);
-    for (const bundle of [registration, chat]) {
+    for (const bundle of [registration, chat, identityLink]) {
       if (!bundle) continue;
       allow(execution, ["secretsmanager:GetSecretValue"], bundle.secret, {
         StringEquals: { ...regional, "secretsmanager:VersionId": bundle.version },
@@ -288,6 +302,7 @@ export class CustomerCoreRuntimeStack extends Stack {
       } } : {}),
     };
     new CfnOutput(this, "CustomerCoreBusinessRoleArn", { value: business.roleArn });
+    if (identityLinkEnabled) new CfnOutput(this, "CustomerCoreExecutionRoleArn", { value: execution.roleArn });
     if (!image || !browser || !network) return;
 
     const desired = new CfnParameter(this, "DesiredCount", {
@@ -320,6 +335,9 @@ export class CustomerCoreRuntimeStack extends Stack {
       ...(withdrawalEnabled ? { FOODTECH_ACCOUNT_WITHDRAWAL_ENABLED: "true" } : {}),
       ...(registration ? { FOODTECH_PRIVATE_REGISTRATION_ENABLED: "true" } : {}),
       ...(chat ? { FOODTECH_CUSTOMER_CHAT_ENABLED: "true", FOODTECH_CUSTOMER_CHAT_URL: customerChatGatewayOrigin } : {}),
+      ...(identityLink ? {
+        FOODTECH_CUSTOMER_IDENTITY_LINK_ENABLED: "true", FOODTECH_CUSTOMER_IDENTITY_LINK_URL: identityLinkOrigin,
+      } : {}),
     };
     const registrationTlsFields = {
       FOODTECH_REGISTRATION_PINNED_SERVER_CERT_PEM: "server_cert_pem",
@@ -331,6 +349,10 @@ export class CustomerCoreRuntimeStack extends Stack {
         name, valueFrom: Fn.join("", [registration.secret, `:${field}::`, registration.version]),
       })) : []),
       ...(chat ? customerChatTlsInjection(chat, "", customerChatClientFields) : []),
+      ...(identityLink ? Object.entries(customerChatClientFields).map(([name, field]) => ({
+        name: `FOODTECH_CUSTOMER_IDENTITY_LINK_${name}_PEM`,
+        valueFrom: Fn.join("", [identityLink.secret, `:${field}::`, identityLink.version]),
+      })) : []),
     ];
     const task = new ecs.CfnTaskDefinition(this, "CoreTask", {
       family: serviceName, cpu: "256", memory: "512",

@@ -60,6 +60,7 @@ import { CustomerChatInferenceRuntimeStack } from "./customer-chat-inference-run
 import { CustomerChatRuntimeStack } from "./customer-chat-runtime.js";
 import { CustomerChatTlsStack } from "./customer-chat-tls.js";
 import { IdentityLinkTlsStack } from "./identity-link-tls.js";
+import { IdentityLinkRuntimeStack } from "./identity-link-runtime.js";
 import { CredentialRegistrationTlsStack } from "./credential-registration-tls.js";
 import { CredentialRegistrationRuntimeStack } from "./credential-registration-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
@@ -116,6 +117,11 @@ if (app.node.tryGetContext("provisionCustomerWebRuntime") === "true") {
 }
 if (app.node.tryGetContext("provisionCustomerCoreRuntime") === "true") {
   const runtime = new CustomerCoreRuntimeStack(app, `FoodtechCustomerCoreRuntime-${stage}`, { env }, stage);
+  Tags.of(runtime).add("Project", "foodtech");
+  Tags.of(runtime).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionIdentityLinkRuntime") === "true") {
+  const runtime = new IdentityLinkRuntimeStack(app, `FoodtechIdentityLinkRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
 }
