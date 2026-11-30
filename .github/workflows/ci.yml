@@ -576,6 +576,13 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalExpiryTask-dev --strict --no-lookups -c provisionWithdrawalExpiryTask=true --output /tmp/foodtech-withdrawal-expiry-cdk > /dev/null
           python3 ../../tests/config/check_withdrawal_expiry_task.py /tmp/foodtech-withdrawal-expiry-cdk/FoodtechWithdrawalExpiryTask-dev.template.json
+      - name: Check opt-in private identity link TLS stores
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechIdentityLinkTls-dev --strict --no-lookups -c provisionIdentityLinkTls=true --output /tmp/foodtech-identity-link-tls > /dev/null
+          python3 ../../tests/config/check_identity_link_tls.py /tmp/foodtech-identity-link-tls/FoodtechIdentityLinkTls-dev.template.json
+          if CDK_DEFAULT_ACCOUNT=123456789012 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechIdentityLinkTls-dev --strict --no-lookups -c provisionIdentityLinkTls=true --output /tmp/foodtech-identity-link-tls-rejected > /tmp/foodtech-identity-link-tls-rejected.log 2>&1; then exit 1; fi
+          grep -F 'Identity link TLS requires the Foodtech Sydney development account' /tmp/foodtech-identity-link-tls-rejected.log
       - name: Check private identity link role and projected access
         working-directory: infra/cdk
         run: |
