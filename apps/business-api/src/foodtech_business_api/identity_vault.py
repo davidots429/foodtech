@@ -109,16 +109,37 @@ class IdentityVault:
             update += ", #epoch = if_not_exists(#epoch, :zero)"
             condition += " AND ((attribute_not_exists(#epoch) AND :expected = :zero) OR #epoch = :expected)"
             values[":zero"] = 0
+        auth_action = {"Update": {"TableName": self.auth_table,
+                                  "Key": self._item({"pk": f"USER#{authenticated_subject}"}),
+                                  "UpdateExpression": update,
+                                  "ConditionExpression": condition,
+                                  "ExpressionAttributeNames": {"#epoch": "epoch"},
+                                  "ExpressionAttributeValues": self._item(values)}}
+        vault_action = {"Put": {"TableName": self.vault_table, "Item": self._item(vault),
+                                "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}}
+        capsule_action = prepared.capsule_action
+        if require_active:
+            auth_action["Update"]["ReturnValuesOnConditionCheckFailure"] = "NONE"
+            vault_action = self._create_metadata(vault_action["Put"])
+            capsule_action = self._create_metadata(capsule_action["Put"])
         self.client.transact_write_items(ClientRequestToken=prepared.request_id, TransactItems=[
-            {"Update": {"TableName": self.auth_table, "Key": self._item({"pk": f"USER#{authenticated_subject}"}),
-                        "UpdateExpression": update,
-                        "ConditionExpression": condition,
-                        "ExpressionAttributeNames": {"#epoch": "epoch"},
-                        "ExpressionAttributeValues": self._item(values)}},
-            {"Put": {"TableName": self.vault_table, "Item": self._item(vault),
-                     "ConditionExpression": "attribute_not_exists(pk) AND attribute_not_exists(sk)"}},
-            prepared.capsule_action,
+            auth_action, vault_action, capsule_action,
         ])
+
+    @staticmethod
+    def _create_metadata(put):
+        """Use attribute-scoped UpdateItem without replacing an existing row."""
+        item = put["Item"]
+        key = {field: item[field] for field in ("pk", "sk")}
+        fields = [field for field in item if field not in key]
+        names = {f"#field{i}": name for i, name in enumerate(fields)}
+        values = {f":field{i}": item[name] for i, name in enumerate(fields)}
+        assignments = [f"#field{i} = :field{i}" for i in range(len(fields))]
+        return {"Update": {"TableName": put["TableName"], "Key": key,
+                           "UpdateExpression": "SET " + ", ".join(assignments),
+                           "ConditionExpression": put["ConditionExpression"],
+                           "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
+                           "ReturnValuesOnConditionCheckFailure": "NONE"}}
 
     def _read(self, table, key, *, fields=()):
         projection = {}

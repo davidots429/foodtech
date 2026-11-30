@@ -655,6 +655,10 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 `includeCustomerCoreWithdrawal=true`는 기본 비활성 상태인 고객의 탈퇴 신청·취소 경로를 Core 서비스에 포함한다. Core 업무 역할의 기존 인증 테이블 갱신에 필요한 탈퇴 필드만 추가한다. 접근 전용과 서비스 모드에서 이 옵션을 동일하게 검토한다. 합성 계정으로 신청·취소와 삭제 잠금 경합을 검증하고, 실제 고객에게 열기 전에 유예 만료 후 삭제 경로의 승인과 실행 증거를 확인한다.
 
+`provisionIdentityLinkAccess=true`는 시드니 개발 계정에 적용할 신원 연결 서비스의 업무 역할을 합성한다. Auth의 USER 연결과 Vault·Capsule 메타데이터만 필드 지정으로 조회한다. 신규 연결 쓰기는 세 표의 조건부 `UpdateItem` 트랜잭션으로 제한하며 Vault와 Capsule에는 항목이 비어 있을 때만 메타데이터를 만든다. USER 갱신 권한의 속성 목록에는 조건 검사에 쓰는 상태와 epoch가 포함되며, IAM은 갱신식과 조건식의 참조를 구분하지 않는다. 애플리케이션의 USER 갱신식은 `vault_id`만 설정한다. Vault·Capsule의 KMS 접근은 각 기존 키와 DynamoDB 표 문맥의 복호화로 제한한다.
+
+스택 출력의 ARN과 Role ID를 전용 실행 환경에 전달하고, 별도 실행 역할·TLS 자원·네트워크·Task 정의를 준비한다. 실제 역할 검증에서는 필드 지정 조회와 새 연결 트랜잭션의 성공, 세션·미지정 필드·Ciphertext·직접 쓰기·다른 표의 거부를 확인한다. Core에서 사설 연결 서비스가 설정되기 전에는 신규 탈퇴 신청을 받을 수 없으며 기존 취소 인증은 유지한다.
+
 `provisionWithdrawalExpiryTask=true`는 Sydney 개발 계정에 합성 탈퇴 만료 검증용 태스크 정의, 업무·실행 역할과 7일 로그를 합성한다. 유지보수 이미지 digest, 사전에 부재를 확인한 합성 USER·요청·Vault·Capsule, 기존 세 테이블의 암호화 키와 별도 삭제 locator 키가 필요하다. 역할은 합성 레지스트리 파티션 `SYNTHETIC_WITHDRAWAL#<요청 UUID>`에만 기록한다. 태스크는 기본 비활성이며 검토된 사설 네트워크와 별도 실행 승인을 사용한다. 합성 잠금 상태와 암호화 기록의 확인·정리까지를 시험 범위로 두고, 실제 만료 발견 작업과 일반 삭제 레지스트리의 처리는 그 이후에 검증한다.
 
 고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.

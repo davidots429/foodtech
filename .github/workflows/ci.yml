@@ -576,6 +576,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalExpiryTask-dev --strict --no-lookups -c provisionWithdrawalExpiryTask=true --output /tmp/foodtech-withdrawal-expiry-cdk > /dev/null
           python3 ../../tests/config/check_withdrawal_expiry_task.py /tmp/foodtech-withdrawal-expiry-cdk/FoodtechWithdrawalExpiryTask-dev.template.json
+      - name: Check private identity link role and projected access
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechIdentityLinkAccess-dev --strict --no-lookups -c provisionIdentityLinkAccess=true --output /tmp/foodtech-identity-link-access > /dev/null
+          python3 ../../tests/config/check_identity_link_access.py /tmp/foodtech-identity-link-access/FoodtechIdentityLinkAccess-dev.template.json
       - name: Check manual identity role read probe
         working-directory: infra/cdk
         run: |

@@ -167,6 +167,18 @@ class IdentityVaultTests(unittest.TestCase):
         self.assertIn("attribute_not_exists(withdrawal_expiry_trial_id)", update["ConditionExpression"])
         self.assertEqual(update["UpdateExpression"], "SET vault_id = :vault")
         self.assertEqual(update["ExpressionAttributeValues"][":expected"], {"N": "2"})
+        actions = self.client.requests[0]["TransactItems"]
+        self.assertEqual([tuple(action) for action in actions], [("Update",)] * 3)
+        self.assertTrue(all(action["Update"]["ReturnValuesOnConditionCheckFailure"] == "NONE" for action in actions))
+        for action, expected_table, expected_item in (
+                (actions[1]["Update"], "vault", vault), (actions[2]["Update"], "capsule", capsule)):
+            self.assertEqual(action["TableName"], expected_table)
+            self.assertEqual(action["Key"], {field: expected_item[field] for field in ("pk", "sk")})
+            self.assertEqual(action["ConditionExpression"], "attribute_not_exists(pk) AND attribute_not_exists(sk)")
+            names = action["ExpressionAttributeNames"]
+            values = action["ExpressionAttributeValues"]
+            restored = {field: values[name.replace("#", ":")] for name, field in names.items()}
+            self.assertEqual(restored, {field: value for field, value in expected_item.items() if field not in ("pk", "sk")})
 
     def test_malformed_or_closed_link_denies_readiness_without_repair(self):
         principal, vault, capsule = self.items()
