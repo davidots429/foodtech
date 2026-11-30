@@ -4,7 +4,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export function createPrivateTlsStore(stack: Stack, prefix: string, name: string, service: string, family?: string): void {
+export function createPrivateTlsStore(stack: Stack, prefix: string, name: string, service: string, family?: string): kms.CfnKey {
   const label = family ? `${family} ${service}` : service;
   const keyPolicy = JSON.parse(
     readFileSync(join(__dirname, "../../containers/private-rest-key-policy.json"), "utf8")
@@ -42,4 +42,5 @@ export function createPrivateTlsStore(stack: Stack, prefix: string, name: string
   });
   new CfnOutput(stack, `${prefix}TlsBundleArn`, { value: secret.ref });
   new CfnOutput(stack, `${prefix}TlsKeyArn`, { value: key.attrArn });
+  return key;
 }

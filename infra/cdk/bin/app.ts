@@ -59,6 +59,7 @@ import { CustomerCoreRuntimeStack } from "./customer-core-runtime.js";
 import { CustomerChatInferenceRuntimeStack } from "./customer-chat-inference-runtime.js";
 import { CustomerChatRuntimeStack } from "./customer-chat-runtime.js";
 import { CustomerChatTlsStack } from "./customer-chat-tls.js";
+import { IdentityLinkTlsStack } from "./identity-link-tls.js";
 import { CredentialRegistrationTlsStack } from "./credential-registration-tls.js";
 import { CredentialRegistrationRuntimeStack } from "./credential-registration-runtime.js";
 import { AiClaimBusinessNetworkStack } from "./ai-claim-business-network.js";
@@ -207,6 +208,12 @@ if (app.node.tryGetContext("provisionWithdrawalExpiryTask") === "true") {
   const task = new WithdrawalExpiryTaskStack(app, `FoodtechWithdrawalExpiryTask-${stage}`, { env }, stage);
   Tags.of(task).add("Project", "foodtech");
   Tags.of(task).add("Environment", stage);
+}
+if (app.node.tryGetContext("provisionIdentityLinkTls") === "true") {
+  const stack = new IdentityLinkTlsStack(app, `FoodtechIdentityLinkTls-${stage}`,
+    { env, terminationProtection: true }, stage);
+  Tags.of(stack).add("Project", "foodtech");
+  Tags.of(stack).add("Environment", stage);
 }
 if (app.node.tryGetContext("provisionIdentityLinkAccess") === "true") {
   const stack = new IdentityLinkAccessStack(app, `FoodtechIdentityLinkAccess-${stage}`, { env }, stage);
