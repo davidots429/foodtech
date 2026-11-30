@@ -5,6 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import boto3
+from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.stub import ANY, Stubber
 from foodtech_business_api.identity_vault import IdentityVault, IdentityVaultConflict
 
@@ -77,6 +78,94 @@ class IdentityVaultTests(unittest.TestCase):
             self.assertEqual(bytes(internal_id), self.prepared.internal_id.encode())
         finally:
             internal_id[:] = b"\0" * len(internal_id)
+
+    def test_concurrent_or_unacknowledged_commit_recovers_the_persisted_link(self):
+        principal, vault, capsule = self.items()
+        errors = (ReadTimeoutError(endpoint_url="https://example.invalid"),
+                  ClientError({"Error": {"Code": "TransactionCanceledException"}}, "TransactWriteItems"))
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                self.client.requests = []
+                self.client.responses = [{k: v for k, v in principal.items() if k != "vault_id"},
+                                         principal, vault, capsule, principal]
+
+                def lose_response(**kwargs):
+                    self.client.requests.append(kwargs)
+                    raise error
+
+                self.client.transact_write_items = lose_response
+                self.assertIsNone(self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=0))
+                self.assertEqual(len(self.client.requests), 1)
+                self.assertNotEqual(self.client.requests[0]["ClientRequestToken"], self.prepared.request_id)
+
+                client = Client()
+                client.responses = [principal, principal, vault, capsule, principal]
+                restarted = IdentityVault(auth_table="auth", vault_table="vault", capsule_table="capsule",
+                                          approved_purposes=frozenset({"BILLING"}), client=client)
+                restarted.ensure_linked(authenticated_subject=self.subject, expected_epoch=0)
+                self.assertEqual(client.requests, [])
+                self.assertEqual(client.responses, [])
+
+    def test_canceled_account_can_provision_without_rewriting_withdrawal_metadata(self):
+        principal, vault, capsule = self.items()
+        principal.update({"epoch": {"N": "2"}, "withdrawal_status": {"S": "CANCELED"}, "suspended": {"BOOL": False}})
+        self.vault.prepare = lambda **_: replace(self.prepared, expected_epoch=2)
+        self.client.responses = [{k: v for k, v in principal.items() if k != "vault_id"}, principal, vault, capsule,
+                                 principal]
+        self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=2)
+        update = self.client.requests[0]["TransactItems"][0]["Update"]
+        self.assertIn("#epoch = :expected", update["ConditionExpression"])
+        self.assertIn("withdrawal_status = :canceled AND suspended = :no", update["ConditionExpression"])
+        self.assertIn("attribute_not_exists(withdrawal_expiry_trial_id)", update["ConditionExpression"])
+        self.assertEqual(update["UpdateExpression"], "SET vault_id = :vault")
+        self.assertEqual(update["ExpressionAttributeValues"][":expected"], {"N": "2"})
+
+    def test_malformed_or_closed_link_denies_readiness_without_repair(self):
+        principal, vault, capsule = self.items()
+        cases = (
+            [{"pk": principal["pk"]}],
+            [{**principal, "withdrawal_status": {"S": "PENDING"}}],
+            [{**principal, "withdrawal_status": {"S": "DELETING"}}],
+            [{**principal, "withdrawal_status": {"NULL": True}}],
+            [{**principal, "synthetic_withdrawal_test": {"BOOL": False}}],
+            [{**principal, "withdrawal_expiry_trial_id": {"S": "test"}}],
+            [{**principal, "pk": {"S": f"USER#{uuid4()}"}}],
+            [principal, principal, {}],
+            [principal, principal, {**vault, "provision_request_id": {"S": "invalid"}}],
+            [principal, principal, vault, capsule, {**principal, "epoch": {"N": "1"}}],
+        )
+        for responses in cases:
+            with self.subTest(responses=responses):
+                self.client.responses = list(responses)
+                with self.assertRaises(IdentityVaultConflict):
+                    self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=0)
+                self.assertEqual(self.client.requests, [])
+                self.assertEqual(self.client.responses, [])
+
+    def test_unacknowledged_commit_without_a_persisted_link_denies_readiness(self):
+        principal = {"pk": {"S": f"USER#{self.subject}"}, "epoch": {"N": "0"}}
+        self.client.responses = [principal, principal]
+
+        def lose_response(**kwargs):
+            self.client.requests.append(kwargs)
+            raise ReadTimeoutError(endpoint_url="https://example.invalid")
+
+        self.client.transact_write_items = lose_response
+        with self.assertRaises(IdentityVaultConflict):
+            self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=0)
+        self.assertEqual(len(self.client.requests), 1)
+        self.assertEqual(self.client.responses, [])
+
+    def test_access_failure_propagates_without_readback(self):
+        self.client.responses = [{"pk": {"S": f"USER#{self.subject}"}, "epoch": {"N": "0"}}]
+
+        def reject(**kwargs):
+            raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "TransactWriteItems")
+
+        self.client.transact_write_items = reject
+        with self.assertRaises(ClientError) as caught:
+            self.vault.ensure_linked(authenticated_subject=self.subject, expected_epoch=0)
+        self.assertEqual(caught.exception.response["Error"]["Code"], "AccessDeniedException")
 
     def test_owner_change_suspension_and_stale_capsule_fail_closed(self):
         principal, vault, capsule = self.items()
