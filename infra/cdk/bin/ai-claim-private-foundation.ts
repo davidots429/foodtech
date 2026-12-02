@@ -20,11 +20,10 @@ import { customerCoreCombiFilePermissions, customerCoreCookingPermissions, custo
 import { credentialRegistrationLogGroup, credentialRegistrationPort, credentialRegistrationRepository, credentialRegistrationRolePattern,
   credentialRegistrationTlsName, customerCoreRegistrationTlsName } from "./credential-registration-network-contract.js";
 
-import { identityLinkTaskRoleName } from "./identity-link-access.js";
+import { identityLinkExecutionRoleName, identityLinkTaskRoleName } from "./identity-link-access.js";
 import { customerCoreIdentityLinkTlsName, identityLinkTlsName } from "./identity-link-tls.js";
 
 const identityLinkPort = 8451;
-const identityLinkExecutionRoleName = "foodtech-identity-link-execution-dev";
 const identityLinkTables = ["auth-sessions", "identity-vault", "link-capsule"];
 
 export class AiClaimPrivateFoundationStack extends Stack {
@@ -140,9 +139,9 @@ export class AiClaimPrivateFoundationStack extends Stack {
       "Reviewed immutable TLS Secret version ID");
     const identityLink = identityLinkEnabled ? {
       taskRole: `arn:aws:iam::${account}:role/${identityLinkTaskRoleName}`,
-      executionRole: parameter("IdentityLinkExecutionRoleArn",
-        `^arn:aws:iam::${account}:role/${identityLinkExecutionRoleName}$`,
-        "Exact execution role ARN from the identity link runtime stack"),
+      // Match the named listener in policy conditions and distinct-role rules
+      // without requiring the role (created after this network) to exist yet.
+      executionRole: `arn:aws:iam::${account}:role/${identityLinkExecutionRoleName}`,
       coreExecutionRole: parameter("CustomerCoreIdentityLinkExecutionRoleArn", taskRoleArn,
         "Exact execution role ARN from the Customer Core access or service stack"),
       serverTls: tls("IdentityLinkTlsMaterialArn", identityLinkTlsName),

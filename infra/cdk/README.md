@@ -667,7 +667,7 @@ BFF에는 기존 개발 Cognito Pool, 서로 다른 App Client ID, 검토한 Cog
 
 `provisionIdentityLinkRuntime=true`는 개발용 사설 신원 연결 리스너의 정지 상태 서비스와 전용 실행 역할을 합성한다. 고정된 Business API 이미지 digest, 역할 ID, 리스너 Secret의 전체 ARN과 버전, Foundation의 격리 서브넷·보안 그룹·클러스터·사설 네임스페이스를 사용한다. 리스너 실행 역할은 자기 이미지·로그와 자기 TLS 버전만 사용한다.
 
-Foundation과 Core의 `includePrivateIdentityLink=true`는 해당 연결을 선택한다. 처음에는 Core 접근 전용 스택의 `CustomerCoreExecutionRoleArn`을 Foundation의 `CustomerCoreIdentityLinkExecutionRoleArn`에 전달한다. Foundation은 정해진 리스너 실행 역할 ARN과 두 TLS 버전을 입력받고 `IdentityLinkSecurityGroupId`를 출력한다. 리스너 변경 세트를 만들기 전에 서브넷·보안 그룹·네임스페이스가 같은 Foundation VPC에 속하는지 출력 및 API 조회로 대조한다. Foundation 준비 뒤 리스너와 Core 서비스 모드를 검토한다. 승인된 시험 실행에서 실제 역할과 TLS 연결의 성공·거부 사례를 검증한다.
+Foundation과 Core의 `includePrivateIdentityLink=true`는 해당 연결을 선택한다. 처음에는 Core 접근 전용 스택의 `CustomerCoreExecutionRoleArn`을 Foundation의 `CustomerCoreIdentityLinkExecutionRoleArn`에 전달한다. Foundation은 리스너와 같은 이름 상수로 계산한 실행 역할 ARN을 엔드포인트의 조건에만 사용한다. 리스너가 아직 없어도 Foundation을 먼저 구성할 수 있으며, 두 TLS 버전을 입력받아 `IdentityLinkSecurityGroupId`를 출력한다. 리스너 변경 세트를 만들기 전에 서브넷·보안 그룹·네임스페이스가 같은 Foundation VPC에 속하는지 출력 및 API 조회로 대조한다. Foundation 준비 뒤 리스너와 Core 서비스 모드를 검토한다. 승인된 시험 실행에서 실제 역할과 TLS 연결의 성공·거부 사례를 검증한다.
 
 `provisionIdentityLinkTls=true`는 Sydney 개발 계정의 `FoodtechIdentityLinkTls-dev`에 리스너용 `foodtech/identity-link-dev/tls`와 고객 Core용 `foodtech/customer-core-identity-link-dev/tls`를 각각 전용 지역 KMS 키로 합성한다. 두 Secret과 키를 보존하며 스택 종료 보호를 사용한다. 출력에는 `IdentityLinkTlsBundleArn`·`IdentityLinkTlsKeyArn`과 `CustomerCoreIdentityLinkTlsBundleArn`·`CustomerCoreIdentityLinkTlsKeyArn`이 포함된다.
 

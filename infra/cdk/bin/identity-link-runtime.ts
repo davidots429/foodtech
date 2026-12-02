@@ -5,7 +5,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as discovery from "aws-cdk-lib/aws-servicediscovery";
 import { Construct } from "constructs";
 import { claimNamespaceName } from "./ai-claim-intake-network.js";
-import { identityLinkTaskRoleName } from "./identity-link-access.js";
+import { identityLinkExecutionRoleName, identityLinkTaskRoleName } from "./identity-link-access.js";
 import { identityLinkTlsName } from "./identity-link-tls.js";
 
 export const identityLinkOrigin = `https://identity-link.${claimNamespaceName}:8451`;
@@ -57,7 +57,7 @@ export class IdentityLinkRuntimeStack extends Stack {
     ] });
 
     const execution = new iam.Role(this, "ExecutionRole", {
-      roleName: "foodtech-identity-link-execution-dev",
+      roleName: identityLinkExecutionRoleName,
       assumedBy: new iam.ServicePrincipal("ecs-tasks.amazonaws.com").withConditions({
         StringEquals: { "aws:SourceAccount": account },
         ArnLike: { "aws:SourceArn": `arn:aws:ecs:${region}:${account}:*` },
