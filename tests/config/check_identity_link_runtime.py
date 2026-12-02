@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-from check_identity_link_foundation import check as check_foundation
+from check_identity_link_foundation import ACCOUNT, EXECUTION, check as check_foundation
 
 
 def physical(template, resource_type):
@@ -43,7 +43,10 @@ def check(listener, core, core_access):
     record, = physical(listener, "AWS::ServiceDiscovery::Service")
     assert record["Name"] == "identity-link" and record["NamespaceId"] == {"Ref": "ClaimNamespaceId"}
     task, = physical(listener, "AWS::ECS::TaskDefinition")
-    assert task["TaskRoleArn"] == "arn:aws:iam::573693340100:role/foodtech-identity-link-task-dev"
+    assert task["TaskRoleArn"] == f"arn:aws:iam::{ACCOUNT}:role/foodtech-identity-link-task-dev"
+    role, = physical(listener, "AWS::IAM::Role")
+    assert f"arn:aws:iam::{ACCOUNT}:role/{role['RoleName']}" == EXECUTION
+    assert task["ExecutionRoleArn"] == listener["Outputs"]["IdentityLinkExecutionRoleArn"]["Value"]
     container, = task["ContainerDefinitions"]
     assert container["PortMappings"] == [{"ContainerPort": 8451, "Protocol": "tcp"}]
     assert container["ReadonlyRootFilesystem"] and container["User"] == "10001:10001"

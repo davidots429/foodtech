@@ -12,7 +12,7 @@ from check_admin_private_connectivity import endpoint_name, policy_size_bound, p
 ACCOUNT = "573693340100"
 REGION = "ap-southeast-2"
 TASK = f"arn:aws:iam::{ACCOUNT}:role/foodtech-identity-link-task-dev"
-EXECUTION = {"Ref": "IdentityLinkExecutionRoleArn"}
+EXECUTION = f"arn:aws:iam::{ACCOUNT}:role/foodtech-identity-link-execution-dev"
 CORE_EXECUTION = {"Ref": "CustomerCoreIdentityLinkExecutionRoleArn"}
 
 
@@ -30,7 +30,7 @@ def check(before, after):
         "AWS::EC2::SecurityGroupIngress": 3, "AWS::EC2::VPCEndpoint": 1,
     }
     assert set(after["Parameters"]) - set(before["Parameters"]) == {
-        "IdentityLinkExecutionRoleArn", "CustomerCoreIdentityLinkExecutionRoleArn",
+        "CustomerCoreIdentityLinkExecutionRoleArn",
         "IdentityLinkTlsMaterialArn", "IdentityLinkTlsVersionId",
         "CustomerCoreIdentityLinkTlsMaterialArn", "CustomerCoreIdentityLinkTlsVersionId",
     }

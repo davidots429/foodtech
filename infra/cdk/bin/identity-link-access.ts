@@ -6,6 +6,7 @@ const authTable = "foodtech-auth-sessions-dev";
 const vaultTable = "foodtech-identity-vault-dev";
 const capsuleTable = "foodtech-link-capsule-dev";
 export const identityLinkTaskRoleName = "foodtech-identity-link-task-dev";
+export const identityLinkExecutionRoleName = "foodtech-identity-link-execution-dev";
 
 const userFields = [
   "pk", "epoch", "suspended", "deletion_lock_request", "withdrawal_status",
