@@ -28,7 +28,12 @@ export function LocalChat({ csrf, jobId, onSessionEnded }: {
     setPending(question);
     setDraft("");
     setError("");
-    const context = [...messages.slice(-4).map(({ role, content }) => ({ role, content })),
+    const history = messages.slice(-4).map(({ role, content }) => ({
+      role,
+      // Match the API's Unicode character limit without changing the displayed answer.
+      content: role === "assistant" ? Array.from(content.trim()).slice(0, 1000).join("") : content,
+    }));
+    const context = [...history,
       { role: "user" as const, content: question }];
     while (context.length > 1 && JSON.stringify(context).length > 3400) context.splice(0, 2);
     try {
@@ -54,7 +59,7 @@ export function LocalChat({ csrf, jobId, onSessionEnded }: {
       }
       const outcome = await response.json() as Outcome;
       if (signal.aborted) return;
-      if (outcome.state !== "SUCCEEDED" || !outcome.response_text) {
+      if (outcome.state !== "SUCCEEDED" || !outcome.response_text?.trim()) {
         const messages: Record<string, string> = {
           OLLAMA_UNAVAILABLE: "로컬 AI에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.",
           OLLAMA_TIMEOUT: "답변 생성 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.",
