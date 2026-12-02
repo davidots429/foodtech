@@ -48,8 +48,8 @@ class ManagedChatStartupTests(unittest.TestCase):
         self.assertEqual(calls, [("POST", "/api/chat"), ("GET", "/api/ps")])
 
     def test_wrong_actual_digest_or_context_prevents_any_listener(self):
-        for override in ({"digest": "3fc95d284915704cf140b825abf5150af0d32fde95f55c081c9602d49d4547c0"},
-                         {"context_length": 2048}):
+        for override in ({"digest": "0" * 64}, {"digest": []}, {"context_length": 2048},
+                         {"context_length": "4096"}, {"name": "otro:8b"}, {"model": "otro:8b"}):
             def ollama(request):
                 payload = LOAD if request.method == "POST" else {"models": [{**RESIDENT, **override}]}
                 return httpx.Response(200, json=payload)
@@ -75,6 +75,18 @@ class ManagedChatStartupTests(unittest.TestCase):
 
 
 class ManagedChatReadinessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_baked_manifest_satisfies_preload_and_readiness(self):
+        def status(request):
+            loaded = {**RESIDENT, "digest": preload.MODEL_BAKED_MANIFEST_SHA256}
+            return httpx.Response(200, json=LOAD if request.method == "POST" else {"models": [loaded]})
+
+        transport = httpx.MockTransport(status)
+        writer = Mock(wait_closed=AsyncMock())
+        await preload.preload_customer_chat_model(transport=transport)
+        with patch.object(asyncio, "open_connection", return_value=(None, writer)) as open_socket:
+            await preload.check_customer_chat_readiness(transport=transport)
+            open_socket.assert_awaited_once_with("127.0.0.1", preload.PORT)
+
     async def test_readiness_observes_residency_loss_without_reloading(self):
         models = [RESIDENT]
 
