@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import sys
+import time
 
 import boto3
 from botocore.config import Config
@@ -43,6 +44,73 @@ def settings(env):
     return account, role[1], seconds
 
 
+def measurement_limits(env):
+    """Optional bounded measurement. No change to the default single pass."""
+    messages = env.get('FOODTECH_WORKER_MEASUREMENT_MAX_MESSAGES')
+    receives = env.get('FOODTECH_WORKER_MEASUREMENT_MAX_RECEIVES')
+    if messages is None and receives is None:
+        return None
+    for value in (messages, receives):
+        if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,2}', value):
+            raise ValueError('explicit limits required for measurement')
+    total, polls = int(messages), int(receives)
+    if not 1 <= total <= 600 or not 1 <= polls <= 120 or total > polls * 10:
+        raise ValueError('measurement limits out of range')
+    return total, polls
+
+
+def _checked_count(results, allowed):
+    if not isinstance(results, list) or len(results) > allowed or any(not isinstance(x, dict) for x in results):
+        raise ValueError('invalid bounded processing result')
+    return len(results)
+
+
+def _p95(values):
+    # Nearest rank. Empty and missing timestamps are not reported as zero.
+    return sorted(values)[(95 * len(values) + 99) // 100 - 1] if values else None
+
+
+def measure_pass(worker, message_cap, receive_cap):
+    timings = {'queue_to_receive_ms': [], 'wait_after_receive_ms': [],
+               'processing_ms': [], 'acknowledge_ms': [], 'enqueue_to_acknowledge_ms': []}
+    missing_clock = 0
+
+    def observe(*, queue_to_receive_ms, wait_after_receive_ns, processing_ns, acknowledge_ns):
+        nonlocal missing_clock
+        if queue_to_receive_ms is None:
+            missing_clock += 1
+        else:
+            timings['queue_to_receive_ms'].append(queue_to_receive_ms)
+            combined_ms = (wait_after_receive_ns + processing_ns + acknowledge_ns) / 1_000_000
+            timings['enqueue_to_acknowledge_ms'].append(round(queue_to_receive_ms + combined_ms, 3))
+        for name, value in (('wait_after_receive_ms', wait_after_receive_ns),
+                            ('processing_ms', processing_ns), ('acknowledge_ms', acknowledge_ns)):
+            timings[name].append(round(value / 1_000_000, 3))
+
+    started_ns = time.monotonic_ns()
+    count = idle = 0
+    reason = 'RECEIVE_LIMIT'
+    for receives in range(1, receive_cap + 1):
+        wanted = min(10, message_cap - count)
+        observed = len(timings['processing_ms'])
+        received = _checked_count(worker.run_once(wanted, observe=observe), wanted)
+        if len(timings['processing_ms']) - observed != received:
+            raise ValueError('incomplete timing observations')
+        count += received
+        idle = 0 if received else idle + 1
+        if count == message_cap:
+            reason = 'MESSAGE_LIMIT'
+            break
+        if idle == 3:
+            reason = 'IDLE'
+            break
+    return {'schema': 2, 'messages_processed': count, 'receive_calls': receives,
+            'stop_reason': reason, 'pass_finished': True,
+            'measurement_elapsed_ms': round((time.monotonic_ns() - started_ns) / 1_000_000, 3),
+            'queue_clock_samples_missing': missing_clock,
+            'p95': {name: _p95(values) for name, values in timings.items()}}
+
+
 @contextmanager
 def deadline(seconds):
     def expire(*_):
@@ -75,19 +143,23 @@ def configured_worker(account, role_name):
 def main():
     try:
         account, role, seconds = settings(os.environ)
+        limits = measurement_limits(os.environ)
     except (TypeError, ValueError):
         print('Explicit valid standardization runtime configuration is required.', file=sys.stderr)
         return 2
     try:
         with deadline(seconds):
-            results = configured_worker(account, role).run_once()
-            if not isinstance(results, list) or len(results) > 10 or any(not isinstance(x, dict) for x in results):
-                raise ValueError('invalid bounded processing result')
+            worker = configured_worker(account, role)
+            if limits is None:
+                count = _checked_count(worker.run_once(), 10)
+                report = {'schema': 1, 'messages_processed': count, 'pass_finished': True}
+            else:
+                report = measure_pass(worker, *limits)
     except Exception:
         print('Standardization pass failed; reconcile durable records before retrying.', file=sys.stderr)
         return 1
-    # Count only; references, normalized values, receipt handles and keys stay private.
-    print(json.dumps({'schema': 1, 'messages_processed': len(results), 'pass_finished': True}, sort_keys=True))
+    # Only aggregate metrics; references, normalized values and receipt handles stay private.
+    print(json.dumps(report, sort_keys=True))
     return 0
 
 

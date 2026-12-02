@@ -275,6 +275,12 @@ python3 ../../tests/config/check_maintenance_publishing.py /tmp/foodtech-mainten
 
 `provisionStandardizationRuntime=true`와 `principalProvisioningEnabled=true`를 함께 지정하면 개발용 `FoodtechStandardizationRuntime-dev`에 Task 정의와 RETAIN 7일 로그(`/foodtech/dev/standardization`)만 등록한다. 새 IAM·네트워크·테이블·큐·Service·예약·RunTask는 만들지 않는다. `standardizationTaskRoleArn` context에는 실제 MinimalDataFlow 스택의 검토한 `StandardizationWorkerTaskRoleArn` 출력을 지정한다. 템플릿의 TaskRoleArn 매개변수는 이 정확한 ARN만 허용한다. ExecutionRoleArn은 별도로 검토·생성할 `foodtech-standardization-execution-dev`, ImageUri는 검토한 standardization workload manifest의 불변 digest여야 한다. Task 스택 자체는 실행 역할을 생성하지 않는다.
 
+기본 Worker는 한 번 수신하고 메시지 최대 10개를 처리한다. 별도 승인된 개발 부하 측정에서는 `FOODTECH_WORKER_MEASUREMENT_MAX_MESSAGES`(1~600)와 `FOODTECH_WORKER_MEASUREMENT_MAX_RECEIVES`(1~120)를 함께 명시한다. 최대 메시지 수는 최대 수신 횟수의 10배 이하여야 한다. 마지막 수신은 남은 메시지 한도를 사용하며, 3회 연속 빈 수신 또는 기존 wall-clock 제한 시 더 진행하지 않는다. 이 모드는 추가 권한이나 자동 실행을 활성화하지 않는다. 공유 큐에서 시험하려면 다른 생산·소비가 없는 시험 창과 소유 합성 키만을 사용하는 정리 범위를 먼저 확인한다.
+
+측정 실행의 schema 2 로그는 수신 횟수·처리 수·실행 시간·종료 사유와 p95만 기록한다. SQS 큐 등록부터 수신까지, 수신 후 순차 처리 대기, Worker 처리, 성공한 메시지 확인, 큐 등록부터 확인까지를 구분한다. Worker 처리 시간에는 저장 외 품질 격리와 업무 결과 반영이 포함될 수 있다. 유효하지 않은 SQS 시각은 큐 시각 표본에서 제외하고 제외 개수를 기록한다. 원본 수집 전 구간이나 고객 화면까지의 종단간 지연은 이 로그에 포함되지 않는다.
+
+수신 횟수는 논리 SDK 호출 수이며 네트워크 재시도 횟수는 포함하지 않는다. SDK가 같은 FIFO 요청을 재시도하면 같은 `ReceiveRequestAttemptId`를 사용한다. ACK 시간은 SQS 삭제 요청의 성공 응답까지이며, 시험 메시지의 최종 부재는 정리 단계에서 별도로 확인한다.
+
 이미지 게시 workflow의 `workload=standardization`은 기존 main 전용 OIDC 게시 역할과 ECR 하나를 사용한다. 허용한 패키지/빌드 target만 선택하며 태그 접두사와 manifest workload를 유지보수 이미지와 구분한다. AWS 자격증명을 받기 전에 실제 이미지의 비활성 명령 가드와 libzstd 수정 버전을 검사한다. 기본 `maintenance` 이미지와 기존 태그 규약은 유지한다. 두 이미지는 같은 저장소에 있지만 Task의 업무 역할과 실행 명령은 분리한다.
 
 새 명령 `python -m foodtech_standardization_worker.runtime`은 명시적 opt-in·엄격 초기화 모드·Fargate 환경·같은 프로젝트/단계의 테이블·큐·작업 역할을 요구한다. 실제 container-role provider와 STS 역할을 확인하고 그 Session 및 regional/endpoint 보호 SDK 설정을 모든 중첩 bridge에 전달한다. 큐 메시지는 최대 10개를 한 번 처리하고 전체 실행은 최대 600초로 제한한다. 성공 로그는 처리 건수만 남기며 0건 성공을 실제 데이터 흐름 검증으로 간주하지 않는다. 실패·시간 초과는 원천/SDK 오류를 출력하지 않고 비정상 종료한다. 부분 처리·SQS 재노출 시 기존 멱등성 기록을 재조회해야 한다.
