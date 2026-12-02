@@ -65,10 +65,12 @@ def test_inference(foundation, runtime, preload=False):
                        for node in ast.parse(builder.read_text()).body if isinstance(node, ast.Assign)
                        and isinstance(node.value, ast.Constant) for target in node.targets if isinstance(target, ast.Name)}
     preload_source = repo / "apps/ai-gateway/src/foodtech_ai_gateway/customer_chat_preload.py"
-    preload_digest, = [node.value.value for node in ast.parse(preload_source.read_text()).body
-                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                       and node.targets[0].id == "MODEL_REGISTRY_MANIFEST_SHA256"]
-    assert preload_digest == build_constants["REGISTRY_MANIFEST_SHA256"]
+    preload_constants = {target.id: node.value.value
+                         for node in ast.parse(preload_source.read_text()).body if isinstance(node, ast.Assign)
+                         and isinstance(node.value, ast.Constant) for target in node.targets
+                         if isinstance(target, ast.Name)}
+    assert preload_constants["MODEL_REGISTRY_MANIFEST_SHA256"] == build_constants["REGISTRY_MANIFEST_SHA256"]
+    assert preload_constants["MODEL_BAKED_MANIFEST_SHA256"] == build_constants["MANIFEST_SHA256"]
     health = ollama["HealthCheck"]["Command"][1]
     assert build_constants["MANIFEST_SHA256"] in health
     assert "/opt/foodtech/ollama-models/manifests/registry.ollama.ai/library/llama3.1/8b" in health

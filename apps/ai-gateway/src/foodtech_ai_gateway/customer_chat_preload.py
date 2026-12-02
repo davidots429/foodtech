@@ -9,8 +9,12 @@ from .customer_chat_inference import MODEL, PORT
 from .ollama import OLLAMA_OPTIONS
 
 OLLAMA_ORIGIN = "http://127.0.0.1:11434"
-# Ollama reports the selected manifest from the verified baked wrapper.
+# The reviewed baked manifest wraps this exact registry manifest. Ollama can
+# report the digest of either representation for the same installed model.
+# Keep these pins aligned with infra/containers/prepare_tonkatsu_ollama_context.py.
 MODEL_REGISTRY_MANIFEST_SHA256 = "46e0c10c039e019119339687c3c1757cc81b9da49709a3b3924863ba87ca666e"
+MODEL_BAKED_MANIFEST_SHA256 = "3fc95d284915704cf140b825abf5150af0d32fde95f55c081c9602d49d4547c0"
+MODEL_MANIFEST_DIGESTS = frozenset((MODEL_REGISTRY_MANIFEST_SHA256, MODEL_BAKED_MANIFEST_SHA256))
 STARTUP_SECONDS = 55
 HEALTH_SECONDS = 3
 MAX_RESPONSE_BYTES = 16384
@@ -41,7 +45,7 @@ async def _verify_residency(client):
         raise PreloadUnavailable("approved Ollama model is not resident")
     model = models[0]
     if (not isinstance(model, dict) or model.get("name") != MODEL or model.get("model") != MODEL
-            or model.get("digest") != MODEL_REGISTRY_MANIFEST_SHA256
+            or not isinstance(model.get("digest"), str) or model["digest"] not in MODEL_MANIFEST_DIGESTS
             or type(model.get("context_length")) is not int
             or model["context_length"] != OLLAMA_OPTIONS["num_ctx"]):
         raise PreloadUnavailable("approved Ollama model is not resident")
