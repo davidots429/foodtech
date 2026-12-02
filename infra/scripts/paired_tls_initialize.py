@@ -27,6 +27,7 @@ class Pair:
     candidate_prefix: str
     generate: Callable[[], tuple[dict[str, str], ...]]
     verify: Callable[..., dict]
+    policy_factory: Callable[..., dict] = _expected_policy
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,7 @@ def initialize(sdk, plan, progress, pair, *, apply=False):
         if sm.get_resource_policy(SecretId=target.arn).get("ResourcePolicy"):
             raise ValueError("unexpected TLS resource policy")
         return verify_store(sm, kms, target, token, progress,
-                            policy_factory=_expected_policy, required_stages=stages)
+                            policy_factory=pair.policy_factory, required_stages=stages)
 
     progress["phase"] = "store_metadata"
     existing = [exists(target) for target in stores]
