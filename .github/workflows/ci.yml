@@ -576,6 +576,11 @@ jobs:
         run: |
           CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalExpiryTask-dev --strict --no-lookups -c provisionWithdrawalExpiryTask=true --output /tmp/foodtech-withdrawal-expiry-cdk > /dev/null
           python3 ../../tests/config/check_withdrawal_expiry_task.py /tmp/foodtech-withdrawal-expiry-cdk/FoodtechWithdrawalExpiryTask-dev.template.json
+      - name: Check disabled regular withdrawal expiry task
+        working-directory: infra/cdk
+        run: |
+          CDK_DEFAULT_ACCOUNT=573693340100 npx cdk --app 'node --import tsx bin/app.ts' synth FoodtechWithdrawalDueTask-dev --strict --no-lookups -c provisionWithdrawalDueTask=true --output /tmp/foodtech-withdrawal-due-task > /dev/null
+          python3 ../../tests/config/check_withdrawal_due_task.py /tmp/foodtech-withdrawal-due-task/FoodtechWithdrawalDueTask-dev.template.json
       - name: Check opt-in private identity link TLS stores
         working-directory: infra/cdk
         run: |
