@@ -279,6 +279,8 @@ python3 ../../tests/config/check_maintenance_publishing.py /tmp/foodtech-mainten
 
 측정 실행의 schema 2 로그는 수신 횟수·처리 수·실행 시간·종료 사유와 p95만 기록한다. SQS 큐 등록부터 수신까지, 수신 후 순차 처리 대기, Worker 처리, 성공한 메시지 확인, 큐 등록부터 확인까지를 구분한다. Worker 처리 시간에는 저장 외 품질 격리와 업무 결과 반영이 포함될 수 있다. 유효하지 않은 SQS 시각은 큐 시각 표본에서 제외하고 제외 개수를 기록한다. 원본 수집 전 구간이나 고객 화면까지의 종단간 지연은 이 로그에 포함되지 않는다.
 
+수신 횟수는 논리 SDK 호출 수이며 네트워크 재시도 횟수는 포함하지 않는다. SDK가 같은 FIFO 요청을 재시도하면 같은 `ReceiveRequestAttemptId`를 사용한다. ACK 시간은 SQS 삭제 요청의 성공 응답까지이며, 시험 메시지의 최종 부재는 정리 단계에서 별도로 확인한다.
+
 이미지 게시 workflow의 `workload=standardization`은 기존 main 전용 OIDC 게시 역할과 ECR 하나를 사용한다. 허용한 패키지/빌드 target만 선택하며 태그 접두사와 manifest workload를 유지보수 이미지와 구분한다. AWS 자격증명을 받기 전에 실제 이미지의 비활성 명령 가드와 libzstd 수정 버전을 검사한다. 기본 `maintenance` 이미지와 기존 태그 규약은 유지한다. 두 이미지는 같은 저장소에 있지만 Task의 업무 역할과 실행 명령은 분리한다.
 
 새 명령 `python -m foodtech_standardization_worker.runtime`은 명시적 opt-in·엄격 초기화 모드·Fargate 환경·같은 프로젝트/단계의 테이블·큐·작업 역할을 요구한다. 실제 container-role provider와 STS 역할을 확인하고 그 Session 및 regional/endpoint 보호 SDK 설정을 모든 중첩 bridge에 전달한다. 큐 메시지는 최대 10개를 한 번 처리하고 전체 실행은 최대 600초로 제한한다. 성공 로그는 처리 건수만 남기며 0건 성공을 실제 데이터 흐름 검증으로 간주하지 않는다. 실패·시간 초과는 원천/SDK 오류를 출력하지 않고 비정상 종료한다. 부분 처리·SQS 재노출 시 기존 멱등성 기록을 재조회해야 한다.

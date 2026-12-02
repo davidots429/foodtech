@@ -6,7 +6,8 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
+from uuid import UUID
 
 from foodtech_standardization_worker import runtime
 from foodtech_standardization_worker.aws_flow import DynamoStandardizationWorker
@@ -176,7 +177,10 @@ class RuntimeTests(unittest.TestCase):
                       side_effect=[0, 1_000_000, 8_000_000, 10_000_000]):
             self.assertEqual(worker.run_once(1, observe=observer), [{}])
         sqs.receive_message.assert_called_once_with(QueueUrl='synthetic-queue', MaxNumberOfMessages=1,
-            WaitTimeSeconds=1, VisibilityTimeout=180, MessageSystemAttributeNames=['SentTimestamp'])
+            WaitTimeSeconds=1, VisibilityTimeout=180, MessageSystemAttributeNames=['SentTimestamp'],
+            ReceiveRequestAttemptId=ANY)
+        first_token = sqs.receive_message.call_args.kwargs['ReceiveRequestAttemptId']
+        self.assertEqual(UUID(first_token).version, 4)
         observer.assert_called_once_with(queue_to_receive_ms=10, wait_after_receive_ns=1_000_000,
                                          processing_ns=7_000_000, acknowledge_ns=2_000_000)
         observer.reset_mock()
@@ -184,6 +188,7 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             worker.run_once(1, observe=observer)
         observer.assert_not_called()
+        self.assertNotEqual(first_token, sqs.receive_message.call_args.kwargs['ReceiveRequestAttemptId'])
 
 
 if __name__ == '__main__':

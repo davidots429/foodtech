@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from dataclasses import asdict
+from uuid import uuid4
 
 import boto3
 from boto3.dynamodb.conditions import Attr
@@ -39,7 +40,10 @@ class DynamoStandardizationWorker:
     def run_once(self, max_messages: int = 10, *, observe=None) -> list[dict]:
         if type(max_messages) is not int or not 1 <= max_messages <= 10:
             raise ValueError("invalid standardization receive limit")
-        measurement = {"MessageSystemAttributeNames": ["SentTimestamp"]} if observe is not None else {}
+        # Botocore may retry this request. The same FIFO attempt token keeps an
+        # ambiguous receive retry from taking a different batch.
+        measurement = ({"MessageSystemAttributeNames": ["SentTimestamp"],
+                        "ReceiveRequestAttemptId": str(uuid4())} if observe is not None else {})
         page = self.sqs.receive_message(
             QueueUrl=self.queue_url, MaxNumberOfMessages=max_messages, WaitTimeSeconds=1,
             VisibilityTimeout=180, **measurement,
