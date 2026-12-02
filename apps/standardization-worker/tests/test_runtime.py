@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from foodtech_standardization_worker import runtime
+from foodtech_standardization_worker.aws_flow import DynamoStandardizationWorker
 
 
 class RuntimeTests(unittest.TestCase):
@@ -117,6 +118,72 @@ class RuntimeTests(unittest.TestCase):
         configuration = session.client.call_args_list[0].kwargs['config']
         for call in session.client.call_args_list + session.resource.call_args_list:
             self.assertIs(call.kwargs['config'], configuration)
+
+    def test_invalid_measurement_limits_do_not_create_aws_session(self):
+        messages = 'FOODTECH_WORKER_MEASUREMENT_MAX_MESSAGES'
+        receives = 'FOODTECH_WORKER_MEASUREMENT_MAX_RECEIVES'
+        for extra in ({messages: '12'}, {receives: '3'}, {messages: '601', receives: '80'},
+                      {messages: '20', receives: '1'}, {messages: '1', receives: '121'},
+                      {messages: ' 1', receives: '2'}, {messages: '0', receives: '2'}):
+            with self.subTest(extra=extra), patch.dict(os.environ, {**self.env(), **extra}, clear=True), \
+                    patch.object(runtime, 'configured_worker') as configured, redirect_stderr(io.StringIO()):
+                self.assertEqual(runtime.main(), 2)
+                configured.assert_not_called()
+
+    def test_measured_pass_uses_exact_remaining_limit_and_writes_only_aggregates(self):
+        worker = Mock()
+        def receive(maximum, *, observe):
+            for _ in range(maximum):
+                observe(queue_to_receive_ms=10 if maximum == 10 else None, wait_after_receive_ns=1_000_000,
+                        processing_ns=7_000_000, acknowledge_ns=2_000_000)
+            return [{'raw': 'not allowed in output'}] * maximum
+        worker.run_once.side_effect = receive
+        output = io.StringIO()
+        with patch.dict(os.environ, {**self.env(), 'FOODTECH_WORKER_MEASUREMENT_MAX_MESSAGES': '12',
+                                     'FOODTECH_WORKER_MEASUREMENT_MAX_RECEIVES': '3'}, clear=True), \
+                patch.object(runtime, 'configured_worker', return_value=worker), redirect_stdout(output):
+            self.assertEqual(runtime.main(), 0)
+        self.assertNotIn('not allowed in output', output.getvalue())
+        self.assertEqual([call.args[0] for call in worker.run_once.call_args_list], [10, 2])
+        report = json.loads(output.getvalue())
+        self.assertGreaterEqual(report.pop('measurement_elapsed_ms'), 0)
+        self.assertEqual(report, {
+            'schema': 2, 'messages_processed': 12, 'receive_calls': 2, 'stop_reason': 'MESSAGE_LIMIT',
+            'pass_finished': True, 'queue_clock_samples_missing': 2,
+            'p95': {'queue_to_receive_ms': 10, 'wait_after_receive_ms': 1, 'processing_ms': 7,
+                    'acknowledge_ms': 2, 'enqueue_to_acknowledge_ms': 20},
+        })
+
+    def test_measured_pass_reports_idle_or_receive_cap_without_fabricating_latency(self):
+        worker = Mock()
+        worker.run_once.return_value = []
+        idle = runtime.measure_pass(worker, 4, 5)
+        self.assertEqual((idle['stop_reason'], idle['receive_calls']), ('IDLE', 3))
+        self.assertTrue(all(value is None for value in idle['p95'].values()))
+        limited = runtime.measure_pass(worker, 4, 2)
+        self.assertEqual((limited['stop_reason'], limited['receive_calls']), ('RECEIVE_LIMIT', 2))
+
+    def test_worker_observes_separate_intervals_only_after_successful_ack(self):
+        observer = Mock()
+        sqs = Mock()
+        sqs.receive_message.return_value = {'Messages': [{
+            'Body': '{"sandbox":true}', 'ReceiptHandle': 'test-receipt', 'Attributes': {'SentTimestamp': '100'},
+        }]}
+        worker = DynamoStandardizationWorker.__new__(DynamoStandardizationWorker)
+        worker.sqs, worker.queue_url, worker.process = sqs, 'synthetic-queue', Mock(return_value={})
+        with patch('foodtech_standardization_worker.aws_flow.time.time_ns', return_value=110_000_000), \
+                patch('foodtech_standardization_worker.aws_flow.time.monotonic_ns',
+                      side_effect=[0, 1_000_000, 8_000_000, 10_000_000]):
+            self.assertEqual(worker.run_once(1, observe=observer), [{}])
+        sqs.receive_message.assert_called_once_with(QueueUrl='synthetic-queue', MaxNumberOfMessages=1,
+            WaitTimeSeconds=1, VisibilityTimeout=180, MessageSystemAttributeNames=['SentTimestamp'])
+        observer.assert_called_once_with(queue_to_receive_ms=10, wait_after_receive_ns=1_000_000,
+                                         processing_ns=7_000_000, acknowledge_ns=2_000_000)
+        observer.reset_mock()
+        sqs.delete_message.side_effect = RuntimeError('ack failed')
+        with self.assertRaises(RuntimeError):
+            worker.run_once(1, observe=observer)
+        observer.assert_not_called()
 
 
 if __name__ == '__main__':

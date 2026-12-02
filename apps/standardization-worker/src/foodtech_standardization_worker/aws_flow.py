@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from dataclasses import asdict
 
 import boto3
@@ -35,15 +36,38 @@ class DynamoStandardizationWorker:
                                if cooking_table else None)
         self.jeyuk_job_bridge = DynamoJeyukJobBridge(cooking_table, region, aws_session=session, aws_config=aws_config) if cooking_table else None
 
-    def run_once(self) -> list[dict]:
+    def run_once(self, max_messages: int = 10, *, observe=None) -> list[dict]:
+        if type(max_messages) is not int or not 1 <= max_messages <= 10:
+            raise ValueError("invalid standardization receive limit")
+        measurement = {"MessageSystemAttributeNames": ["SentTimestamp"]} if observe is not None else {}
         page = self.sqs.receive_message(
-            QueueUrl=self.queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1,
-            VisibilityTimeout=180,
+            QueueUrl=self.queue_url, MaxNumberOfMessages=max_messages, WaitTimeSeconds=1,
+            VisibilityTimeout=180, **measurement,
         )
+        messages = page.get("Messages", [])
+        if len(messages) > max_messages:
+            raise ValueError("standardization receive exceeded its limit")
+        received_wall_ms = time.time_ns() // 1_000_000 if observe is not None else 0
+        received_ns = time.monotonic_ns() if observe is not None else 0
         results = []
-        for message in page.get("Messages", []):
+        for message in messages:
+            started_ns = time.monotonic_ns() if observe is not None else 0
             result = self.process(json.loads(message["Body"]))
+            processed_ns = time.monotonic_ns() if observe is not None else 0
             self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=message["ReceiptHandle"])
+            if observe is not None:
+                acknowledged_ns = time.monotonic_ns()
+                attributes = message.get("Attributes")
+                raw_timestamp = attributes.get("SentTimestamp", "") if isinstance(attributes, dict) else ""
+                sent_ms = (int(raw_timestamp) if isinstance(raw_timestamp, str) and
+                           1 <= len(raw_timestamp) <= 15 and raw_timestamp.isascii() and
+                           raw_timestamp.isdigit() else 0)
+                observe(
+                    queue_to_receive_ms=received_wall_ms - sent_ms if 0 < sent_ms <= received_wall_ms else None,
+                    wait_after_receive_ns=started_ns - received_ns,
+                    processing_ns=processed_ns - started_ns,
+                    acknowledge_ns=acknowledged_ns - processed_ns,
+                )
             results.append(result)
         return results
 
