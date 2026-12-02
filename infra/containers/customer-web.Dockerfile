@@ -13,7 +13,10 @@ COPY --from=build /app/apps/customer-web/dist /usr/share/nginx/html
 COPY infra/containers/customer-web.nginx.conf.template /etc/nginx/customer-web.conf.template
 COPY --chmod=755 infra/containers/customer-web-entrypoint.sh /usr/local/bin/customer-web-entrypoint
 USER 0:0
-RUN apk add --no-cache --upgrade 'zlib>=1.4-r0' 'libxml2>=2.13.9-r5' 'libexpat>=2.11.0-r0' \
+# Alpine 3.23 provides the OpenSSL security fixes in 3.5.10-r0.
+RUN apk add --no-cache --upgrade \
+      'zlib>=1.4-r0' 'libxml2>=2.13.9-r5' 'libexpat>=2.11.0-r0' \
+      'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' \
     && chmod 1777 /tmp
 VOLUME ["/tmp"]
 USER 101:101
