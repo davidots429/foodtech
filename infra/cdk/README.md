@@ -671,6 +671,8 @@ Foundation과 Core의 `includePrivateIdentityLink=true`는 해당 연결을 선�
 
 `provisionWithdrawalExpiryTask=true`는 Sydney 개발 계정에 합성 탈퇴 만료 검증용 태스크 정의, 업무·실행 역할과 7일 로그를 합성한다. 유지보수 이미지 digest, 사전에 부재를 확인한 합성 USER·요청·Vault·Capsule, 기존 세 테이블의 암호화 키와 별도 삭제 locator 키가 필요하다. 역할은 합성 레지스트리 파티션 `SYNTHETIC_WITHDRAWAL#<요청 UUID>`에만 기록한다. 태스크는 기본 비활성이며 검토된 사설 네트워크와 별도 실행 승인을 사용한다. 합성 잠금 상태와 암호화 기록의 확인·정리까지를 시험 범위로 두고, 실제 만료 발견 작업과 일반 삭제 레지스트리의 처리는 그 이후에 검증한다.
 
+`provisionWithdrawalDueTask=true`는 일반 탈퇴 만료 한 패스를 위한 기본 비활성 Task 정의, 전용 역할 두 개와 7일 로그를 합성한다. 유지보수 이미지 digest, 개발용 locator 키와 기존 세 테이블의 저장 키를 고정한다. 실제 실행에는 ACTIVE 상태의 `WithdrawalDue` 인덱스, 검토한 사설 네트워크와 명시 승인이 필요하다. 이 태스크는 만료 상태를 전이해 잠금과 암호화된 Registry 요청을 등록한다. IAM은 파티션 키와 속성을 제한하고, 요청 정렬 키와 조건부 트랜잭션은 워커가 검사한다. 이 개발 역할의 인증 주체는 Cognito UUID 형식으로 제한된다. 인덱스에 없는 기존 요청이 이 작업으로 소급 발견되지는 않는다. 실제 역할로 페이지 조회·조건부 쓰기를 검증한 뒤 예약을 별도로 검토한다.
+
 고객 일반 채팅의 두 mTLS 연결을 준비하려면 `provisionCustomerChatTls=true`로 `FoodtechCustomerChatTls-dev`를 합성한다. Core의 Gateway 연결과 Gateway의 추론 호스트 연결은 각자 별도 CA, 서버 인증서와 클라이언트 인증서를 사용한다. `infra/scripts/customer_chat_tls_material.py`로 짧은 시험 기간에 사용할 번들을 메모리에서 생성·대조한다.
 
 스택은 Core 클라이언트, Gateway 서버, Gateway 추론 클라이언트, 추론 서버의 빈 Secret과 전용 KMS 키를 마련한다. 실제 값의 등록은 별도 검토를 거쳐 진행한다. 각 런타임은 자기 번들의 검토한 버전만 사용하며, 추론 호스트에는 AWS 업무 역할을 부여하지 않는다.
