@@ -83,10 +83,12 @@ export function parseCombiResult(raw: unknown, scope: CombiScope): CombiResult {
 }
 
 export async function readCombiRecord(scope: CombiScope, read: (path: string) => Promise<unknown>,
-    isCurrent: () => boolean = () => true): Promise<{ status: CombiStatus; result: CombiResult | null } | null> {
+    isCurrent: () => boolean = () => true, onStatus?: (status: CombiStatus) => void):
+    Promise<{ status: CombiStatus; result: CombiResult | null } | null> {
   if (!isCurrent()) return null;
   const observed = parseCombiStatus(await read(combiRecordPath(scope, "status")), scope);
   if (!isCurrent()) return null;
+  onStatus?.(observed);
   const result = observed.result_available ? parseCombiResult(await read(combiRecordPath(scope, "result")), scope) : null;
   if (!isCurrent()) return null;
   return { status: result ?? observed, result };

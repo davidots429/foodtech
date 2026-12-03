@@ -30,16 +30,21 @@ export function CombiRecommendation({ mealId, jobId, menu, csrf, requestContext,
     const current = generation.current;
     const scope = { executionId: id.trim(), mealId, jobId, menu };
     inFlight.current = true; setBusy(true); setError(""); setStatus(null); setResult(null);
+    const observed: { status: CombiStatus | null } = { status: null };
     try {
-      const saved = await readCombiRecord(scope, path => api<unknown>(path), () => generation.current === current);
+      const saved = await readCombiRecord(scope, path => api<unknown>(path), () => generation.current === current,
+        status => { observed.status = status; });
       if (saved === null || generation.current !== current) return "UNAVAILABLE";
       setStatus(saved.status); setResult(saved.result); return "FOUND";
     } catch (cause) {
-      if (generation.current === current) {
-        setStatus(null); setResult(null);
-        setError(cause instanceof Error ? cause.message : "콤비 권고 기록을 조회하지 못했습니다.");
+      if (generation.current !== current) return "UNAVAILABLE";
+      setStatus(observed.status); setResult(null);
+      if (observed.status) {
+        setError("저장된 실행은 확인했지만 권고 결과를 불러오지 못했습니다. 결과를 다시 조회해 주세요.");
+        return "FOUND";
       }
-      return generation.current === current && cause instanceof ApiError && cause.status === 404 ? "NOT_FOUND" : "UNAVAILABLE";
+      setError(cause instanceof Error ? cause.message : "콤비 권고 기록을 조회하지 못했습니다.");
+      return cause instanceof ApiError && cause.status === 404 ? "NOT_FOUND" : "UNAVAILABLE";
     } finally {
       if (generation.current === current) { inFlight.current = false; setBusy(false); }
     }
