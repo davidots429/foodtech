@@ -87,3 +87,17 @@ test('rendered controls and proposal labels communicate read-only review and uni
     assert(html.includes(label),label);
   assert(!html.includes('response_text'));
 });
+
+test("optional result failure cannot erase a validated owned execution status", async()=>{
+  let seen=null;
+  const unavailable=Object.assign(new Error('synthetic result missing'),{status:404});
+  await assert.rejects(()=>readCombiRecord(scope,async path=>{
+    if(path.includes('/status?'))return result;
+    throw unavailable;
+  },()=>true,status=>{seen=status;}),error=>error===unavailable);
+  assert.equal(seen.execution_id,scope.executionId);
+  assert.equal(seen.state,'SUCCEEDED');
+  seen=null;
+  await assert.rejects(()=>readCombiRecord(scope,async()=>{throw unavailable;},()=>true,status=>{seen=status;}));
+  assert.equal(seen,null);
+});
