@@ -27,7 +27,7 @@ class RecoveryStorePreflightTests(unittest.TestCase):
             "tables": {purpose: {"source_arn": f"{self.arn}foodtech-{name}-dev",
                                   "restored_arn": f"{self.arn}foodtech-{name}-restore-{self.recovery}"}
                        for purpose, name in {"identity_vault": "identity-vault", "link_capsule": "link-capsule",
-                                             "billing_ledger": "test-ledger", "auth": "auth-sessions"}.items()},
+                                             "billing_ledger": "billing-ledger", "auth": "auth-sessions"}.items()},
             "s3": {"source_bucket": "foodtech-prompts-dev", "restored_bucket": "foodtech-prompts-restore-dev",
                    "prefix": "trial/", "versions": [
                        {"key": "trial/prompt", "source_version_id": "original", "restored_version_id": "copy"},
@@ -131,3 +131,31 @@ class RecoveryStorePreflightTests(unittest.TestCase):
                     patch("sys.argv", ["recovery_store_preflight", str(manifest)]), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(command.main(), 1)
         self.assertEqual([call.args for call in fake_session.client.call_args_list], [("sts",)])
+
+    def test_command_rejects_a_different_table_labelled_as_billing_ledger_before_aws(self):
+        manifest = copy.deepcopy(self.manifest)
+        manifest["tables"]["billing_ledger"] = {
+            "source_arn": f"{self.arn}foodtech-test-ledger-dev",
+            "restored_arn": f"{self.arn}foodtech-test-ledger-restore-{self.recovery}",
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "recovery.json"
+            path.write_text(json.dumps(manifest))
+            with patch.object(command.boto3, "Session") as session, \
+                    patch("sys.argv", ["recovery_store_preflight", str(path)]), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(command.main(), 1)
+            session.assert_not_called()
+
+    def test_duplicate_manifest_field_cannot_be_overwritten_before_store_validation(self):
+        source = json.dumps(self.manifest["tables"]["billing_ledger"]["source_arn"])
+        contents = json.dumps(self.manifest)
+        self.assertEqual(contents.count(f'"source_arn": {source}'), 1)
+        contents = contents.replace(f'"source_arn": {source}',
+                                    f'"source_arn": "unexpected-table", "source_arn": {source}')
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "recovery.json"
+            path.write_text(contents)
+            with patch.object(command.boto3, "Session") as session, \
+                    patch("sys.argv", ["recovery_store_preflight", str(path)]), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(command.main(), 1)
+            session.assert_not_called()

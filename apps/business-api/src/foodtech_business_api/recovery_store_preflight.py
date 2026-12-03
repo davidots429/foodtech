@@ -17,7 +17,20 @@ from .dynamodb_restore_verification import verify_restored_table
 from .s3_restore_verification import S3RecoveryVersionMapping, verify_s3_recovery_point
 
 REGION = "ap-southeast-2"
-CORE_SOURCES = {"identity_vault": "foodtech-identity-vault", "link_capsule": "foodtech-link-capsule"}
+CORE_SOURCES = {
+    "identity_vault": "foodtech-identity-vault",
+    "link_capsule": "foodtech-link-capsule",
+    "billing_ledger": "foodtech-billing-ledger",
+}
+
+
+def _unique_manifest_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate recovery manifest field")
+        fields[key] = value
+    return fields
 
 
 @dataclass(frozen=True)
@@ -40,7 +53,7 @@ class RecoveryStoreSet:
             raise ValueError("invalid recovery identity or UTC point")
         restore_at = datetime.fromisoformat(point)
         tables = manifest["tables"]
-        if not isinstance(tables, dict) or not {*CORE_SOURCES, "billing_ledger"}.issubset(tables):
+        if not isinstance(tables, dict) or not CORE_SOURCES.keys() <= tables.keys():
             raise ValueError("Identity Vault, Link Capsule and billing ledger are required")
 
         arn_prefix = f"arn:aws:dynamodb:{REGION}:{account}:table/"
@@ -94,7 +107,9 @@ def main():
     parser.add_argument("manifest", type=Path, help="reviewed isolated development store and version manifest")
     args = parser.parse_args()
     try:
-        scope = RecoveryStoreSet.from_manifest(json.loads(args.manifest.read_text(encoding="utf-8")))
+        scope = RecoveryStoreSet.from_manifest(json.loads(
+            args.manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique_manifest_fields,
+        ))
         session = boto3.Session(region_name=REGION)
         config = Config(connect_timeout=5, read_timeout=15, proxies={}, ignore_configured_endpoint_urls=True,
                         retries={"mode": "standard", "total_max_attempts": 2}, account_id_endpoint_mode="disabled")
