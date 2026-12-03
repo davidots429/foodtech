@@ -556,14 +556,18 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
           priorOptions: mealRefs, hasMore: nextMealCursor !== null, loadingMore: loadingMeals,
           loadMore: () => { if (nextMealCursor) void loadMealList(nextMealCursor); },
           pending: combiConfirmations.csrf === csrf ? combiConfirmations.items[`${meal.meal.meal_batch_id}:${menu}`] : undefined,
-          trackConfirmation: (id, state) => {
+          trackConfirmation: (id, expiresAt, state) => {
             const key = `${meal.meal.meal_batch_id}:${menu}`;
             setCombiConfirmations(old => {
               if (old.csrf !== csrf) return old;
               const items = { ...old.items };
               if (state === "DECLINED") {
-                if (items[key]?.id === id) delete items[key];
-              } else items[key] = { id, saved: state === "SAVED" };
+                if (items[key]?.id === id && items[key].saved === false) delete items[key];
+              } else {
+                if ((items[key]?.saved === false && items[key].id !== id) ||
+                    (state === "CHECK" && items[key]?.saved && items[key].id === id)) return old;
+                items[key] = { id, expiresAt, saved: state === "SAVED" };
+              }
               return { csrf, items };
             });
           },

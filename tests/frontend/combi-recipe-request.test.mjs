@@ -84,3 +84,12 @@ test("requires recognized downgrade reason and shows only owned earlier options"
   assert(ui.includes(prior.mealId));
   assert(!ui.includes("동의하고 요청 저장"));
 });
+
+test("after remount an unresolved child remains recoverable and a new request is disabled", () => {
+  const ui = renderToStaticMarkup(createElement(CombiRequestPanel, { menu: "MACKEREL", csrf: "synthetic",
+    onExecution: async () => "UNAVAILABLE", context: { current, priorOptions: [prior.mealId], hasMore: false,
+      loadingMore: false, loadMore() {}, pending: { id: child, expiresAt: "2026-12-04T01:05:00Z", saved: false } } }));
+  assert.match(ui, /저장 여부가 확인되지 않은 요청 조회/);
+  assert.match(ui, /<button type="button" disabled="">콤비 권고 요청<\/button>/);
+  assert(!ui.includes("동의하고 요청 저장"));
+});

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { CombiRequestPanel } from "./CombiRequestPanel";
-import type { CombiRequestContext } from "./CombiRequestPanel";
+import type { CombiLookupOutcome, CombiRequestContext } from "./CombiRequestPanel";
 import { CombiProposalDetails } from "./CombiProposalDetails";
 import { CombiProposalReview } from "./CombiProposalReview";
-import { api } from "./cookingApi";
+import { ApiError, api } from "./cookingApi";
 import { readCombiRecord } from "./combiRecipeResult";
 import type { CombiMenu, CombiResult, CombiStatus } from "./combiRecipeResult";
 
@@ -25,21 +25,21 @@ export function CombiRecommendation({ mealId, jobId, menu, csrf, requestContext,
     return () => { if (generation.current === current) ++generation.current; };
   }, [mealId, jobId, menu, csrf]);
 
-  async function lookup(id = executionId) {
-    if (inFlight.current) return false;
+  async function lookup(id = executionId): Promise<CombiLookupOutcome> {
+    if (inFlight.current) return "UNAVAILABLE";
     const current = generation.current;
     const scope = { executionId: id.trim(), mealId, jobId, menu };
     inFlight.current = true; setBusy(true); setError(""); setStatus(null); setResult(null);
     try {
       const saved = await readCombiRecord(scope, path => api<unknown>(path), () => generation.current === current);
-      if (saved === null || generation.current !== current) return false;
-      setStatus(saved.status); setResult(saved.result); return true;
+      if (saved === null || generation.current !== current) return "UNAVAILABLE";
+      setStatus(saved.status); setResult(saved.result); return "FOUND";
     } catch (cause) {
       if (generation.current === current) {
         setStatus(null); setResult(null);
         setError(cause instanceof Error ? cause.message : "콤비 권고 기록을 조회하지 못했습니다.");
       }
-      return false;
+      return generation.current === current && cause instanceof ApiError && cause.status === 404 ? "NOT_FOUND" : "UNAVAILABLE";
     } finally {
       if (generation.current === current) { inFlight.current = false; setBusy(false); }
     }
