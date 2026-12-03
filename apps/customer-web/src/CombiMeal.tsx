@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./cookingApi";
 import { CombiQuality } from "./CombiQuality";
 import { CombiWindows } from "./CombiWindows";
+import type { CombiPendingConfirmation } from "./CombiRequestPanel";
 import { CombiRecommendation } from "./CombiRecommendation";
 import { CombiLive } from "./CombiLive";
 import { RicePreparation, type RicePreparationRecord } from "./RicePreparation";
@@ -100,6 +101,9 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
   const [reheatEnd, setReheatEnd] = useState("");
   const [reheatReason, setReheatReason] = useState("");
   const requestActive = useRef(false);
+  // Survive meal navigation and version remounts, but not an auth scope change.
+  const [combiConfirmations, setCombiConfirmations] = useState<{ csrf: string; items: Record<string, CombiPendingConfirmation> }>({ csrf, items: {} });
+  useEffect(() => { setCombiConfirmations({ csrf, items: {} }); }, [csrf]);
 
   const loadMealList = useCallback(async (cursor?: string) => {
     if (listingRequest.current) return;
@@ -545,7 +549,25 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
           setMeal(await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(meal.meal.meal_batch_id)}`))} />)}
       {(["RICE", "MACKEREL"] as const).map(menu => <CombiRecommendation
         key={`combi-recommendation-${meal.meal.meal_batch_id}-${menu}-${meal.meal.version}`}
-        mealId={meal.meal.meal_batch_id} jobId={menu === "RICE" ? meal.rice.job_id : meal.mackerel.job_id} menu={menu} csrf={csrf} onCreated={async id => {
+        mealId={meal.meal.meal_batch_id} jobId={menu === "RICE" ? meal.rice.job_id : meal.mackerel.job_id} menu={menu} csrf={csrf}
+        requestContext={{
+          current: { mealId: meal.meal.meal_batch_id, version: meal.meal.version, equipmentSize: meal.meal.equipment_size,
+            jobId: menu === "RICE" ? meal.rice.job_id : meal.mackerel.job_id },
+          priorOptions: mealRefs, hasMore: nextMealCursor !== null, loadingMore: loadingMeals,
+          loadMore: () => { if (nextMealCursor) void loadMealList(nextMealCursor); },
+          pending: combiConfirmations.csrf === csrf ? combiConfirmations.items[`${meal.meal.meal_batch_id}:${menu}`] : undefined,
+          trackConfirmation: (id, state) => {
+            const key = `${meal.meal.meal_batch_id}:${menu}`;
+            setCombiConfirmations(old => {
+              if (old.csrf !== csrf) return old;
+              const items = { ...old.items };
+              if (state === "DECLINED") {
+                if (items[key]?.id === id) delete items[key];
+              } else items[key] = { id, saved: state === "SAVED" };
+              return { csrf, items };
+            });
+          },
+        }} onCreated={async id => {
           if (requestActive.current) throw new Error("다른 배치 작업을 마친 뒤 열어 주세요.");
           requestActive.current = true; setBusy(true);
           try { const next = await api<Meal>(`/api/customer/combi-meals/${encodeURIComponent(id)}`);
