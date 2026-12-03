@@ -91,7 +91,7 @@ Vault의 등록기·Gateway 기본 정책은 인증 표의 `USER#*` 조건 검�
 uv run --package foodtech-business-api python -m foodtech_business_api.recovery_store_preflight reviewed-restore.json
 ```
 
-manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`은 초 단위 UTC(`YYYY-MM-DDTHH:MM:SSZ`)다. `tables`에는 `identity_vault`, `link_capsule`, `billing_ledger`와 관련 테이블별 `source_arn`·`restored_arn`을 둔다. 개발 원천의 `-dev`를 `-restore-<recovery_id>`로 바꾼 같은 계정의 별도 테이블을 지정한다. `billing_ledger`는 검토한 원장 저장소에 연결한다. 삭제 재적용에는 현행 Deletion Registry 또는 독립 보호본을 사용한다.
+manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`은 초 단위 UTC(`YYYY-MM-DDTHH:MM:SSZ`)다. `tables`에는 `identity_vault`, `link_capsule`, `billing_ledger`와 관련 테이블별 `source_arn`·`restored_arn`을 둔다. 개발 원천의 `-dev`를 `-restore-<recovery_id>`로 바꾼 같은 계정의 별도 테이블을 지정한다. `billing_ledger`의 개발 원천은 `foodtech-billing-ledger-dev`로 고정한다. 삭제 재적용에는 현행 Deletion Registry 또는 독립 보호본을 사용한다.
 
 `s3`에는 서로 다른 `foodtech-…-dev` 형식의 `source_bucket`과 `restored_bucket`, `prefix` 및 이전 복원에서 확인한 `versions` 배열을 둔다. 각 버전 매핑은 `key`, `source_version_id`, `restored_version_id`를 포함한다. 호출자는 현재 계정의 검토된 읽기 전용 세션을 사용하며 해당 테이블 메타데이터, S3 버전 목록과 대상 버전 조회에 필요한 권한만 사용한다.
 
