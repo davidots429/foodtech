@@ -93,9 +93,11 @@ uv run --package foodtech-business-api python -m foodtech_business_api.recovery_
 
 manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`은 초 단위 UTC(`YYYY-MM-DDTHH:MM:SSZ`)다. `tables`에는 `identity_vault`, `link_capsule`, `billing_ledger`와 관련 테이블별 `source_arn`·`restored_arn`을 둔다. 개발 원천의 `-dev`를 `-restore-<recovery_id>`로 바꾼 같은 계정의 별도 테이블을 지정한다. `billing_ledger`의 개발 원천은 `foodtech-billing-ledger-dev`로 고정한다. 삭제 재적용에는 현행 Deletion Registry 또는 독립 보호본을 사용한다.
 
-`s3`에는 서로 다른 `foodtech-…-dev` 형식의 `source_bucket`과 `restored_bucket`, `prefix` 및 이전 복원에서 확인한 `versions` 배열을 둔다. 각 버전 매핑은 `key`, `source_version_id`, `restored_version_id`를 포함한다. 호출자는 현재 계정의 검토된 읽기 전용 세션을 사용하며 해당 테이블 메타데이터, S3 버전 목록과 대상 버전 조회에 필요한 권한만 사용한다.
+`s3`에는 서로 다른 `foodtech-…-dev` 형식의 `source_bucket`과 `restored_bucket`, `prefix`, 검토한 `journal_attempt_id`와 `replay_plan_digest`, 별개의 같은 계정 `mapping_key_arn`·`restored_key_arn` 및 `max_steps`(1~10000)를 둔다. 상한은 조회하는 원천 이력 총 건수에도 적용한다. 직접 입력한 `versions` 배열은 거부하며, 버전 매핑은 완료된 복원 저널의 정확한 실행·계획·순번·암호화 컨텍스트를 대조한 뒤에만 사용한다.
 
-결과는 각 테이블의 원천·복원점, S3 버전·삭제 마커와 객체 바이트 일치 여부를 묶어 확인하고 건수와 복원점만 출력한다. 애플리케이션 참조 무결성, Deletion Registry 재적용과 각 저장소 잔존 검증은 별도의 복구 승인 증거다.
+호출할 검토된 읽기 세션에는 테이블 메타데이터, 고정된 복원 저널 파티션의 읽기, 해당 매핑 키의 제한된 복호화, 원천·격리 S3 버전 목록과 대상 버전 조회가 필요하다. 이 변경은 역할이나 버킷 정책을 생성·완화하지 않는다. 복제 역할은 저널 매핑을 읽도록 구성돼 있지 않으며, 기존 격리 설정은 별도 점검 세션을 허용하지 않는다. 실제 역할 준비 및 적용은 별도 검토한다.
+
+결과는 각 테이블의 원천·복원점, 저널과 S3 버전·삭제 마커·객체 바이트를 대조하고 건수와 복원점만 출력한다. 이 검사는 복제본에서 삭제를 재적용하기 전 단계다. Deletion Registry 재적용과 잔존 검증, 환경 개방은 별도다.
 수집 격리 버킷은 `FoodtechMinimalDataFlow-dev`에 S3 관리형 암호화·공개 차단·TLS 강제·RETAIN으로 정의하고 `IngestionDlqBucketName`으로 출력한다. 이 정의는 아직 배포되지 않았다.
 
 수집 어댑터 Task 역할은 데이터 흐름 테이블의 조회·기록, `STREAM#` 파티션의 순서 복구 항목 삭제, Ordered FIFO 전송과 격리 버킷 `ingestion/` 객체 저장 권한을 갖도록 정의한다. CDK 합성과 합성 정책의 허용·거부 시뮬레이션만 확인했으며 아직 배포되지 않았다. 실제 ECS 실행 및 조직 정책 검증도 남았다.

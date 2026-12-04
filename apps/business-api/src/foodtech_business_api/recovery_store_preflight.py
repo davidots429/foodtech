@@ -14,7 +14,8 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .dynamodb_restore_verification import verify_restored_table
-from .s3_restore_verification import S3RecoveryVersionMapping, verify_s3_recovery_point
+from .s3_recovery_journal import S3RecoveryJournal, S3RecoveryJournalConflict
+from .s3_restore_verification import plan_s3_recovery, verify_s3_recovery_point
 
 REGION = "ap-southeast-2"
 CORE_SOURCES = {
@@ -41,7 +42,11 @@ class RecoveryStoreSet:
     source_bucket: str = field(repr=False)
     restored_bucket: str = field(repr=False)
     prefix: str = field(repr=False)
-    versions: tuple[S3RecoveryVersionMapping, ...] = field(repr=False)
+    attempt_id: str = field(repr=False)
+    plan_digest: str = field(repr=False)
+    mapping_key_arn: str = field(repr=False)
+    restored_key_arn: str = field(repr=False)
+    max_steps: int
 
     @classmethod
     def from_manifest(cls, manifest):
@@ -80,19 +85,37 @@ class RecoveryStoreSet:
                        for name in (source_bucket, restored_bucket))
                 or len(prefix) > 900 or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)+", prefix)):
             raise ValueError("invalid isolated S3 scope")
-        if not isinstance(objects["versions"], list):
-            raise ValueError("explicit S3 version mapping is required")
-        versions = tuple(S3RecoveryVersionMapping(
-            row["key"], row["source_version_id"], row["restored_version_id"]) for row in objects["versions"])
-        return cls(account, restore_at, tuple(bindings), source_bucket, restored_bucket, prefix, versions)
+        if set(objects) != {"source_bucket", "restored_bucket", "prefix", "journal_attempt_id",
+                            "replay_plan_digest", "mapping_key_arn", "restored_key_arn", "max_steps"}:
+            raise ValueError("verified S3 journal scope is required instead of a supplied version map")
+        attempt_id, digest = objects["journal_attempt_id"], objects["replay_plan_digest"]
+        mapping_key, restored_key = objects["mapping_key_arn"], objects["restored_key_arn"]
+        max_steps = objects["max_steps"]
+        key_pattern = rf"arn:aws:kms:{REGION}:{account}:key/(?:[a-f0-9-]{{36}}|mrk-[a-f0-9]{{32}})"
+        if (str(UUID(attempt_id)) != attempt_id or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or mapping_key == restored_key or any(not re.fullmatch(key_pattern, key)
+                                                      for key in (mapping_key, restored_key))
+                or type(max_steps) is not int or not 1 <= max_steps <= 10000):
+            raise ValueError("invalid reviewed S3 replay journal scope")
+        return cls(account, restore_at, tuple(bindings), source_bucket, restored_bucket, prefix,
+                   attempt_id, digest, mapping_key, restored_key, max_steps)
 
-    def verify(self, *, dynamodb, s3):
+    def verify(self, *, dynamodb, s3, kms):
         for source, restored in self.tables:
             verify_restored_table(dynamodb, source_arn=source, restored_arn=restored, restore_at=self.restore_at)
-        objects = verify_s3_recovery_point(
-            s3, source_bucket=self.source_bucket, restored_bucket=self.restored_bucket,
-            expected_owner=self.account, prefix=self.prefix, restore_at=self.restore_at, versions=self.versions,
-        )
+        scope = {"source_bucket": self.source_bucket, "restored_bucket": self.restored_bucket,
+                 "expected_owner": self.account, "prefix": self.prefix, "restore_at": self.restore_at,
+                 "max_history": self.max_steps}
+        plan = plan_s3_recovery(s3, **scope)
+        table_arn = f"arn:aws:dynamodb:{REGION}:{self.account}:table/foodtech-deletion-progress-dev"
+        journal = S3RecoveryJournal(client=dynamodb, table_arn=table_arn, key_arn=self.mapping_key_arn,
+                                    kms_client=kms)
+        options = {"attempt_id": self.attempt_id, "plan": plan, "expected_digest": self.plan_digest,
+                   "restored_kms_key": self.restored_key_arn, "max_steps": self.max_steps}
+        versions = journal.read_verified(**options)
+        objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan)
+        if journal.read_verified(**options) != versions:
+            raise S3RecoveryJournalConflict("S3 recovery journal changed during verification")
         return {
             "status": "STORE_PROVENANCE_VERIFIED",
             "restore_at": self.restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -118,8 +141,9 @@ def main():
             raise ValueError("caller account does not match the reviewed set")
         result = scope.verify(
             dynamodb=session.client("dynamodb", config=config), s3=session.client("s3", config=config),
+            kms=session.client("kms", config=config),
         )
-    except (OSError, TypeError, ValueError, KeyError, AttributeError, BotoCoreError, ClientError):
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, BotoCoreError, ClientError, S3RecoveryJournalConflict):
         print("Recovery store provenance verification failed.", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))

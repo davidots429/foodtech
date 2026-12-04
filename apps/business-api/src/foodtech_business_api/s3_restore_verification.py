@@ -114,10 +114,14 @@ class S3RecoveryVersionMapping:
     restored_version_id: str = field(repr=False)
 
 
-def _source_history_at(client, bucket, owner, prefix, restore_at):
+def _source_history_at(client, bucket, owner, prefix, restore_at, max_history=None):
+    if max_history is not None and (type(max_history) is not int or not 1 <= max_history <= 10000):
+        raise ValueError("invalid S3 version history bound")
     history = {}
     seen = set()
     for row, marker in list_s3_versions(client, bucket, owner, prefix):
+        if max_history is not None and len(seen) >= max_history:
+            raise S3RestoreVerificationError("S3 source history exceeds the reviewed bound")
         stamp = row.get("LastModified")
         key, version = row["Key"], row["VersionId"]
         identity = (key, version)
@@ -163,12 +167,12 @@ class S3RecoveryPlan:
 
 
 def plan_s3_recovery(client, *, source_bucket: str, restored_bucket: str, expected_owner: str,
-                     prefix: str, restore_at: datetime) -> S3RecoveryPlan:
+                     prefix: str, restore_at: datetime, max_history: int | None = None) -> S3RecoveryPlan:
     """Plan oldest-first version and marker replay for each key, with no writes."""
     _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
     if not aware_timestamp(restore_at):
         raise ValueError("explicit S3 recovery point required")
-    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at)
+    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at, max_history)
     return S3RecoveryPlan(source_bucket, restored_bucket, expected_owner, prefix, restore_at, _recovery_steps(history))
 
 
@@ -205,7 +209,7 @@ def _version_digest(client, bucket, owner, key, version):
 def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str, expected_owner: str,
                              prefix: str, restore_at: datetime,
                              versions: tuple[S3RecoveryVersionMapping, ...],
-                             plan: S3RecoveryPlan | None = None) -> S3RestoreInventory:
+                             plan: S3RecoveryPlan | None = None, max_history: int | None = None) -> S3RestoreInventory:
     """Match retained versions and object bytes at the cutoff to the destination."""
     _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
     if not aware_timestamp(restore_at) or not isinstance(versions, tuple):
@@ -231,7 +235,7 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
         if not isinstance(plan, S3RecoveryPlan) or (
                 plan.source_bucket, plan.restored_bucket, plan.expected_owner, plan.prefix, plan.restore_at) != scope:
             raise ValueError("S3 recovery plan is outside the expected scope")
-    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at)
+    history = _source_history_at(client, source_bucket, expected_owner, prefix, restore_at, max_history)
     selected = _source_versions_at(history)
     if plan is not None:
         # Rebuild order against the same source listing used to validate the mapping.
