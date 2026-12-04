@@ -5,6 +5,7 @@ import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
+import { verificationScope } from "./s3-recovery-verification-scope.js";
 import { deletionAuditObjectScope, deletionAuditPublisherRoleName } from "./deletion-audit-publisher-access.js";
 
 /** Development network and image destination only; never starts a workload. */
@@ -36,10 +37,10 @@ export class RuntimeFoundationStack extends Stack {
       throw new Error("private REST collection networking requires the development project region");
     }
     const recoveryMode = this.node.tryGetContext("runtimeS3RecoveryMode") ?? "disabled";
-    if (recoveryMode !== "disabled" && recoveryMode !== "isolated-replay") {
-      throw new Error("runtimeS3RecoveryMode must be disabled or isolated-replay");
+    if (recoveryMode !== "disabled" && recoveryMode !== "isolated-replay" && recoveryMode !== "isolated-verify") {
+      throw new Error("runtimeS3RecoveryMode must be disabled, isolated-replay or isolated-verify");
     }
-    if (recoveryMode === "isolated-replay" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
+    if (recoveryMode !== "disabled" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
       throw new Error("S3 recovery networking requires the development project region");
     }
     const auditMode = this.node.tryGetContext("runtimeDeletionAuditMode") ?? "disabled";
@@ -48,6 +49,9 @@ export class RuntimeFoundationStack extends Stack {
     }
     if (auditMode === "private-resume" && (stage !== "dev" || this.region !== "ap-southeast-2")) {
       throw new Error("deletion audit networking requires the development project region");
+    }
+    if (recoveryMode === "isolated-verify" && (collectionMode !== "disabled" || auditMode !== "disabled")) {
+      throw new Error("S3 recovery verification networking cannot be combined with another workload");
     }
     const zone = new CfnParameter(this, "AvailabilityZone", {
       type: "AWS::EC2::AvailabilityZone::Name",
@@ -79,7 +83,7 @@ export class RuntimeFoundationStack extends Stack {
       "ai-credential-vault", "identity-vault", "link-capsule", "deletion-registry", "deletion-progress", "tier-requests",
       "source-access"];
     // Endpoint resource policies are an additional boundary, not role grants.
-    dynamo.addToPolicy(new iam.PolicyStatement({
+    if (recoveryMode !== "isolated-verify") dynamo.addToPolicy(new iam.PolicyStatement({
       principals: [new iam.AnyPrincipal()],
       // Runtime startup verifies table metadata before any workload processing.
       actions: ["dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:PutItem",
@@ -90,7 +94,9 @@ export class RuntimeFoundationStack extends Stack {
       }), conditions: { StringEquals: { "aws:PrincipalAccount": this.account } },
     }));
     (dynamo.node.defaultChild as ec2.CfnVPCEndpoint).addMetadata("com.aws.cloudformation.Context", {
-      why: "Permit runtime table verification and reviewed work through the private route without granting role permissions",
+      why: recoveryMode === "isolated-verify"
+        ? "Restrict isolated checkpoint reads and restore metadata checks to one verifier"
+        : "Permit runtime table verification and reviewed work through the private route without granting role permissions",
       must: ["Same-account named project tables only; no table administration", "Keep task IAM and principal-key restrictions independent"],
     });
     const s3 = vpc.addGatewayEndpoint("ImageLayerEndpoint", {
@@ -119,6 +125,28 @@ export class RuntimeFoundationStack extends Stack {
       add("RecoveryReadVersions", ["s3:GetObjectVersion"], [`${sourceBucket}/${prefix}*`, `${restoreBucket}/${prefix}*`]);
       add("RecoveryRestoreObjects", ["s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObject"],
           [`${restoreBucket}/${prefix}*`]);
+    }
+
+    if (recoveryMode === "isolated-verify") {
+      const scope = verificationScope(this, stage);
+      const principal = { "aws:PrincipalArn": scope.taskRole };
+      const bucketOwner = { ...principal, "aws:ResourceAccount": this.account };
+      const reviewedBuckets = [scope.sourceBucketArn, scope.restoredBucketArn];
+      const principals = [new iam.AnyPrincipal()];
+      s3.addToPolicy(new iam.PolicyStatement({ sid: "VerifyBucketVersioning", principals,
+        actions: ["s3:GetBucketVersioning"], resources: reviewedBuckets, conditions: { StringEquals: bucketOwner } }));
+      s3.addToPolicy(new iam.PolicyStatement({ sid: "VerifyVersionList", principals,
+        actions: ["s3:ListBucketVersions"], resources: reviewedBuckets,
+        conditions: { StringEquals: { ...bucketOwner, "s3:prefix": scope.prefix } } }));
+      s3.addToPolicy(new iam.PolicyStatement({ sid: "VerifyVersionReads", principals, actions: ["s3:GetObjectVersion"],
+        resources: [scope.sourceObjectArn, scope.restoredObjectArn], conditions: { StringEquals: bucketOwner } }));
+      dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyRestoreOrigin", principals,
+        actions: ["dynamodb:DescribeTable"], resources: Object.values(scope.tables).map(table => table.restored_arn),
+        conditions: { StringEquals: principal } }));
+      dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyBucketJournal", principals,
+        actions: ["dynamodb:GetItem", "dynamodb:Query"], resources: [scope.progress],
+        conditions: { StringEquals: principal, "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": [scope.journalPk] },
+          Null: { "dynamodb:LeadingKeys": "false" } } }));
     }
 
     if (auditMode === "private-resume") {

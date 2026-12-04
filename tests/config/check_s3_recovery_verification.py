@@ -1,0 +1,91 @@
+"""Check the exact verifier IAM, isolated bucket and endpoint boundaries together."""
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+
+def resources(file, kind):
+    return [row["Properties"] for row in json.loads(Path(file).read_text())["Resources"].values() if row["Type"] == kind]
+
+
+def action_set(statements):
+    return {action for statement in statements for action in as_list(statement.get("Action", []))}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else [value]
+
+
+task, bucket, network = sys.argv[1:]
+roles = resources(task, "AWS::IAM::Role")
+assert len(roles) == 2 and all(role["PermissionsBoundary"] in role["ManagedPolicyArns"] for role in roles)
+for role in roles:
+    trust, = role["AssumeRolePolicyDocument"]["Statement"]
+    assert trust["Principal"] == {"Service": "ecs-tasks.amazonaws.com"}
+    assert trust["Condition"] == {"StringEquals": {"aws:SourceAccount": "123456789012"},
+        "ArnLike": {"aws:SourceArn": "arn:aws:ecs:ap-southeast-2:123456789012:*"}}
+policies = [item["PolicyDocument"]["Statement"] for item in resources(task, "AWS::IAM::ManagedPolicy")]
+reader, = [items for items in policies if "dynamodb:Query" in action_set(items)]
+assert action_set(reader) == {"s3:GetBucketVersioning", "s3:ListBucketVersions", "s3:GetObjectVersion",
+                             "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:Query", "kms:Decrypt",
+                             "sts:GetCallerIdentity"}
+deny, = [item for item in reader if item["Effect"] == "Deny"]
+assert set(deny["NotAction"]) == action_set(reader)
+assert deny["Resource"] == "*"
+worker, = resources(task, "AWS::ECS::TaskDefinition")
+assert not resources(task, "AWS::ECS::Service") and not resources(task, "AWS::Events::Rule")
+container, = worker["ContainerDefinitions"]
+assert container["EntryPoint"] == ["python", "-m", "foodtech_business_api.s3_recovery_verification_worker"]
+assert container["ReadonlyRootFilesystem"] and not container["Privileged"]
+assert container["LinuxParameters"] == {"Capabilities": {"Drop": ["ALL"]}}
+assert container["User"] == "10001:10001" and "@sha256:" in container["Image"]
+env = {row["Name"]: row["Value"] for row in container["Environment"]}
+assert env["FOODTECH_S3_VERIFY_MAX_BYTES"] == "1048576"
+raw = env["FOODTECH_S3_VERIFY_MANIFEST"]
+assert env["FOODTECH_S3_VERIFY_MANIFEST_SHA256"] == hashlib.sha256(raw.encode()).hexdigest()
+manifest = json.loads(raw)
+objects = manifest["s3"]
+assert set(manifest["tables"]) == {"identity_vault", "link_capsule", "billing_ledger", "auth", "prompts"}
+tables = {row["restored_arn"] for row in manifest["tables"].values()}
+scope = {row["Sid"]: row for row in reader}
+assert set(as_list(scope["DescribeReviewedRestores"]["Resource"])) == tables
+journal = scope["ReadThisBucketJournal"]
+assert journal["Condition"]["Null"] == {"dynamodb:LeadingKeys": "false"}
+bucket_id = json.dumps([manifest["account"], objects["restored_bucket"]], separators=(",", ":")).encode()
+journal_pk = "S3_RECOVERY#" + hashlib.sha256(bucket_id).hexdigest()
+assert as_list(journal["Condition"]["ForAllValues:StringEquals"]["dynamodb:LeadingKeys"]) == [journal_pk]
+assert scope["DecryptReviewedReplayMappings"]["Condition"]["StringEquals"]["kms:EncryptionContext:plan_digest"] == objects["replay_plan_digest"]
+assert scope["DecryptReviewedReplayMappings"]["Condition"]["StringEquals"]["kms:EncryptionContext:attempt_id"] == objects["journal_attempt_id"]
+assert scope["DecryptReviewedReplayMappings"]["Condition"]["Null"] == {"kms:EncryptionContext:index": "false", "kms:ViaService": "true"}
+assert scope["ListExactReviewedPrefix"]["Condition"]["StringEquals"]["s3:prefix"] == objects["prefix"]
+assert set(as_list(scope["ReadOnlyVersionedObjects"]["Resource"])) == {
+    f"arn:aws:s3:::{objects[name]}/{objects['prefix']}*" for name in ("source_bucket", "restored_bucket")}
+
+policy, = resources(bucket, "AWS::S3::BucketPolicy")
+denies = {row.get("Sid"): row for row in policy["PolicyDocument"]["Statement"]}
+task_arn = "arn:aws:iam::123456789012:role/foodtech-s3-recovery-verify-task-dev"
+assert all(row["Effect"] == "Deny" for row in denies.values())
+for sid in ("OnlyVerifierListsVersions", "OnlyVerifierReadsVersions"):
+    assert denies[sid]["Condition"] == {"ArnNotEquals": {"aws:PrincipalArn": task_arn}}
+assert denies["VerifierListsReviewedPrefixOnly"]["Condition"]["StringNotEquals"] == {"s3:prefix": objects["prefix"]}
+for unconditional in ("BlockUnversionedReads", "BlockLatestReadsAndTags", "RestrictReplayWrites",
+                      "PreventPurgeAndUntrackedMutation", "KeepVersioningAndRetentionStable"):
+    assert "Condition" not in denies[unconditional]
+assert "s3:DeleteObjectVersion" in denies["PreventPurgeAndUntrackedMutation"]["Action"]
+bucket_props, = resources(bucket, "AWS::S3::Bucket")
+assert bucket_props["VersioningConfiguration"]["Status"] == "Enabled"
+assert all(bucket_props["PublicAccessBlockConfiguration"].values())
+
+endpoints = resources(network, "AWS::EC2::VPCEndpoint")
+assert len(endpoints) == 2
+indexed = {entry.get("Sid"): entry for endpoint in endpoints for entry in endpoint["PolicyDocument"]["Statement"]}
+assert len(indexed) == 6
+for sid in ("VerifyBucketVersioning", "VerifyVersionList", "VerifyVersionReads", "VerifyRestoreOrigin", "VerifyBucketJournal"):
+    assert indexed[sid]["Condition"]["StringEquals"]["aws:PrincipalArn"] == task_arn
+assert set(as_list(indexed["VerifyRestoreOrigin"]["Resource"])) == tables
+assert indexed["VerifyBucketJournal"]["Resource"] == journal["Resource"]
+assert indexed["VerifyBucketJournal"]["Condition"]["ForAllValues:StringEquals"] == journal["Condition"]["ForAllValues:StringEquals"]
+assert "dynamodb:Scan" not in action_set(indexed.values())
+assert "s3:PutObject" not in action_set(indexed.values())
+print("Dedicated S3 recovery verifier task, role boundary, bucket phase and private endpoints match.")

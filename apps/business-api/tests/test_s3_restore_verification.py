@@ -12,7 +12,7 @@ from botocore.stub import Stubber
 from foodtech_business_api.s3_recovery_replay import replay_s3_recovery
 from foodtech_business_api.s3_restore_verification import (
     RestoredS3Version, S3RecoveryVersionMapping, S3RestoreInventory, S3RestoreVerificationError,
-    S3RecoveryStep, plan_s3_recovery, verify_s3_recovery_point, verify_s3_restored_versions,
+    S3RecoveryStep, _version_digest, plan_s3_recovery, verify_s3_recovery_point, verify_s3_restored_versions,
 )
 
 
@@ -36,6 +36,35 @@ class S3RestoreVerificationTests(unittest.TestCase):
 
     def enable(self, stub):
         stub.add_response("get_bucket_versioning", {"Status": "Enabled"}, self.bucket)
+
+    def test_aggregate_object_budget_stops_before_second_get(self):
+        first = {"Bucket": self.buckets["source_bucket"], "ExpectedBucketOwner": self.buckets["expected_owner"],
+                 "Key": self.key, "VersionId": "version"}
+        second = {**first, "Bucket": self.buckets["restored_bucket"], "VersionId": "copy"}
+        content = b"four"
+        remaining = [7]
+        with Stubber(self.client) as stub:
+            stub.add_response("head_object", {"VersionId": "version", "ContentLength": 4}, first)
+            stub.add_response("get_object", {"VersionId": "version", "ContentLength": 4,
+                "Body": StreamingBody(BytesIO(content), 4)}, first)
+            stub.add_response("head_object", {"VersionId": "copy", "ContentLength": 4}, second)
+            _version_digest(self.client, first["Bucket"], first["ExpectedBucketOwner"], self.key, "version", remaining)
+            self.assertEqual(remaining, [3])
+            with self.assertRaisesRegex(S3RestoreVerificationError, "byte bound exceeded"):
+                _version_digest(self.client, second["Bucket"], second["ExpectedBucketOwner"], self.key, "copy", remaining)
+            stub.assert_no_pending_responses()
+
+    def test_object_size_drift_is_rejected_and_body_is_closed(self):
+        params = {**self.bucket, "Key": self.key, "VersionId": "old"}
+        raw = BytesIO(b"content")
+        with Stubber(self.client) as stub:
+            stub.add_response("head_object", {"VersionId": "old", "ContentLength": 6}, params)
+            stub.add_response("get_object", {"VersionId": "old", "ContentLength": 7,
+                "Body": StreamingBody(raw, 7)}, params)
+            with self.assertRaisesRegex(S3RestoreVerificationError, "differs"):
+                _version_digest(self.client, params["Bucket"], params["ExpectedBucketOwner"], self.key, "old", [10])
+            self.assertTrue(raw.closed)
+            stub.assert_no_pending_responses()
 
     def test_exact_object_versions_and_delete_markers_across_both_markers(self):
         with Stubber(self.client) as stub:

@@ -190,17 +190,34 @@ def _recovery_steps(history):
     return tuple(steps)
 
 
-def _version_digest(client, bucket, owner, key, version):
-    result = client.get_object(Bucket=bucket, ExpectedBucketOwner=owner, Key=key, VersionId=version)
+def _version_digest(client, bucket, owner, key, version, remaining=None):
+    identity = {"Bucket": bucket, "ExpectedBucketOwner": owner, "Key": key, "VersionId": version}
+    if remaining is not None:
+        metadata = client.head_object(**identity)
+        size = metadata.get("ContentLength")
+        if (metadata.get("VersionId") != version or metadata.get("DeleteMarker") is True
+                or type(size) is not int or not 0 <= size <= remaining[0]):
+            raise S3RestoreVerificationError("S3 verification byte bound exceeded or unavailable")
+    result = client.get_object(**identity)
     body = result.get("Body")
     if body is None:
         raise S3RestoreVerificationError("S3 object version content is unavailable")
     try:
         if result.get("VersionId") != version or result.get("DeleteMarker") is True:
             raise S3RestoreVerificationError("unexpected S3 object version content")
+        if remaining is not None and (type(result.get("ContentLength")) is not int or result["ContentLength"] != size):
+            raise S3RestoreVerificationError("S3 object size differs from its version metadata")
         digest = hashlib.sha256()
+        count = 0
         for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+            count += len(chunk)
+            if remaining is not None and count > size:
+                raise S3RestoreVerificationError("S3 object exceeded its reviewed size")
             digest.update(chunk)
+        if remaining is not None:
+            if count != size:
+                raise S3RestoreVerificationError("S3 object length could not be verified")
+            remaining[0] -= count
         return digest.digest()
     finally:
         body.close()
@@ -209,11 +226,16 @@ def _version_digest(client, bucket, owner, key, version):
 def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str, expected_owner: str,
                              prefix: str, restore_at: datetime,
                              versions: tuple[S3RecoveryVersionMapping, ...],
-                             plan: S3RecoveryPlan | None = None, max_history: int | None = None) -> S3RestoreInventory:
+                             plan: S3RecoveryPlan | None = None, max_history: int | None = None,
+                             max_object_bytes: int | None = None) -> S3RestoreInventory:
     """Match retained versions and object bytes at the cutoff to the destination."""
     _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
     if not aware_timestamp(restore_at) or not isinstance(versions, tuple):
         raise ValueError("explicit version mapping and recovery point required")
+
+    if max_object_bytes is not None and (type(max_object_bytes) is not int or max_object_bytes <= 0):
+        raise ValueError("positive S3 verification byte bound required")
+    remaining = [max_object_bytes] if max_object_bytes is not None else None
 
     mapping = {}
     restored_ids = set()
@@ -251,8 +273,8 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
     for (key, source_version), (marker, _) in selected.items():
         if marker:
             continue
-        source_digest = _version_digest(client, source_bucket, expected_owner, key, source_version)
-        restored_digest = _version_digest(client, restored_bucket, expected_owner, key, mapping[key, source_version])
+        source_digest = _version_digest(client, source_bucket, expected_owner, key, source_version, remaining)
+        restored_digest = _version_digest(client, restored_bucket, expected_owner, key, mapping[key, source_version], remaining)
         if source_digest != restored_digest:
             raise S3RestoreVerificationError("restored S3 object bytes differ from the original version")
     return inventory

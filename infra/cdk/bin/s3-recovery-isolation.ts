@@ -4,6 +4,7 @@ import * as kms from "aws-cdk-lib/aws-kms";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
+import { verificationRoleName } from "./s3-recovery-verification-scope.js";
 
 /** Isolated replay destination. Application access is never enabled here. */
 export class S3RecoveryIsolationStack extends Stack {
@@ -12,7 +13,7 @@ export class S3RecoveryIsolationStack extends Stack {
     if (stage !== "dev" || Token.isUnresolved(this.account) || !/^[0-9]{12}$/.test(this.account) || this.region !== "ap-southeast-2") {
       throw new Error("S3 recovery isolation requires dev and an explicit regional account");
     }
-    const { restored } = reviewedS3RecoveryScope(this);
+    const { restored, prefix } = reviewedS3RecoveryScope(this);
     const keyArn = this.node.tryGetContext("s3RecoveryRestoredKeyArn");
     const keyPattern = new RegExp(`^arn:aws:kms:${this.region}:${this.account}:key/(?:[a-f0-9-]{36}|mrk-[a-f0-9]{32})$`);
     if (typeof keyArn !== "string" || !keyPattern.test(keyArn)) {
@@ -21,6 +22,11 @@ export class S3RecoveryIsolationStack extends Stack {
     const replayWrites = this.node.tryGetContext("s3RecoveryReplayWrites") ?? "false";
     if (replayWrites !== "true" && replayWrites !== "false") {
       throw new Error("s3RecoveryReplayWrites must be true or false");
+    }
+
+    const verify = this.node.tryGetContext("s3RecoveryVerificationReads") ?? "false";
+    if ((verify !== "true" && verify !== "false") || (verify === "true" && replayWrites === "true")) {
+      throw new Error("S3 verification reads and replay writes must be separate modes");
     }
 
     const key = kms.Key.fromKeyArn(this, "ReviewedStorageKey", keyArn);
@@ -40,10 +46,25 @@ export class S3RecoveryIsolationStack extends Stack {
     }));
     const otherPrincipal = { ArnNotEquals: { "aws:PrincipalArn": role } };
     const objects = [bucket.arnForObjects("*")];
-    deny({ sid: "OnlyRestorerListsObjects", actions: ["s3:ListBucket", "s3:ListBucketVersions"],
-      resources: [bucket.bucketArn], conditions: otherPrincipal });
-    deny({ sid: "OnlyRestorerReadsObjects", actions: ["s3:GetObject", "s3:GetObjectVersion",
-      "s3:GetObjectTagging", "s3:GetObjectVersionTagging"], resources: objects, conditions: otherPrincipal });
+    if (verify === "true") {
+      const verifier = `arn:aws:iam::${this.account}:role/${verificationRoleName}`;
+      const otherVerifier = { ArnNotEquals: { "aws:PrincipalArn": verifier } };
+      const isVerifier = { ArnEquals: { "aws:PrincipalArn": verifier } };
+      deny({ sid: "BlockUnversionedReads", actions: ["s3:ListBucket"], resources: [bucket.bucketArn] });
+      deny({ sid: "BlockLatestReadsAndTags", actions: ["s3:GetObject", "s3:GetObjectTagging", "s3:GetObjectVersionTagging"],
+        resources: objects });
+      deny({ sid: "OnlyVerifierListsVersions", actions: ["s3:ListBucketVersions"],
+        resources: [bucket.bucketArn], conditions: otherVerifier });
+      deny({ sid: "OnlyVerifierReadsVersions", actions: ["s3:GetObjectVersion"],
+        resources: objects, conditions: otherVerifier });
+      deny({ sid: "VerifierListsReviewedPrefixOnly", actions: ["s3:ListBucketVersions"],
+        resources: [bucket.bucketArn], conditions: { ...isVerifier, StringNotEquals: { "s3:prefix": prefix } } });
+    } else {
+      deny({ sid: "OnlyRestorerListsObjects", actions: ["s3:ListBucket", "s3:ListBucketVersions"],
+        resources: [bucket.bucketArn], conditions: otherPrincipal });
+      deny({ sid: "OnlyRestorerReadsObjects", actions: ["s3:GetObject", "s3:GetObjectVersion",
+        "s3:GetObjectTagging", "s3:GetObjectVersionTagging"], resources: objects, conditions: otherPrincipal });
+    }
     deny({ sid: "RestrictReplayWrites", actions: ["s3:PutObject", "s3:DeleteObject", "s3:PutObjectTagging"],
       resources: objects, conditions: replayWrites === "true" ? otherPrincipal : undefined });
     deny({ sid: "PreventPurgeAndUntrackedMutation",
