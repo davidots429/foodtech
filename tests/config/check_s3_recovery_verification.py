@@ -153,7 +153,9 @@ if synthetic:
         assert source["VersioningConfiguration"]["Status"] == "Enabled"
         bp, = resources(template, "AWS::S3::BucketPolicy")
         policy = {row.get("Sid"): row for row in bp["PolicyDocument"]["Statement"]}
-        assert "s3:DeleteObjectVersion" in as_list(policy["SyntheticObjectVersionsStayIntact"]["Action"])
+        assert policy["OnlyReviewedCleanupRoleDeletesVersions"]["Action"] == "s3:DeleteObjectVersion"
+        assert "Condition" not in policy["OnlyReviewedCleanupRoleDeletesVersions"]
+        assert not resources(template, "AWS::IAM::ManagedPolicy")
         assert (policy["SyntheticObjectWritesRequireReviewedSeeder"].get("Condition") is None) == (expected_mode == "closed")
 else:
     assert journal["Resource"].endswith(":table/foodtech-deletion-progress-dev")

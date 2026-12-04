@@ -56,6 +56,31 @@ def fixture_put_request(account, run, purpose, phase):
             "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "NONE"}
 
 
+def fixture_s3_seed_requests(account, run, key_arn, phase):
+    """Build the only approved synthetic source writes, without sending requests."""
+    if (not isinstance(account, str) or not re.fullmatch(r"[0-9]{12}", account)
+            or not isinstance(run, str) or str(UUID(run)) != run
+            or not isinstance(key_arn, str) or not re.fullmatch(
+                rf"arn:aws:kms:{REGION}:{account}:key/(?:[a-f0-9-]{{36}}|mrk-[a-f0-9]{{32}})", key_arn)):
+        raise ValueError("exact synthetic seed account, run and source storage key required")
+    source, _ = fixture_buckets(run)
+    bound = {"Bucket": source, "ExpectedBucketOwner": account}
+    writes = {
+        "BEFORE": (("replaced.txt", b"synthetic-replaced-v1"), ("replaced.txt", b"synthetic-replaced-v2"),
+                   ("deleted.txt", b"synthetic-deleted-v1"), ("deleted.txt", None)),
+        "AFTER": (("replaced.txt", b"synthetic-after-cutoff"),),
+    }
+    if phase not in writes:
+        raise ValueError("unknown synthetic restore marker")
+    requests = []
+    for name, body in writes[phase]:
+        fields = {**bound, "Key": PREFIX + name}
+        requests.append(("delete_object", fields) if body is None else ("put_object", {
+            **fields, "Body": body, "ServerSideEncryption": "aws:kms", "SSEKMSKeyId": key_arn,
+        }))
+    return tuple(requests)
+
+
 def verify_fixture_tables(client, account, run):
     """Prove complete exact source and restored contents, not approximate ItemCount."""
     for purpose, table in fixture_tables(account, run).items():

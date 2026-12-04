@@ -25,6 +25,7 @@ export function reviewedS3RecoveryScope(scope: Construct) {
   const synthetic = fixtureMode === "true";
   const { account, region } = Stack.of(scope);
   let journalName = "foodtech-deletion-progress-dev";
+  let fixtureRun: string | undefined;
   if (synthetic) {
     const run = scope.node.tryGetContext("s3RecoveryVerificationSetId");
     if (typeof run !== "string" || !canonicalFixtureId.test(run)) throw new Error("Exact synthetic restore run required");
@@ -33,12 +34,13 @@ export function reviewedS3RecoveryScope(scope: Construct) {
       throw new Error("S3 recovery fixture buckets and prefix must match the explicit same-run scope");
     }
     journalName = names.journalName;
+    fixtureRun = run;
   } else if (source.startsWith("foodtech-rf-") || restored.startsWith("foodtech-rf-")) {
     throw new Error("S3 recovery fixture buckets require explicit synthetic scope");
   }
   const journalArn = `arn:aws:dynamodb:${region}:${account}:table/${journalName}`;
   const journalPk = "S3_RECOVERY#" + createHash("sha256").update(JSON.stringify([account, restored])).digest("hex");
-  return { source, restored, prefix, synthetic, journalName, journalArn, journalPk };
+  return { source, restored, prefix, synthetic, journalName, journalArn, journalPk, run: fixtureRun };
 }
 
 /** Opt-in role definitions for one reviewed recovery destination and scope. */

@@ -79,3 +79,54 @@ python3 ../../tests/config/check_s3_recovery_verification.py \
   "$tmp/fixture-network/$network.template.json" "$tmp/fixture-closed/$fixture.template.json" "$tmp/fixture-seed/$fixture.template.json" \
   "$tmp/fixture-access/$access.template.json" "$tmp/fixture-replay/$network.template.json" \
   "$tmp/fixture-runtime/$runtime.template.json"
+
+receipt_inventory=$(python3 - "$fixture_id" <<'PYFIXTURES'
+import json, sys
+run = sys.argv[1]
+def rows(phase, n):
+    return [{"key": "trial/restore-v1/" + name, "version_id": phase + str(i), "delete_marker": kind}
+            for i, (name, kind) in enumerate([("replaced.txt", False)] * n + [("deleted.txt", False), ("deleted.txt", True)])]
+print(json.dumps({f"foodtech-rf-{run}-src-dev": rows("src", 3), f"foodtech-rf-{run}-dst-dev": rows("dst", 2)}))
+PYFIXTURES
+)
+cleanup_flags=(
+  -c "s3RecoverySyntheticCleanupVersions=$receipt_inventory"
+  -c s3RecoverySyntheticCleanupOperatorRoleArn=arn:aws:iam::123456789012:role/local-reviewed-cleaner
+)
+synth "$fixture" cleanup-source -c provisionSyntheticRestoreFixture=true "${cleanup_flags[@]}"
+synth "$isolation" cleanup-target -c provisionS3RecoveryIsolation=true "${cleanup_flags[@]}"
+if synth "$isolation" cleanup-replay -c provisionS3RecoveryIsolation=true "${cleanup_flags[@]}" \
+  -c s3RecoveryReplayWrites=true 2>"$tmp/rejection"; then
+  echo 'Allowed replay alongside cleanup'; exit 1
+fi
+grep -q 'cleanup cannot be combined' "$tmp/rejection"
+if synth "$isolation" cleanup-verifier -c provisionS3RecoveryIsolation=true "${cleanup_flags[@]}" \
+  -c s3RecoveryVerificationReads=true 2>"$tmp/rejection"; then
+  echo 'Allowed verification alongside cleanup'; exit 1
+fi
+grep -q 'cleanup cannot be combined' "$tmp/rejection"
+if synth "$fixture" cleanup-seed -c provisionSyntheticRestoreFixture=true "${cleanup_flags[@]}" \
+  -c s3RecoverySyntheticSeedWrites=true -c s3RecoverySyntheticSeederRoleArn=arn:aws:iam::123456789012:role/seeder \
+  2>"$tmp/rejection"; then
+  echo 'Allowed seeding alongside cleanup'; exit 1
+fi
+grep -q 'seeding and cleanup must be separate' "$tmp/rejection"
+if synth "$isolation" cleanup-ordinary -c provisionS3RecoveryIsolation=true "${cleanup_flags[@]}" \
+  -c s3RecoveryVerificationSynthetic=false -c s3RecoverySourceBucket=foodtech-synthetic-source-dev \
+  -c s3RecoveryRestoredBucket=foodtech-synthetic-restore-dev -c s3RecoveryObjectPrefix=sample/history/ \
+  2>"$tmp/rejection"; then
+  echo 'Allowed cleanup for ordinary recovery buckets'; exit 1
+fi
+grep -q 'cleanup requires one exact fixture' "$tmp/rejection"
+if synth "$fixture" cleanup-incomplete -c provisionSyntheticRestoreFixture=true "${cleanup_flags[@]}" \
+  -c "s3RecoverySyntheticCleanupVersions=${receipt_inventory/src2/null}" 2>"$tmp/rejection"; then
+  echo 'Allowed a null version identifier'; exit 1
+fi
+grep -q 'Invalid synthetic cleanup version receipt' "$tmp/rejection"
+python3 ../../tests/config/check_s3_recovery_cleanup.py "$tmp/cleanup-source/$fixture.template.json" \
+  "$tmp/cleanup-target/$isolation.template.json" "$receipt_inventory"
+
+seed_operator=arn:aws:iam::123456789012:role/local-reviewed-seeder
+synth "$fixture" bounded-seeder -c provisionSyntheticRestoreFixture=true -c s3RecoverySyntheticSeedWrites=true \
+  -c "s3RecoverySyntheticSeedOperatorRoleArn=$seed_operator"
+python3 ../../tests/config/check_s3_recovery_seeder.py "$tmp/bounded-seeder/$fixture.template.json" "$seed_operator" "$fixture_id"

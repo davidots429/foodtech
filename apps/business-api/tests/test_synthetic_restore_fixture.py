@@ -11,7 +11,7 @@ from foodtech_business_api.s3_restore_verification import (
     S3RecoveryPlan, S3RecoveryStep, S3RestoreInventory, S3RestoreVerificationError,
 )
 from foodtech_business_api.synthetic_restore_fixture import (
-    PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests,
+    PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests, fixture_s3_seed_requests,
     fixture_tables, verify_fixture_tables,
 )
 
@@ -60,6 +60,23 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
                 self.assertEqual(request["ConditionExpression"], "attribute_not_exists(pk)")
         with self.assertRaises(ValueError):
             fixture_put_request(self.account, self.run_id, "other-table", "BEFORE")
+
+    def test_s3_seed_preserves_literal_ownership_encryption_and_marker_boundaries(self):
+        key = self.manifest["s3"]["restored_key_arn"]
+        before = fixture_s3_seed_requests(self.account, self.run_id, key, "BEFORE")
+        after = fixture_s3_seed_requests(self.account, self.run_id, key, "AFTER")
+        self.assertEqual([method for method, _ in before + after],
+                         ["put_object", "put_object", "put_object", "delete_object", "put_object"])
+        self.assertEqual([args["Key"] for _, args in before + after],
+                         [PREFIX + name for name in ("replaced.txt", "replaced.txt", "deleted.txt", "deleted.txt", "replaced.txt")])
+        for method, args in before + after:
+            self.assertEqual((args["Bucket"], args["ExpectedBucketOwner"]), (self.buckets[0], self.account))
+            if method == "put_object":
+                self.assertEqual((args["ServerSideEncryption"], args["SSEKMSKeyId"]), ("aws:kms", key))
+            else:
+                self.assertNotIn("VersionId", args)
+        with self.assertRaisesRegex(ValueError, "source storage key"):
+            fixture_s3_seed_requests(self.account, self.run_id, key.replace("ap-southeast-2", "us-east-1"), "BEFORE")
 
     def test_verified_fixture_label_and_exact_reads_are_distinct(self):
         mock = Mock()
