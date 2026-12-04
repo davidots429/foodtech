@@ -735,6 +735,8 @@ separate from the local tests.
 
 `POST /api/customer/ai/combi-recipe-executions/{execution_id}/invoke`는 요청 본문을 받지 않는다. BFF는 새 고객 세션·CSRF·실재 계정을 확인한 후 `subject`, `epoch`, `execution_id`, `session_expires`와 프레임 버전만 전달한다. 쿠키·이메일·CSRF·액세스/갱신 토큰·자격증명·조리 기준값은 위임에 없다. 응답 전 세션·CSRF·실재 계정을 다시 확인하고 변경되면 결과를 반환하지 않는다. `FOODTECH_COMBI_CUSTOMER_INVOCATION_ENABLED=true` 및 실재 계정 초기화가 있어야 하며 기본 비활성이다. 고객 결과/검토 UI와 실제 배포 준비가 끝났다는 뜻은 아니다.
 
+전체 고객 웹에서는 현재 식사배치에 속한 `PENDING` 실행 중 로컬 전환이 확인된 실행만 수동 버튼을 표시할 수 있다. BFF의 두 opt-in 스위치·broker 설정 및 Gateway의 Combi 실행 opt-in이 필요하다. 요청·고지 확인·결과 조회는 모델을 실행하지 않는다. 버튼은 CSRF를 포함한 빈 본문의 POST를 한 번 보내고 같은 실행 ID의 저장 상태를 조회한다. 전달이 불확실해도 POST를 자동 재시도하지 않으며 `FILE_ONLY`에는 버튼이 없다.
+
 BFF→broker는 별도 `/internal/combi/invocations/{execution_id}` mTLS 경로다. broker는 정확한 BFF leaf를 native TLS 뒤 HTTP 파싱 전에 확인하고 연결별 state를 사용한다. 같은 CA/서비스 URI의 다른 leaf, broker 자신의 Gateway 호출 인증서, 범용 listener의 상태/헤더 위조로 통과하지 않는다. 전용 runner는 이 POST 외의 경로·query·WebSocket을 제공하지 않는다. BFF는 검토된 broker 서버 leaf만 신뢰하며 hostname/chain/기간 검사를 유지하고 proxy·redirect·자동 재시도·keylog를 사용하지 않는다.
 
 broker는 위임을 브라우저 Session으로 꾸미거나 토큰을 조회하지 않는다. `DynamoCombiExecutionReader`가 명시적 client로 `EXEC#<UUID>/META`를 강한 일관성으로 읽고 정확한 메타데이터 projection·소유자·epoch·PENDING 상태·정수 버전·Combi 참조를 확인한다. 모델/자격증명·동의·결과·세션 필드를 읽지 않는다. 보호된 전체 이력과 저장 실행을 발급 전후에 대조하고 네 파티션 STS 세션 정책으로 제한한 위임을 broker가 Gateway로 직접 보낸다. BFF/브라우저에는 위임이나 프레임을 돌려주지 않고 정제된 실행 결과만 반환한다. 응답 후에는 예상된 실행의 terminal 전이를 재발급 사유로 삼지 않고 보호된 계정/이력을 확인한다. SDK 초기화와 STS 발급의 취소 후 늦은 결과도 정리하며 실제 세션 폐기로 표시하지 않는다.

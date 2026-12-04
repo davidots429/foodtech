@@ -308,7 +308,21 @@ async def recipe_execution_result(request: Request, execution_id: UUID, body: Re
 
 @app.post('/internal/ai/combi-recipe-status/{execution_id}')
 async def combi_recipe_status(request: Request, execution_id: UUID, body: CombiRecipeStatusRequest):
-    return await recipe_execution_status(request, execution_id, body)
+    _internal(request)
+    before, result = await _stable_recipe_result(request, execution_id, body)
+    try:
+        payload = recipe_execution_status_payload(before, result, execution_id=str(execution_id),
+                                                  tenant_id=body.tenant_id, job_id=str(body.job_id))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(409, 'EXECUTION_STATUS_CHANGED', headers={'Cache-Control': 'no-store'}) from None
+    execution = before.execution
+    # This is a display hint, never authorization to reserve or invoke.
+    payload['combi_confirmed_local_candidate'] = (
+        os.getenv('FOODTECH_COMBI_INVOCATION_ENABLED') == 'true' and before.state == 'PENDING'
+        and bool(execution.parent_execution_id and execution.downgrade_consent_id)
+        and execution.estimated_cost_usd == 0 and execution.credential_id is None
+        and execution.external_transfer_consent_id is None)
+    return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
 
 
 @app.post('/internal/ai/combi-recipe-results/{execution_id}')

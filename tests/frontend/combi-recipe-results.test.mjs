@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { parseCombiStatus, parseCombiResult, combiRecordPath, readCombiRecord } from '../../apps/customer-web/src/combiRecipeResult.ts';
+import { parseCombiStatus, parseCombiResult, combiRecordPath, invokeCombiOnce, readCombiRecord } from '../../apps/customer-web/src/combiRecipeResult.ts';
+import { postWithoutBody } from '../../apps/customer-web/src/cookingApi.ts';
 import { CombiRecommendation, CombiProposalDetails } from '../../apps/customer-web/src/CombiRecommendation.tsx';
 const scope={executionId:'00000000-0000-4000-8000-000000000001',mealId:'00000000-0000-4000-8000-000000000002',
   jobId:'00000000-0000-4000-8000-000000000003',menu:'RICE'};
@@ -13,14 +14,56 @@ const proposal={status:'NEEDS_REVIEW',schema_version:'synthetic-combi-recommenda
     climate_setpoint_percent:'100',fan_level:4,pan_positions:[{rack:1,shelf:1}],effective_water_ratio:'1.20',soak_seconds:1800,drain_seconds:300}};
 const result={...pending,state:'SUCCEEDED',result_available:true,projection_status:'AVAILABLE',error_code:null,proposal};
 
-test('exact meal/menu/job/execution scope and read-only flags are required',()=>{
+test('exact scope and pending-only advisory flag are required',()=>{
   assert.equal(parseCombiStatus(pending,scope).menu,'RICE');
   for(const changed of [{meal_id:scope.jobId},{menu:'MACKEREL'},{job_id:scope.mealId},{execution_id:scope.jobId},
-    {execution_available:true},{manual_invocation_enabled:true},{job_version:2**53},{result_available:true}])
+    {execution_available:true},{manual_invocation_enabled:"true"},{job_version:2**53},{result_available:true}])
     assert.throws(()=>parseCombiStatus({...pending,...changed},scope));
+  const enabled = {...pending, manual_invocation_enabled:true};
+  assert.equal(parseCombiStatus(enabled,scope).manual_invocation_enabled,true);
+  assert.throws(()=>parseCombiStatus({...enabled,job_changed:true},scope));
+  assert.throws(()=>parseCombiStatus({...enabled,state:'RESERVED'},scope));
+  assert.throws(()=>parseCombiResult({...enabled,projection_status:'NOT_READY',proposal:null,error_code:null},scope));
   assert.throws(()=>combiRecordPath({...scope,executionId:'../foreign'},'result'));
   assert.throws(()=>combiRecordPath(scope,'invoke'));
   assert.match(combiRecordPath(scope,'result'),new RegExp(`/result\\?meal_id=${scope.mealId}&menu=RICE$`));
+});
+
+test('manual invocation sends one CSRF POST without body and never repeats on uncertain delivery',async t=>{
+  const enabled = {...pending, manual_invocation_enabled:true};
+  const requests = [];
+  t.mock.method(globalThis,'fetch',async (path,options)=>{
+    requests.push({path,options});
+    return new Response('{}',{status:503});
+  });
+  const attempted = new Set();
+  assert.equal(await invokeCombiOnce(pending,scope,'csrf',attempted,postWithoutBody),'BLOCKED');
+  assert.equal(await invokeCombiOnce(enabled,{...scope,menu:'MACKEREL'},'csrf',attempted,postWithoutBody),'BLOCKED');
+  assert.equal(await invokeCombiOnce(enabled,scope,'',attempted,postWithoutBody),'BLOCKED');
+  assert.equal(await invokeCombiOnce(enabled,scope,'csrf',attempted,postWithoutBody),'UNCERTAIN');
+  assert.equal(await invokeCombiOnce(enabled,scope,'csrf',attempted,postWithoutBody),'BLOCKED');
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].path,`/api/customer/ai/combi-recipe-executions/${scope.executionId}/invoke`);
+  assert.equal(requests[0].options.method,'POST');
+  assert.equal(requests[0].options.body,undefined);
+  assert.equal(requests[0].options.redirect,'error');
+  assert.deepEqual(requests[0].options.headers,{'X-CSRF-Token':'csrf'});
+  const reads = [];
+  await readCombiRecord(scope,async path=>{reads.push(path);return pending;});
+  assert.deepEqual(reads,[combiRecordPath(scope,'status')]);
+});
+
+test('a recreated card with the same session ledger does not dispatch while the original request is unresolved',async()=>{
+  const enabled = {...pending, manual_invocation_enabled:true};
+  const sameSession = new Set();
+  let resolve;
+  let calls = 0;
+  const post = () => { calls++; return new Promise(done=>{resolve=done;}); };
+  const first = invokeCombiOnce(enabled,scope,'csrf',sameSession,post);
+  assert.equal(await invokeCombiOnce(enabled,{...scope},'csrf',sameSession,post),'BLOCKED');
+  resolve({execution_id:scope.executionId,state:'SUCCEEDED',response_text:'not for display'});
+  assert.equal(await first,'SENT');
+  assert.equal(calls,1);
 });
 
 test('bounded rice proposal strips private top-level output and deep copies pan layout',()=>{
@@ -79,7 +122,7 @@ test('read orchestration only requests status and stored result; stale generatio
 });
 
 test('rendered controls and proposal labels communicate read-only review and units',()=>{
-  const controls=renderToStaticMarkup(createElement(CombiRecommendation,{mealId:scope.mealId,jobId:scope.jobId,menu:'RICE'}));
+  const controls=renderToStaticMarkup(createElement(CombiRecommendation,{mealId:scope.mealId,jobId:scope.jobId,menu:'RICE', attemptedInvocations:new Set()}));
   assert.match(controls,/밥 AI 권고 기록/);assert.match(controls,/권고 실행 ID/);assert.match(controls,/안전 확인/);
   assert.doesNotMatch(controls,/>실행<|>적용<|>승인</);
   const html=renderToStaticMarkup(createElement(CombiProposalDetails,{proposal:parseCombiResult(result,scope).proposal}));

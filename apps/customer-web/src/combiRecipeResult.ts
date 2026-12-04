@@ -3,12 +3,12 @@ import type { RecipeStatus } from "./recipeResult";
 
 export type CombiMenu = "RICE" | "MACKEREL";
 export type CombiScope = { executionId: string; mealId: string; jobId: string; menu: CombiMenu };
-export type CombiStatus = RecipeStatus & { meal_id: string; menu: CombiMenu; manual_invocation_enabled: false };
+export type CombiStatus = RecipeStatus & { meal_id: string; menu: CombiMenu; manual_invocation_enabled: boolean };
 export type CombiProposal = { status: "NEEDS_REVIEW"; schema_version: string; guard_version: string; menu: CombiMenu;
   data: { temperature_c: string; duration_seconds: number; climate_setpoint_percent: string; fan_level: number;
     pan_positions: { rack: number; shelf: number }[]; effective_water_ratio?: string;
     soak_seconds?: number; drain_seconds?: number; transition_duration_seconds?: number } };
-export type CombiResult = CombiStatus & { projection_status: "NOT_READY" | "AVAILABLE" | "FAILED" | "UNAVAILABLE";
+export type CombiResult = CombiStatus & { manual_invocation_enabled: false; projection_status: "NOT_READY" | "AVAILABLE" | "FAILED" | "UNAVAILABLE";
   proposal: CombiProposal | null; error_code: string | null };
 
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,14 +33,15 @@ export function combiRecordPath(scope: CombiScope, view: "status" | "result"): s
 
 export function parseCombiStatus(raw: unknown, scope: CombiScope): CombiStatus {
   requireScope(scope);
-  if (!record(raw) || raw.meal_id !== scope.mealId || raw.menu !== scope.menu || raw.manual_invocation_enabled !== false) return fail();
-  return { ...parseRecipeStatus(raw, scope.executionId, scope.jobId), meal_id: scope.mealId,
-    menu: scope.menu, manual_invocation_enabled: false };
+  if (!record(raw) || raw.meal_id !== scope.mealId || raw.menu !== scope.menu || typeof raw.manual_invocation_enabled !== "boolean") return fail();
+  const base = parseRecipeStatus(raw, scope.executionId, scope.jobId);
+  if (raw.manual_invocation_enabled && (base.state !== "PENDING" || base.job_changed)) return fail();
+  return { ...base, meal_id: scope.mealId, menu: scope.menu, manual_invocation_enabled: raw.manual_invocation_enabled };
 }
 
 export function parseCombiResult(raw: unknown, scope: CombiScope): CombiResult {
-  const base = parseCombiStatus(raw, scope);
-  if (!record(raw)) return fail();
+  if (!record(raw) || raw.manual_invocation_enabled !== false) return fail();
+  const base = { ...parseCombiStatus(raw, scope), manual_invocation_enabled: false as const };
   const status = raw.projection_status;
   if (status === "AVAILABLE") {
     const p = raw.proposal;
@@ -80,6 +81,23 @@ export function parseCombiResult(raw: unknown, scope: CombiScope): CombiResult {
   if (status === "UNAVAILABLE" && base.state === "SUCCEEDED" && raw.error_code === "RECIPE_RESULT_UNAVAILABLE")
     return { ...base, projection_status: status, proposal: null, error_code: raw.error_code };
   return fail();
+}
+
+export async function invokeCombiOnce(
+    raw: unknown, scope: CombiScope, csrf: string, attempted: Set<string>,
+    post: (path: string, csrf: string) => Promise<unknown>): Promise<"SENT" | "UNCERTAIN" | "BLOCKED"> {
+  let status: CombiStatus;
+  try { status = parseCombiStatus(raw, scope); } catch { return "BLOCKED"; }
+  if (!status.manual_invocation_enabled || !csrf || attempted.has(scope.executionId)) return "BLOCKED";
+  attempted.add(scope.executionId);
+  try {
+    // The stored record, not the POST payload, is the only display source.
+    const reply = await post(`/api/customer/ai/combi-recipe-executions/${encodeURIComponent(scope.executionId)}/invoke`, csrf);
+    return record(reply) && reply.execution_id === scope.executionId &&
+      (reply.state === "SUCCEEDED" || reply.state === "FAILED") ? "SENT" : "UNCERTAIN";
+  } catch {
+    return "UNCERTAIN";
+  }
 }
 
 export async function readCombiRecord(scope: CombiScope, read: (path: string) => Promise<unknown>,

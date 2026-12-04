@@ -175,17 +175,17 @@ export async function api<T>(path: string, csrf?: string, body?: unknown, signal
 }
 
 export async function postWithoutBody<T>(path: string, csrf: string): Promise<T> {
-  return requestJson<T>(path, "POST", csrf);
+  return requestJson<T>(path, "POST", csrf, undefined, undefined, "error");
 }
 
 async function requestJson<T>(path: string, method: "GET" | "POST", csrf?: string, body?: unknown,
-                              signal?: AbortSignal): Promise<T> {
+                              signal?: AbortSignal, redirect?: RequestRedirect): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, {
       method,
       credentials: "same-origin",
-      signal,
+      redirect, signal,
       headers: method === "GET" ? undefined : { "X-CSRF-Token": csrf ?? "",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
