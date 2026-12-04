@@ -39,6 +39,11 @@ def read(uri, *, account, connection=HTTPConnection, wall=time_ns, mono=monotoni
     task,family=obj.get("TaskARN",""),obj.get("Family","")
     status,drift=obj.get("LaunchType"),obj.get("ClockDrift") or {}
     fields=("ReferenceTime","ClockErrorBound","ClockSynchronizationStatus")
+    reference=drift.get("ReferenceTime")
+    alternate=drift.get("ReferenceTimestamp")
+    if reference is not None and alternate is not None and reference!=alternate:
+        raise ValueError("conflicting task clock reference fields")
+    drift={**drift,"ReferenceTime":reference if reference is not None else alternate}
     if status!="FARGATE" or not valid_arn(task,account) or not re.fullmatch(r"ft-sdf-[a-f0-9]{16}-[a-z]+",family):
         raise ValueError("not a reviewed Sydney Fargate task")
     return {"wallBeforeMs":start_wall,"monotonicBeforeMs":start_mono,"wallAfterMs":end_wall,
