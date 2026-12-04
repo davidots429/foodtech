@@ -24,7 +24,7 @@ def validate_restore_page(start, limit):
 
 
 class SourceGrantReconciliation:
-    def __init__(self, *, inventory, client, restored_catalog_arn, clock, restored_auth_arn=None, restore_at=None):
+    def __init__(self, *, inventory, client, restored_catalog_arn, clock, restored_auth_arn, restore_at):
         source_arn = inventory.cipher.source_table_arn
         match = re.fullmatch(r'arn:aws:dynamodb:ap-southeast-2:([0-9]{12}):table/foodtech-source-access-[a-z0-9-]+', source_arn)
         if not match or not isinstance(restored_catalog_arn, str) or not re.fullmatch(
@@ -38,12 +38,10 @@ class SourceGrantReconciliation:
             raise ValueError('restore table must differ from live storage')
         expected_auth = (f'arn:aws:dynamodb:ap-southeast-2:{match[1]}:'
                          f'table/foodtech-auth-sessions-restore-{run}')
-        if restored_auth_arn is not None and restored_auth_arn != expected_auth:
+        if restored_auth_arn != expected_auth:
             raise ValueError('explicit same-run isolated Auth restore table required')
-        if restored_auth_arn is not None and not aware_timestamp(restore_at):
+        if not aware_timestamp(restore_at):
             raise ValueError('explicit DynamoDB restore point required')
-        if restored_auth_arn is None and restore_at is not None:
-            raise ValueError('explicit Auth restore table required with the restore point')
         self.restore_at = restore_at
         self.restored_auth_arn = restored_auth_arn
         self.source_auth_arn = f'arn:aws:dynamodb:ap-southeast-2:{match[1]}:table/{inventory.store.auth_table}'
@@ -97,16 +95,14 @@ class SourceGrantReconciliation:
                 ':version': version, ':restore': reconciliation_id, ':hold': hold, ':now': now, ':table': self.restored_arn}),
             'ReturnValuesOnConditionCheckFailure': 'NONE'}}
 
-    def _verify_restore_pair(self):
-        if self.restored_auth_arn is not None:
-            verify_restored_table(self.client, source_arn=self.inventory.cipher.source_table_arn,
-                restored_arn=self.restored_arn, restore_at=self.restore_at)
-            verify_restored_table(self.client, source_arn=self.source_auth_arn,
-                restored_arn=self.restored_auth_arn, restore_at=self.restore_at)
+    def verify_restore_pair(self):
+        """Reject name-only scope before an orchestrator acquires a live Registry hold."""
+        verify_restored_table(self.client, source_arn=self.inventory.cipher.source_table_arn,
+            restored_arn=self.restored_arn, restore_at=self.restore_at)
+        verify_restored_table(self.client, source_arn=self.source_auth_arn,
+            restored_arn=self.restored_auth_arn, restore_at=self.restore_at)
 
     def _restored_auth(self, subject):
-        if self.restored_auth_arn is None:
-            return None
         if not valid_subject(subject):
             raise ValueError('valid archived subject required')
         row = self.client.get_item(TableName=self.restored_auth_arn,
@@ -152,7 +148,7 @@ class SourceGrantReconciliation:
         """Bounded idempotent deletes; canceled/changed holds fail in each transaction."""
         validate_restore_page(start, limit)
         hold = self._lease(request_id, reconciliation_id, expected_version)
-        self._verify_restore_pair()
+        self.verify_restore_pair()
         snapshot = self._restored_auth(subject)
         totals = {}
         def action(references):
@@ -173,10 +169,9 @@ class SourceGrantReconciliation:
                 operations = [check, delete]
                 token_input = (f'source-grant:{request_id}:{expected_version}:{grant}:{hold}:'
                                f'{check["ConditionCheck"]["ExpressionAttributeValues"][":now"]["N"]}')
-                if self.restored_auth_arn is not None:
-                    auth_check = self._auth_check(subject, snapshot)
-                    operations.append(auth_check)
-                    token_input += ':' + json.dumps(auth_check, sort_keys=True, separators=(',', ':'))
+                auth_check = self._auth_check(subject, snapshot)
+                operations.append(auth_check)
+                token_input += ':' + json.dumps(auth_check, sort_keys=True, separators=(',', ':'))
                 try:
                     self.client.transact_write_items(TransactItems=operations,
                         ClientRequestToken=str(uuid5(UUID(reconciliation_id), token_input)))
@@ -187,12 +182,14 @@ class SourceGrantReconciliation:
             totals.update(delete_acknowledged=end - start, next_index=end,
                           references_exhausted=end == len(rows), deletion_complete=False)
         self.inventory.use_references(subject=subject, request_id=request_id, action=action)
+        if not totals:
+            raise SourceGrantConflict('source restoration inventory unavailable')
         return totals
 
     def observe_empty(self, *, subject, request_id, reconciliation_id, expected_version):
         """Observe absence across the configured archive and restore sources."""
         hold = self._lease(request_id, reconciliation_id, expected_version)
-        self._verify_restore_pair()
+        self.verify_restore_pair()
         snapshot = self._restored_auth(subject)
         result = {}
         def action(references):
@@ -212,8 +209,9 @@ class SourceGrantReconciliation:
             if self._lease(request_id, reconciliation_id, expected_version) != hold:
                 raise SourceGrantConflict('source restoration hold changed')
             result.update(state='RESIDUAL_FOUND' if residual else 'CATALOG_EMPTY_OBSERVED',
-                          deletion_complete=False, restore_promotion_allowed=False)
-            if self.restored_auth_arn is not None:
-                result['restored_auth_checked'] = True
+                          deletion_complete=False, restore_promotion_allowed=False,
+                          restored_auth_checked=True)
         self.inventory.use_references(subject=subject, request_id=request_id, action=action)
+        if not result:
+            raise SourceGrantConflict('source restore residual inventory unavailable')
         return result

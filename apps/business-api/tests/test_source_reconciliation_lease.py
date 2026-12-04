@@ -1,4 +1,5 @@
 import copy
+from datetime import datetime, timedelta, timezone
 import unittest
 from uuid import uuid4
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import boto3
 from boto3.dynamodb.types import TypeDeserializer
 from botocore.stub import ANY, Stubber
 
+from foodtech_business_api.dynamodb_restore_verification import DynamoRestoreVerificationError
 from foodtech_business_api.source_grant_contract import SourceGrantConflict
 from foodtech_business_api.source_reconciliation_lease import SourceReconciliationLeaseStore, SourceGrantRestoreSession
 from foodtech_business_api.source_grant_reconciliation import SourceGrantReconciliation
@@ -106,6 +108,25 @@ class LeaseTests(unittest.TestCase):
                 stub.assert_no_pending_responses()
         self.assertEqual(self.params, [])
 
+    def worker(self, inventory):
+        return SourceGrantReconciliation(inventory=inventory, client=self.client,
+            restored_catalog_arn=self.arn, restored_auth_arn=self.arn.replace('source-access-', 'auth-sessions-'),
+            restore_at=datetime(2026, 11, 28, tzinfo=timezone.utc), clock=lambda: 100)
+
+    def pair(self, stub, worker, *, auth_drift=False):
+        for target, source in ((self.arn, worker.inventory.cipher.source_table_arn),
+                               (worker.restored_auth_arn, worker.source_auth_arn)):
+            point = worker.restore_at
+            if auth_drift and target == worker.restored_auth_arn:
+                point += timedelta(seconds=1)
+            stub.add_response('describe_table', {'Table': {'TableArn': target, 'TableStatus': 'ACTIVE',
+                'RestoreSummary': {'SourceTableArn': source, 'RestoreInProgress': False, 'RestoreDateTime': point}}},
+                {'TableName': target})
+
+    def absent_auth(self, stub, worker):
+        stub.add_response('get_item', {}, {'TableName': worker.restored_auth_arn, 'Key': ANY,
+            'ConsistentRead': True, 'ProjectionExpression': ANY, 'ExpressionAttributeNames': ANY})
+
     def test_session_connects_acquired_version_to_source_transaction(self):
         grant = str(uuid4())
         subject = str(uuid4())
@@ -117,8 +138,7 @@ class LeaseTests(unittest.TestCase):
             cipher=SimpleNamespace(source_table_arn='arn:aws:dynamodb:ap-southeast-2:123456789012:table/foodtech-source-access-dev'),
             store=SimpleNamespace(registry_table=self.store.registry_table, auth_table='auth', progress_table='progress'),
             use_references=use)
-        worker = SourceGrantReconciliation(inventory=inventory, client=self.client,
-                                          restored_catalog_arn=self.arn, clock=lambda: 100)
+        worker = self.worker(inventory)
         session = SourceGrantRestoreSession(leases=self.store, reconciliation=worker)
         row = {'pk': 'REGISTRY', 'sk': 'REQ#' + self.request, 'request_id': self.request,
             'status': 'RECONCILING', 'version': 5, 'reconciliation_id': self.restore,
@@ -128,8 +148,11 @@ class LeaseTests(unittest.TestCase):
         self.client.meta.events.register('before-parameter-build.dynamodb.TransactWriteItems',
                                         lambda params, **_: writes.append(copy.deepcopy(params)))
         with Stubber(self.client) as stub:
+            self.pair(stub, worker)
             stub.add_response('update_item', {})
             stub.add_response('get_item', {'Item': encoded})
+            self.pair(stub, worker)
+            self.absent_auth(stub, worker)
             stub.add_response('transact_write_items', {})
             stub.add_response('get_item', {'Item': encoded})
             result = session.start(subject=subject, **self.scope, hold_until=200)
@@ -146,7 +169,7 @@ class LeaseTests(unittest.TestCase):
     def test_failed_source_session_does_not_release_hold_or_declare_completion(self):
         reconciliation = SimpleNamespace(client=self.client, inventory=SimpleNamespace(
             store=SimpleNamespace(registry_table=self.store.registry_table)), restored_arn=self.arn,
-            delete_page=Mock(side_effect=SourceGrantConflict('synthetic failure')))
+            verify_restore_pair=Mock(), delete_page=Mock(side_effect=SourceGrantConflict('synthetic failure')))
         session = SourceGrantRestoreSession(leases=self.store, reconciliation=reconciliation)
         with Stubber(self.client) as stub:
             stub.add_response('update_item', {})
@@ -174,8 +197,7 @@ class LeaseTests(unittest.TestCase):
             cipher=SimpleNamespace(source_table_arn='arn:aws:dynamodb:ap-southeast-2:123456789012:table/foodtech-source-access-dev'),
             store=SimpleNamespace(registry_table=self.store.registry_table, auth_table='auth', progress_table='progress'),
             use_references=Mock(side_effect=use_references), use_retired_scope=Mock(side_effect=use_scope))
-        worker = SourceGrantReconciliation(inventory=inventory, client=self.client,
-                                          restored_catalog_arn=self.arn, clock=lambda: 100)
+        worker = self.worker(inventory)
         row = {'pk': 'REGISTRY', 'sk': 'REQ#' + self.request, 'request_id': self.request,
             'status': 'RECONCILING', 'version': 4, 'reconciliation_id': self.restore,
             'reconciliation_hold_until': 200, 'source_grant_restore_table_arn': self.arn}
@@ -193,19 +215,27 @@ class LeaseTests(unittest.TestCase):
         for observed, expected in (({}, 'CATALOG_EMPTY_OBSERVED'),
                                    ({'Item': {'pk': {'S': 'GRANT#' + grant}}}, 'RESIDUAL_FOUND')):
             with self.subTest(expected=expected), Stubber(self.client) as stub:
+                worker = session.reconciliation
                 stub.add_response('get_item', lease)
+                self.pair(stub, worker)
                 stub.add_response('get_item', lease)
+                self.pair(stub, worker)
+                self.absent_auth(stub, worker)
                 stub.add_response('transact_write_items', {})
                 stub.add_response('get_item', lease)
                 stub.add_response('get_item', lease)
+                self.pair(stub, worker)
+                self.absent_auth(stub, worker)
                 stub.add_response('transact_get_items', {'Responses': [observed]})
+                self.absent_auth(stub, worker)
                 stub.add_response('get_item', lease)
                 result = session.advance_retired(**self.scope, start=0)
                 stub.assert_no_pending_responses()
             self.assertEqual(result['source_progress']['next_index'], 1)
             self.assertEqual(result['source_observation']['state'], expected)
             self.assertFalse(result['restore_promotion_allowed'])
-            condition, delete = writes[-1]['TransactItems']
+            condition, delete, auth = writes[-1]['TransactItems']
+            self.assertEqual(auth['ConditionCheck']['ConditionExpression'], 'attribute_not_exists(pk)')
             self.assertEqual(condition['ConditionCheck']['ExpressionAttributeValues'][':version'], {'N': '4'})
             self.assertEqual(delete['Delete']['TableName'], self.arn)
             self.assertEqual(reads[-1]['TransactItems'][0]['Get']['TableName'], self.arn)
@@ -216,8 +246,12 @@ class LeaseTests(unittest.TestCase):
     def test_partial_page_defers_residual_check(self):
         session, _, lease = self.retired_session({'JEYUK#one': str(uuid4()), 'JEYUK#two': str(uuid4())})
         with Stubber(self.client) as stub:
+            worker = session.reconciliation
             stub.add_response('get_item', lease)
+            self.pair(stub, worker)
             stub.add_response('get_item', lease)
+            self.pair(stub, worker)
+            self.absent_auth(stub, worker)
             stub.add_response('transact_write_items', {})
             stub.add_response('get_item', lease)
             result = session.advance_retired(**self.scope, start=0, limit=1)
@@ -234,13 +268,40 @@ class LeaseTests(unittest.TestCase):
             stub.assert_no_pending_responses()
         inventory.use_retired_scope.assert_not_called()
         with Stubber(self.client) as stub:
+            worker = session.reconciliation
             stub.add_response('get_item', lease)
+            self.pair(stub, worker)
             stub.add_response('get_item', lease)
+            self.pair(stub, worker)
+            self.absent_auth(stub, worker)
             stub.add_client_error('transact_write_items', service_error_code='TransactionCanceledException')
             with self.assertRaises(SourceGrantConflict):
                 session.advance_retired(**self.scope, start=0)
             stub.assert_no_pending_responses()
         self.assertEqual(self.params, [])
+
+    def test_wrong_restore_point_touches_neither_live_lease_nor_archived_payload(self):
+        session, inventory, lease = self.retired_session({'JEYUK#one': str(uuid4())})
+        worker = session.reconciliation
+        with Stubber(self.client) as stub:
+            self.pair(stub, worker, auth_drift=True)
+            with self.assertRaises(DynamoRestoreVerificationError):
+                session.start(subject=str(uuid4()), **self.scope, hold_until=200)
+            stub.assert_no_pending_responses()
+        with Stubber(self.client) as stub:
+            stub.add_response('get_item', lease)
+            self.pair(stub, worker, auth_drift=True)
+            with self.assertRaises(DynamoRestoreVerificationError):
+                session.advance_retired(**self.scope, start=0)
+            stub.assert_no_pending_responses()
+        with Stubber(self.client) as stub:
+            self.pair(stub, worker, auth_drift=True)
+            with self.assertRaises(DynamoRestoreVerificationError):
+                session.renew(**self.scope, previous_hold_until=200, hold_until=250)
+            stub.assert_no_pending_responses()
+        self.assertEqual(self.params, [])
+        inventory.use_retired_scope.assert_not_called()
+        inventory.use_references.assert_not_called()
 
 
 if __name__ == '__main__':
