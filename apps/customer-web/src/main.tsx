@@ -218,7 +218,7 @@ function App() {
         <p>현재 이 시연 환경에서는 조리작업 저장소를 사용할 수 없습니다.</p>
       </section> : <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled}
         preboundSourcesOnly={session.cooking_source_mode === "PREBOUND"} onSessionEnded={endSession} />}
-      {session.combi_source_mode !== "DISABLED" && <CombiMeal csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
+      {session.combi_source_mode !== "DISABLED" && <CombiMeal key={session.csrf} csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
       <CredentialEnrollment csrf={session.csrf} onRegistered={changeCredential} />
       <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}
         onCredentialIdChange={changeCredential} />

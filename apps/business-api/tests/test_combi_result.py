@@ -1,6 +1,7 @@
 """Owned meal -> BFF -> Gateway stored result; all transports/storage synthetic."""
 import copy
 import json
+import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -56,6 +57,38 @@ class CombiResultFixtures(RecipeStatusFixtures):
 
 
 class CombiResultTests(CombiResultFixtures):
+    async def test_manual_invocation_is_advertised_only_on_owned_current_pending_status(self):
+        local = {'FOODTECH_SECURE_COOKIES': 'false'}
+        flags = {**local, 'FOODTECH_COMBI_INVOCATION_ENABLED': 'true',
+                 'FOODTECH_COMBI_CUSTOMER_INVOCATION_ENABLED': 'true',
+                 'FOODTECH_PRINCIPAL_PROVISIONING_ENABLED': 'true'}
+        config = {'FOODTECH_COMBI_BROKER_URL': 'https://broker', 'FOODTECH_COMBI_BROKER_SERVER_CERT': 'ca',
+                  'FOODTECH_COMBI_BFF_CERT': 'cert', 'FOODTECH_COMBI_BFF_KEY': 'key'}
+        with patch.dict(os.environ, local, clear=True):
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+        with patch.dict(os.environ, flags, clear=True):
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+        with patch.dict(os.environ, {**flags, **config, 'FOODTECH_COMBI_BROKER_URL': 'http://broker'}, clear=True):
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+        with patch.dict(os.environ, {**flags, **config}, clear=True):
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+            self.execution = replace(self.execution, parent_execution_id=str(uuid4()), downgrade_consent_id=str(uuid4()))
+            with patch.dict(os.environ, {'FOODTECH_COMBI_INVOCATION_ENABLED': 'false'}):
+                self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+            current = (await self.get(result=False)).json()
+            self.assertTrue(current['manual_invocation_enabled'])
+            self.assertFalse(current['execution_available'])
+            self.assertNotIn('combi_confirmed_local_candidate', current)
+            self.assertFalse((await self.get()).json()['manual_invocation_enabled'])
+            self.store.items[(self.pk, 'META')]['version'] = 4
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+            self.store.items[(self.pk, 'META')]['version'] = 3
+            self.state = 'RESERVED'
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+            self.succeed()
+            self.assertFalse((await self.get(result=False)).json()['manual_invocation_enabled'])
+        self.registry.create_execution.assert_not_called()
+
     async def test_owned_rice_result_without_fake_job_or_raw_output(self):
         self.succeed()
         response = await self.get(tenant_id='forged')

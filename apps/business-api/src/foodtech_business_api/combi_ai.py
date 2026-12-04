@@ -17,6 +17,7 @@ from .combi_owned_observations import CombiObservationUnavailable, read_owned_co
 from .cooking import _context, _store_call
 from .recipe_scope import _require_principal_record, RecipeScopeDenied
 from .combi_candidate_meal import CandidateMealRequest
+from .combi_customer_invocation import combi_customer_invocation_configured
 
 router = APIRouter(prefix='/api/customer/ai/combi', tags=['ai-combi'])
 
@@ -175,7 +176,9 @@ async def _combi_record_data(request, execution_id, meal_id, menu, *, result_vie
                                     headers={'Cache-Control': 'no-store'})
             response.raise_for_status()
             validate = validate_recipe_result_payload if result_view else validate_recipe_status_payload
-            payload = validate(response.json(), execution_id=str(execution_id), job_id=job_id)
+            raw = response.json()
+            local_candidate = raw.pop('combi_confirmed_local_candidate', False) if not result_view and isinstance(raw, dict) else False
+            payload = validate(raw, execution_id=str(execution_id), job_id=job_id)
         await _same_session(request, session)
         after, after_job = await _owned_result_meta(store, session.subject, str(meal_id), menu)
         await _same_session(request, session)
@@ -184,8 +187,10 @@ async def _combi_record_data(request, execution_id, meal_id, menu, *, result_vie
                                 headers={'Cache-Control': 'no-store'})
         if result_view and payload['proposal'] is not None and payload['proposal']['menu'] != menu:
             raise ValueError('stored proposal menu mismatch')
+        job_changed = payload['job_version'] != meta['version']
         return ({**payload, 'meal_id': str(meal_id), 'menu': menu,
-            'job_changed': payload['job_version'] != meta['version'], 'manual_invocation_enabled': False},
+            'job_changed': job_changed, 'manual_invocation_enabled': not result_view and not job_changed
+            and payload['state'] == 'PENDING' and local_candidate is True and combi_customer_invocation_configured()},
             session, store, meta, job_id)
     except RecipeScopeDenied:
         raise HTTPException(401, '로그인 상태가 변경되었습니다. 다시 로그인해 주세요.',

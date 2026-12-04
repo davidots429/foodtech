@@ -73,11 +73,26 @@ async def invoke_customer_tonkatsu(request, execution_id):
         delegation_type=TonkatsuInvocationDelegation, deliver=deliver, settings=lambda: _broker_settings("tonkatsu"))
 
 
+def _invocation_enabled(recipe):
+    return (os.getenv('FOODTECH_' + recipe.upper() + '_CUSTOMER_INVOCATION_ENABLED') == 'true' and
+            os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED') == 'true')
+
+
+def combi_customer_invocation_configured():
+    """Advisory UI gate only; the POST enforces live authentication and TLS."""
+    if not _invocation_enabled('combi'):
+        return False
+    try:
+        configured_bff_broker_settings()
+    except (KeyError, ValueError):
+        return False
+    return True
+
+
 async def _invoke_customer(request, execution_id, *, recipe, menu_label, delegation_type, deliver, settings):
     before=await _session(request,'customer');_csrf(request,before)
     await _require_principal_record(before)
-    if os.getenv('FOODTECH_' + recipe.upper() + '_CUSTOMER_INVOCATION_ENABLED')!='true' or \
-            os.getenv('FOODTECH_PRINCIPAL_PROVISIONING_ENABLED')!='true':
+    if not _invocation_enabled(recipe):
         raise HTTPException(503,f'{menu_label} 권고 실행 준비가 완료되지 않았습니다.',headers={'Cache-Control':'no-store'})
     async for chunk in request.stream():
         if chunk: raise HTTPException(400,'실행 ID만 지정해 주세요.',headers={'Cache-Control':'no-store'})

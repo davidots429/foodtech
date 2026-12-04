@@ -86,6 +86,8 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
   const [nextMealCursor, setNextMealCursor] = useState<string | null>(null);
   const [loadingMeals, setLoadingMeals] = useState(true);
   const [mealListError, setMealListError] = useState("");
+  // Keep uncertain dispatches suppressed when changing the selected meal, menu or version.
+  const attemptedInvocations = useRef(new Set<string>());
   const listingRequest = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -550,7 +552,7 @@ export function CombiMeal({ csrf, fileOnly = false }: { csrf: string; fileOnly?:
       {(["RICE", "MACKEREL"] as const).map(menu => <CombiRecommendation
         key={`combi-recommendation-${meal.meal.meal_batch_id}-${menu}-${meal.meal.version}`}
         mealId={meal.meal.meal_batch_id} jobId={menu === "RICE" ? meal.rice.job_id : meal.mackerel.job_id} menu={menu} csrf={csrf}
-        requestContext={{
+        attemptedInvocations={attemptedInvocations.current} requestContext={{
           current: { mealId: meal.meal.meal_batch_id, version: meal.meal.version, equipmentSize: meal.meal.equipment_size,
             jobId: menu === "RICE" ? meal.rice.job_id : meal.mackerel.job_id },
           priorOptions: mealRefs, hasMore: nextMealCursor !== null, loadingMore: loadingMeals,
