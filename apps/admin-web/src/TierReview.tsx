@@ -44,7 +44,7 @@ export function TierReview({ csrf, onSessionEnded }: { csrf: string; onSessionEn
       if (signal.aborted) return;
       if (response.status === 401 || response.status === 403) { onSessionEnded(); return; }
       if (!response.ok) throw new Error();
-      setMessage(decision === "APPROVED_FOR_DEMO" ? "시연용 전환을 승인했습니다." : "신청을 거절했습니다.");
+      setMessage(decision === "APPROVED_FOR_DEMO" ? `시연용 전환을 승인했습니다 · 00원. ${notice}` : "신청을 거절했습니다.");
       await refresh(signal);
     } catch {
       if (signal.aborted) return;
@@ -61,7 +61,9 @@ export function TierReview({ csrf, onSessionEnded }: { csrf: string; onSessionEn
     {items.length === 0 ? <p>검토 대기 신청이 없습니다.</p> : items.map(item =>
       <article className="card" key={item.application_id}><h3>{item.business_name}</h3>
         <p>사업자등록번호 끝 {item.business_number_last4}자리 · 신청 {item.submitted_at}</p>
-        <button type="button" disabled={busy} onClick={() => void decide(item, "APPROVED_FOR_DEMO")}>시연용 승인 · 00원</button>
+        <p id={`tier-review-notice-${item.application_id}`}>{notice}</p>
+        <button type="button" disabled={busy} aria-describedby={`tier-review-notice-${item.application_id}`}
+          onClick={() => void decide(item, "APPROVED_FOR_DEMO")}>시연용 승인 · 00원</button>
         <button type="button" disabled={busy} onClick={() => void decide(item, "REJECTED")}>거절</button>
       </article>)}
     {message && <p role="status">{message}</p>}

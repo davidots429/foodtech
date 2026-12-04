@@ -140,7 +140,8 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
   return <section aria-labelledby="external-ai-title">
     <h2 id="external-ai-title">외부 AI 합성 시험</h2>
     <p>서버가 만든 합성 조리 질문만 전송합니다. 실제 고객 질문·레시피·장비 데이터는 이 기능에서 전송하지 않습니다.</p>
-    <p className="small">플랫폼 유료 티어의 실제 과금은 없는 비영리 시연입니다. 외부 AI 공급자 API는 등록한 키의 계정에 비용을 청구할 수 있으므로, 관리자가 시험을 활성화한 경우에만 실행됩니다.</p>
+    <p className="small">플랫폼 시연용 유료 티어 · 00원. 실제 과금이 발생하지 않으며 사업자 진위 조회를 수행하지 않는 비영리 시연 기능입니다.</p>
+    <p className="small">별도로, 외부 AI 공급자는 등록한 키의 계정에 API 비용을 청구할 수 있습니다. 관리자가 시험을 활성화한 경우에만 실행됩니다.</p>
     <label>등록한 자격증명 ID
       <input value={credentialId} onChange={(event) => onCredentialIdChange(event.target.value)}
         maxLength={128} autoComplete="off" disabled={busy} />
