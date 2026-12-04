@@ -170,6 +170,7 @@ class SourceGrantRestoreSession:
             reconciliation_id=reconciliation_id, expected_version=expected_version, start=start)
 
     def renew(self, *, request_id, reconciliation_id, expected_version, previous_hold_until, hold_until):
+        self.reconciliation.verify_restore_pair()
         return self.leases.renew(request_id=request_id, reconciliation_id=reconciliation_id,
             expected_version=expected_version, previous_hold_until=previous_hold_until, hold_until=hold_until)
 

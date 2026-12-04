@@ -294,6 +294,11 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaises(DynamoRestoreVerificationError):
                 session.advance_retired(**self.scope, start=0)
             stub.assert_no_pending_responses()
+        with Stubber(self.client) as stub:
+            self.pair(stub, worker, auth_drift=True)
+            with self.assertRaises(DynamoRestoreVerificationError):
+                session.renew(**self.scope, previous_hold_until=200, hold_until=250)
+            stub.assert_no_pending_responses()
         self.assertEqual(self.params, [])
         inventory.use_retired_scope.assert_not_called()
         inventory.use_references.assert_not_called()
