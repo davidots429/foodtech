@@ -30,8 +30,7 @@ class ReconciliationTests(unittest.TestCase):
             store=SimpleNamespace(auth_table='foodtech-auth-sessions-dev', registry_table='foodtech-deletion-registry-dev',
                                   progress_table='foodtech-deletion-progress-dev'), use_references=use)
         self.arn = 'arn:aws:dynamodb:ap-southeast-2:123456789012:table/foodtech-source-access-restore-' + str(uuid4())
-        self.worker = SourceGrantReconciliation(inventory=self.inventory, client=self.client,
-                                               restored_catalog_arn=self.arn, clock=lambda: 100)
+        self.configure_restored_auth()
         self.scope = dict(subject=self.subject, request_id=self.request, reconciliation_id=self.restore, expected_version=4)
         self.record = {'pk': 'REGISTRY', 'sk': 'REQ#' + self.request, 'request_id': self.request,
             'status': 'RECONCILING', 'version': 4, 'reconciliation_id': self.restore,
@@ -49,6 +48,8 @@ class ReconciliationTests(unittest.TestCase):
                                         lambda params, **_: writes.append(copy.deepcopy(params)))
         with Stubber(self.client) as stub:
             self.lease(stub)
+            self.restore_pair(stub)
+            self.auth_response(stub)
             stub.add_response('transact_write_items', {}, {'TransactItems': ANY, 'ClientRequestToken': ANY})
             stub.add_response('transact_write_items', {}, {'TransactItems': ANY, 'ClientRequestToken': ANY})
             self.lease(stub)
@@ -57,7 +58,9 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result, {'delete_acknowledged': 2, 'next_index': 2,
                                  'references_exhausted': False, 'deletion_complete': False})
         for write in writes:
-            registry, delete = write['TransactItems']
+            registry, delete, auth = write['TransactItems']
+            self.assertEqual(auth['ConditionCheck']['TableName'], self.auth)
+            self.assertIn('attribute_not_exists(#grants)', auth['ConditionCheck']['ConditionExpression'])
             self.assertEqual(registry['ConditionCheck']['TableName'], self.inventory.store.registry_table)
             expression = registry['ConditionCheck']['ConditionExpression']
             for text in ['#status = :active', '#version = :version', 'reconciliation_id = :restore',
@@ -87,6 +90,8 @@ class ReconciliationTests(unittest.TestCase):
     def test_cancellation_race_is_rejected_in_delete_transaction(self):
         with Stubber(self.client) as stub:
             self.lease(stub)
+            self.restore_pair(stub)
+            self.auth_response(stub)
             stub.add_client_error('transact_write_items', service_error_code='TransactionCanceledException',
                 expected_params={'TransactItems': ANY, 'ClientRequestToken': ANY})
             with self.assertRaises(SourceGrantConflict):
@@ -98,6 +103,8 @@ class ReconciliationTests(unittest.TestCase):
         self.worker.clock = lambda: next(ticks)
         with Stubber(self.client) as stub:
             self.lease(stub)
+            self.restore_pair(stub)
+            self.auth_response(stub)
             with self.assertRaises(SourceGrantConflict):
                 self.worker.delete_page(**self.scope, limit=1)
             stub.assert_no_pending_responses()
@@ -106,22 +113,29 @@ class ReconciliationTests(unittest.TestCase):
         for present in [False, True]:
             with self.subTest(present=present), Stubber(self.client) as stub:
                 self.lease(stub)
+                self.restore_pair(stub)
+                self.auth_response(stub)
                 first = [{}] * 100
                 if present:
                     first[0] = {'Item': {'pk': {'S': 'GRANT#residual'}, 'sk': {'S': 'META'}}}
                 stub.add_response('transact_get_items', {'Responses': first})
                 stub.add_response('transact_get_items', {'Responses': [{}]})
+                self.auth_response(stub)
                 self.lease(stub)
                 result = self.worker.observe_empty(**self.scope)
                 self.assertEqual(result, {'state': 'RESIDUAL_FOUND' if present else 'CATALOG_EMPTY_OBSERVED',
-                                         'deletion_complete': False, 'restore_promotion_allowed': False})
+                                         'deletion_complete': False, 'restore_promotion_allowed': False,
+                                         'restored_auth_checked': True})
                 stub.assert_no_pending_responses()
 
     def test_changed_lease_after_empty_observation_does_not_return_success(self):
         with Stubber(self.client) as stub:
             self.lease(stub)
+            self.restore_pair(stub)
+            self.auth_response(stub)
             stub.add_response('transact_get_items', {'Responses': [{}] * 100})
             stub.add_response('transact_get_items', {'Responses': [{}]})
+            self.auth_response(stub)
             self.lease(stub, {'version': 5})
             with self.assertRaises(SourceGrantConflict):
                 self.worker.observe_empty(**self.scope)
@@ -131,7 +145,7 @@ class ReconciliationTests(unittest.TestCase):
                     self.arn.replace('ap-southeast-2', 'us-east-1'), self.arn[:-1] + 'z']:
             with self.subTest(arn=arn), self.assertRaises(ValueError):
                 SourceGrantReconciliation(inventory=self.inventory, client=self.client,
-                                         restored_catalog_arn=arn, clock=lambda: 100)
+                                         restored_catalog_arn=arn, restored_auth_arn=self.auth, restore_at=self.restore_at, clock=lambda: 100)
 
 
     def configure_restored_auth(self):
@@ -225,12 +239,12 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_other_restore_auth_table_is_rejected(self):
         self.configure_restored_auth()
-        for arn in (self.auth.replace('123456789012', '123456789013'),
+        for arn in (None, self.auth.replace('123456789012', '123456789013'),
                     self.auth[:self.auth.index('-restore-')] + '-dev',
                     self.auth.rsplit('-restore-', 1)[0] + '-restore-' + self.restore):
             with self.subTest(arn=arn), self.assertRaises(ValueError):
                 SourceGrantReconciliation(inventory=self.inventory, client=self.client,
-                    restored_catalog_arn=self.arn, restored_auth_arn=arn, clock=lambda: 100)
+                    restored_catalog_arn=self.arn, restored_auth_arn=arn, restore_at=self.restore_at, clock=lambda: 100)
 
 
     def test_wrong_restore_timestamp_source_or_incomplete_metadata_stops_before_data_reads(self):

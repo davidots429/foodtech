@@ -151,6 +151,7 @@ class SourceGrantRestoreSession:
     def start(self, *, subject, request_id, reconciliation_id, expected_version, hold_until):
         if not valid_subject(subject):
             raise ValueError('explicit source restoration subject required')
+        self.reconciliation.verify_restore_pair()
         lease = self.leases.acquire(request_id=request_id, reconciliation_id=reconciliation_id,
                                     expected_version=expected_version, hold_until=hold_until)
         progress = self.reconciliation.delete_page(subject=subject, request_id=request_id,
@@ -188,6 +189,7 @@ class SourceGrantRestoreSession:
         scope = {'request_id': request_id, 'reconciliation_id': reconciliation_id,
                  'expected_version': expected_version}
         self.leases.recover(**scope)
+        self.reconciliation.verify_restore_pair()
         result = None
 
         def use(subject, _head):
