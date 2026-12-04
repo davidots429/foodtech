@@ -5,13 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from foodtech_business_api import recovery_store_preflight as preflight
-from foodtech_business_api.s3_recovery_journal import s3_recovery_plan_digest
+from foodtech_business_api.s3_recovery_journal import S3RecoveryJournal, s3_recovery_plan_digest
 from foodtech_business_api.s3_recovery_replay import replay_s3_recovery
 from foodtech_business_api.s3_restore_verification import (
     S3RecoveryPlan, S3RecoveryStep, S3RestoreInventory, S3RestoreVerificationError,
 )
 from foodtech_business_api.synthetic_restore_fixture import (
-    PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests,
+    PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests, fixture_s3_seed_requests,
     fixture_tables, verify_fixture_tables,
 )
 
@@ -61,6 +61,23 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture_put_request(self.account, self.run_id, "other-table", "BEFORE")
 
+    def test_s3_seed_preserves_literal_ownership_encryption_and_marker_boundaries(self):
+        key = self.manifest["s3"]["restored_key_arn"]
+        before = fixture_s3_seed_requests(self.account, self.run_id, key, "BEFORE")
+        after = fixture_s3_seed_requests(self.account, self.run_id, key, "AFTER")
+        self.assertEqual([method for method, _ in before + after],
+                         ["put_object", "put_object", "put_object", "delete_object", "put_object"])
+        self.assertEqual([args["Key"] for _, args in before + after],
+                         [PREFIX + name for name in ("replaced.txt", "replaced.txt", "deleted.txt", "deleted.txt", "replaced.txt")])
+        for method, args in before + after:
+            self.assertEqual((args["Bucket"], args["ExpectedBucketOwner"]), (self.buckets[0], self.account))
+            if method == "put_object":
+                self.assertEqual((args["ServerSideEncryption"], args["SSEKMSKeyId"]), ("aws:kms", key))
+            else:
+                self.assertNotIn("VersionId", args)
+        with self.assertRaisesRegex(ValueError, "source storage key"):
+            fixture_s3_seed_requests(self.account, self.run_id, key.replace("ap-southeast-2", "us-east-1"), "BEFORE")
+
     def test_verified_fixture_label_and_exact_reads_are_distinct(self):
         mock = Mock()
         mock.scan.side_effect = self.scan_rows
@@ -75,8 +92,27 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
         self.assertEqual(table.call_count, 3)
         self.assertEqual(mock.scan.call_count, 6)
         self.assertEqual(journal.return_value.read_verified.call_count, 2)
+        expected_journal = f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/foodtech-synrestore-{self.run_id}-journal"
+        self.assertEqual(journal.call_args.kwargs["table_arn"], expected_journal)
         self.assertEqual(s3.call_args.kwargs["max_object_bytes"], 1024)
         self.assertEqual(s3.call_args.kwargs["expected_source_digests"], fixture_s3_digests(self.plan))
+
+    def test_shared_or_other_run_journal_fails_before_aws(self):
+        client, s3 = Mock(), Mock()
+        options = dict(plan=self.plan, attempt_id=self.run_id,
+                       restored_kms_key=self.manifest["s3"]["restored_key_arn"])
+        for name in ("foodtech-deletion-progress-dev",
+                     "foodtech-synrestore-11111111-1111-1111-1111-111111111111-journal"):
+            journal = S3RecoveryJournal(client=client,
+                table_arn=f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/{name}",
+                key_arn=self.manifest["s3"]["mapping_key_arn"], kms_client=Mock(), providers=Mock(), sdk=Mock())
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "same storage scope"):
+                    journal.replay(s3, **options)
+                with self.assertRaisesRegex(ValueError, "same storage scope"):
+                    journal.read_verified(**options, expected_digest=self.manifest["s3"]["replay_plan_digest"],
+                                          max_steps=10)
+        self.assertFalse(client.mock_calls or s3.mock_calls)
 
     def test_mixed_canonical_and_synthetic_bindings_fail(self):
         edits = [

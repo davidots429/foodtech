@@ -17,7 +17,7 @@ from .dynamodb_restore_verification import verify_restored_table
 from .s3_recovery_journal import S3RecoveryJournal, S3RecoveryJournalConflict
 from .s3_restore_verification import plan_s3_recovery, verify_s3_recovery_point
 from .synthetic_restore_fixture import (
-    BUCKET_PREFIX, PREFIX, fixture_buckets, fixture_s3_digests, fixture_tables, verify_fixture_tables,
+    BUCKET_PREFIX, PREFIX, fixture_buckets, fixture_s3_digests, fixture_tables, recovery_journal_arn, verify_fixture_tables,
 )
 
 REGION = "ap-southeast-2"
@@ -131,7 +131,7 @@ class RecoveryStoreSet:
                  "expected_owner": self.account, "prefix": self.prefix, "restore_at": self.restore_at,
                  "max_history": self.max_steps}
         plan = plan_s3_recovery(s3, **scope)
-        table_arn = f"arn:aws:dynamodb:{REGION}:{self.account}:table/foodtech-deletion-progress-dev"
+        table_arn = recovery_journal_arn(self.account, self.source_bucket, self.restored_bucket, self.prefix)
         journal = S3RecoveryJournal(client=dynamodb, table_arn=table_arn, key_arn=self.mapping_key_arn,
                                     kms_client=kms)
         options = {"attempt_id": self.attempt_id, "plan": plan, "expected_digest": self.plan_digest,

@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -55,6 +56,19 @@ class S3RecoveryWorkerTests(unittest.TestCase):
         self.assertEqual(s3_call.kwargs["endpoint_url"], "https://s3.ap-southeast-2.amazonaws.com")
         journal.return_value.replay.assert_called_once_with(self.clients["s3"], plan=self.plan,
             restored_kms_key=self.key, attempt_id=self.env["FOODTECH_S3_RECOVERY_ATTEMPT_ID"])
+
+    def test_same_run_bucket_names_choose_dedicated_journal(self):
+        run = "11111111-1111-1111-1111-111111111112"
+        self.plan = replace(self.plan, source_bucket=f"foodtech-rf-{run}-src-dev",
+            restored_bucket=f"foodtech-rf-{run}-dst-dev", prefix="trial/restore-v1/")
+        _, _, journal = self.run_replay({
+            "FOODTECH_S3_RECOVERY_SOURCE_BUCKET": self.plan.source_bucket,
+            "FOODTECH_S3_RECOVERY_RESTORED_BUCKET": self.plan.restored_bucket,
+            "FOODTECH_S3_RECOVERY_PREFIX": self.plan.prefix,
+            "FOODTECH_S3_RECOVERY_PLAN_DIGEST": s3_recovery_plan_digest(self.plan, self.key),
+        })
+        self.assertEqual(journal.call_args.kwargs["table_arn"],
+            f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/foodtech-synrestore-{run}-journal")
 
     def test_invalid_role_or_credential_provider_stops_before_data(self):
         self.session.get_credentials.return_value = SimpleNamespace(method="env")

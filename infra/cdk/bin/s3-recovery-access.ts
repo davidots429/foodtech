@@ -2,6 +2,7 @@ import { CfnOutput, CfnParameter, Stack, StackProps, Token } from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import { createHash } from "node:crypto";
+import { canonicalFixtureId, fixtureNames, fixturePrefix } from "./s3-recovery-synthetic-fixture.js";
 
 export function reviewedS3RecoveryScope(scope: Construct) {
   const bucket = (name: string) => {
@@ -19,7 +20,27 @@ export function reviewedS3RecoveryScope(scope: Construct) {
     throw new Error("S3 recovery needs distinct buckets and an exact nonempty object prefix");
   }
 
-  return { source, restored, prefix };
+  const fixtureMode = scope.node.tryGetContext("s3RecoveryVerificationSynthetic") ?? "false";
+  if (fixtureMode !== "true" && fixtureMode !== "false") throw new Error("Invalid synthetic verification mode");
+  const synthetic = fixtureMode === "true";
+  const { account, region } = Stack.of(scope);
+  let journalName = "foodtech-deletion-progress-dev";
+  let fixtureRun: string | undefined;
+  if (synthetic) {
+    const run = scope.node.tryGetContext("s3RecoveryVerificationSetId");
+    if (typeof run !== "string" || !canonicalFixtureId.test(run)) throw new Error("Exact synthetic restore run required");
+    const names = fixtureNames(account, run);
+    if (source !== names.source || restored !== names.restored || prefix !== fixturePrefix) {
+      throw new Error("S3 recovery fixture buckets and prefix must match the explicit same-run scope");
+    }
+    journalName = names.journalName;
+    fixtureRun = run;
+  } else if (source.startsWith("foodtech-rf-") || restored.startsWith("foodtech-rf-")) {
+    throw new Error("S3 recovery fixture buckets require explicit synthetic scope");
+  }
+  const journalArn = `arn:aws:dynamodb:${region}:${account}:table/${journalName}`;
+  const journalPk = "S3_RECOVERY#" + createHash("sha256").update(JSON.stringify([account, restored])).digest("hex");
+  return { source, restored, prefix, synthetic, journalName, journalArn, journalPk, run: fixtureRun };
 }
 
 /** Opt-in role definitions for one reviewed recovery destination and scope. */
@@ -29,17 +50,14 @@ export class S3RecoveryAccessStack extends Stack {
     if (stage !== "dev" || Token.isUnresolved(this.account) || !/^[0-9]{12}$/.test(this.account) || this.region !== "ap-southeast-2") {
       throw new Error("S3 recovery access requires dev and an explicit regional account");
     }
-    const { source, restored, prefix } = reviewedS3RecoveryScope(this);
+    const { source, restored, prefix, synthetic, journalName, journalArn: progress, journalPk } = reviewedS3RecoveryScope(this);
 
     const key = (name: string, description: string) => new CfnParameter(this, name, { type: "String", description,
       allowedPattern: `^arn:aws:kms:${this.region}:${this.account}:key/(?:[a-f0-9-]{36}|mrk-[a-f0-9]{32})$` }).valueAsString;
     const sourceKey = key("SourceKeyArn", "Existing reviewed source S3 SSE-KMS key");
     const restoredKey = key("RestoredKeyArn", "Existing reviewed isolated S3 SSE-KMS key");
     const mappingKey = key("MappingKeyArn", "Existing reviewed recovery mapping envelope key");
-    const progressKey = key("ProgressStorageKeyArn", "Existing reviewed deletion progress DynamoDB SSE key");
-    const progressName = `foodtech-deletion-progress-${stage}`;
-    const progress = `arn:aws:dynamodb:${this.region}:${this.account}:table/${progressName}`;
-    const journalPk = "S3_RECOVERY#" + createHash("sha256").update(JSON.stringify([this.account, restored])).digest("hex");
+    const progressKey = synthetic ? undefined : key("ProgressStorageKeyArn", "Existing reviewed deletion progress DynamoDB SSE key");
     const bucketArn = (name: string) => `arn:aws:s3:::${name}`;
     const objectArn = (name: string) => `${bucketArn(name)}/${prefix}*`;
     const regional = { "aws:RequestedRegion": this.region };
@@ -68,7 +86,8 @@ export class S3RecoveryAccessStack extends Stack {
         actions: ["s3:PutObject", "s3:DeleteObject", "s3:PutObjectTagging"], notResources: [objectArn(restored)] },
       { sid: "WriteOnlyThisBucketJournal", actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
         resources: [progress], conditions: {
-          StringEquals: { ...regional, "dynamodb:ReturnValues": "NONE" },
+          StringEquals: synthetic ? regional : { ...regional, "dynamodb:ReturnValues": "NONE" },
+          ...(synthetic ? { StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" } } : {}),
           "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": [journalPk] },
           Null: { "dynamodb:LeadingKeys": "false" },
         } },
@@ -77,10 +96,10 @@ export class S3RecoveryAccessStack extends Stack {
           "kms:EncryptionContext:journal": progress },
           Null: { "kms:EncryptionContext:attempt_id": "false", "kms:EncryptionContext:plan_digest": "false",
             "kms:EncryptionContext:index": "false" } } },
-      { sid: "UseOnlyProgressStorageKey", actions: ["kms:Decrypt"], resources: [progressKey],
+      ...(progressKey ? [{ sid: "UseOnlyProgressStorageKey", actions: ["kms:Decrypt"], resources: [progressKey],
         conditions: { StringEquals: { ...regional, "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
           "kms:EncryptionContext:aws:dynamodb:subscriberId": this.account,
-          "kms:EncryptionContext:aws:dynamodb:tableName": progressName } } },
+          "kms:EncryptionContext:aws:dynamodb:tableName": journalName } } }] : []),
       { sid: "ObserveOwnCallerIdentity", actions: ["sts:GetCallerIdentity"], resources: ["*"],
         conditions: { StringEquals: regional } },
     ];

@@ -82,8 +82,12 @@ export class RuntimeFoundationStack extends Stack {
     const tableNames = ["auth-sessions", "cooking-jobs", "data-flow", "ai-execution-registry",
       "ai-credential-vault", "identity-vault", "link-capsule", "deletion-registry", "deletion-progress", "tier-requests",
       "source-access"];
+    const replayScope = recoveryMode === "isolated-replay" ? reviewedS3RecoveryScope(this) : undefined;
+    if (replayScope?.synthetic && (collectionMode !== "disabled" || auditMode !== "disabled")) {
+      throw new Error("Synthetic recovery replay networking cannot be combined with another workload");
+    }
     // Endpoint resource policies are an additional boundary, not role grants.
-    if (recoveryMode !== "isolated-verify") dynamo.addToPolicy(new iam.PolicyStatement({
+    if (recoveryMode !== "isolated-verify" && !replayScope?.synthetic) dynamo.addToPolicy(new iam.PolicyStatement({
       principals: [new iam.AnyPrincipal()],
       // Runtime startup verifies table metadata before any workload processing.
       actions: ["dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:PutItem",
@@ -107,14 +111,22 @@ export class RuntimeFoundationStack extends Stack {
     s3.addToPolicy(new iam.PolicyStatement({ principals: [new iam.AnyPrincipal()],
       actions: ["s3:GetObject"], resources: [`arn:${this.partition}:s3:::prod-${this.region}-starport-layer-bucket/*`] }));
 
-    if (recoveryMode === "isolated-replay") {
-      const { source, restored, prefix } = reviewedS3RecoveryScope(this);
+    if (replayScope) {
+      const { source, restored, prefix } = replayScope;
       const sourceBucket = `arn:aws:s3:::${source}`;
       const restoreBucket = `arn:aws:s3:::${restored}`;
       const ownership = {
         "aws:PrincipalArn": `arn:aws:iam::${this.account}:role/foodtech-s3-recovery-task-${stage}`,
         "aws:ResourceAccount": this.account,
       };
+      if (replayScope.synthetic) dynamo.addToPolicy(new iam.PolicyStatement({
+        sid: "ReplayOnlyDedicatedSyntheticJournal", principals: [new iam.AnyPrincipal()],
+        actions: ["dynamodb:PutItem", "dynamodb:UpdateItem"], resources: [replayScope.journalArn],
+        conditions: { StringEquals: { "aws:PrincipalArn": ownership["aws:PrincipalArn"] },
+          StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+          "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": [replayScope.journalPk] },
+          Null: { "dynamodb:LeadingKeys": "false" } },
+      }));
       const add = (sid: string, actions: string[], resources: string[], equals: Record<string, string> = ownership) =>
         s3.addToPolicy(new iam.PolicyStatement({
           sid, actions, resources, principals: [new iam.AnyPrincipal()], conditions: { StringEquals: equals },
