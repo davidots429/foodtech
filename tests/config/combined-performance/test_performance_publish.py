@@ -1,11 +1,14 @@
+from base64 import urlsafe_b64encode
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 import sys
 from unittest import TestCase, main
 from unittest.mock import patch
 
 
-path = Path(__file__).resolve().parents[3] / "infra/scripts/performance_publish.py"
+root = Path(__file__).resolve().parents[3]
+path = root / "infra/scripts/performance_publish.py"
 spec = spec_from_file_location("performance_publish", path)
 module = module_from_spec(spec)
 with patch.object(sys, "path", [str(path.parent), *sys.path]):
@@ -32,6 +35,29 @@ class PublicationTest(TestCase):
         self.assertEqual([t["repository_name"] for t in targets],
                          ["foodtech/mock-dev", "foodtech/maintenance-dev", "foodtech/maintenance-dev"])
         self.assertTrue(all(t["registry"] == "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com" for t in targets))
+
+    def test_oidc_ref_is_bound_to_the_actual_workflow(self):
+        workflows = [p for p in (root / ".github/workflows").glob("*.yml")
+                     if "infra/scripts/performance_publish.py inspect" in p.read_text()]
+        self.assertEqual(len(workflows), 1)
+        expected = module.common.REPOSITORY + "/" + workflows[0].relative_to(root).as_posix() + "@refs/heads/main"
+        self.assertEqual(module.WORKFLOW, expected)
+        claims = {
+            "iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+            "repository": module.common.REPOSITORY, "repository_id": module.common.REPOSITORY_ID,
+            "repository_owner_id": module.common.OWNER_ID, "ref": "refs/heads/main", "sha": "a" * 40,
+            "event_name": "workflow_dispatch", "workflow_ref": expected, "nbf": 10, "exp": 20,
+            "sub": f"repo:davidots429@{module.common.OWNER_ID}/foodtech@{module.common.REPOSITORY_ID}:ref:refs/heads/main",
+        }
+        def token(payload):
+            encoded = urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+            return f"not-a-signature.{encoded}.mock"
+        ok = module.common.inspect_claims(token(claims), self.env("trial-mock"), now=15,
+                                          expected_workflow=module.WORKFLOW)
+        self.assertEqual(ok["sha"], "a" * 40)
+        with self.assertRaises(ValueError):
+            module.common.inspect_claims(token(claims | {"workflow_ref": expected.replace("combined-", "")}),
+                                         self.env("trial-mock"), now=15, expected_workflow=module.WORKFLOW)
 
     def test_refuses_incorrect_identity_context_or_frozen_corpus(self):
         for name, value in [

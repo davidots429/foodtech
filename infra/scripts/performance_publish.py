@@ -7,7 +7,7 @@ import re
 
 import maintenance_publish as common
 
-WORKFLOW = common.REPOSITORY + "/.github/workflows/publish-performance-probes.yml@refs/heads/main"
+WORKFLOW = common.REPOSITORY + "/.github/workflows/publish-combined-performance.yml@refs/heads/main"
 TARGETS = {
     "trial-mock": ("foodtech/mock-dev", "foodtech-mock-publish-dev"),
     "trial-python": ("foodtech/maintenance-dev", "foodtech-maintenance-publish-dev"),
