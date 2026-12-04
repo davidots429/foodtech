@@ -14,7 +14,8 @@ export function fixtureNames(account: string, run: string) {
     const slug = purpose.replaceAll("_", "-");
     return [purpose, { source_arn: `${root}${slug}-src`, restored_arn: `${root}${slug}-dst` }];
   }));
-  return { tables, source: `foodtech-rf-${run}-src-dev`, restored: `foodtech-rf-${run}-dst-dev` };
+  return { tables, journalName: `foodtech-synrestore-${run}-journal`,
+    source: `foodtech-rf-${run}-src-dev`, restored: `foodtech-rf-${run}-dst-dev` };
 }
 
 /** Fresh synthetic data sources only. Nothing is seeded, restored or executed by the stack. */
@@ -65,6 +66,15 @@ export class SyntheticRestoreFixtureStack extends Stack {
       });
       new CfnOutput(this, `FixtureSource-${purpose}`, { value: source.tableArn });
     }
+
+    const journal = new dynamodb.Table(this, "FixtureJournal", {
+      tableName: names.journalName,
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST, encryption: dynamodb.TableEncryption.DEFAULT,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    new CfnOutput(this, "FixtureJournalArn", { value: journal.tableArn });
 
     const storageKey = kms.Key.fromKeyArn(this, "ReviewedSyntheticSourceKey", keyArn);
     const bucket = new s3.Bucket(this, "SyntheticSource", {

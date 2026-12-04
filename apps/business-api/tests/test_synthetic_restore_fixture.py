@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from foodtech_business_api import recovery_store_preflight as preflight
-from foodtech_business_api.s3_recovery_journal import s3_recovery_plan_digest
+from foodtech_business_api.s3_recovery_journal import S3RecoveryJournal, s3_recovery_plan_digest
 from foodtech_business_api.s3_recovery_replay import replay_s3_recovery
 from foodtech_business_api.s3_restore_verification import (
     S3RecoveryPlan, S3RecoveryStep, S3RestoreInventory, S3RestoreVerificationError,
@@ -75,8 +75,27 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
         self.assertEqual(table.call_count, 3)
         self.assertEqual(mock.scan.call_count, 6)
         self.assertEqual(journal.return_value.read_verified.call_count, 2)
+        expected_journal = f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/foodtech-synrestore-{self.run_id}-journal"
+        self.assertEqual(journal.call_args.kwargs["table_arn"], expected_journal)
         self.assertEqual(s3.call_args.kwargs["max_object_bytes"], 1024)
         self.assertEqual(s3.call_args.kwargs["expected_source_digests"], fixture_s3_digests(self.plan))
+
+    def test_shared_or_other_run_journal_fails_before_aws(self):
+        client, s3 = Mock(), Mock()
+        options = dict(plan=self.plan, attempt_id=self.run_id,
+                       restored_kms_key=self.manifest["s3"]["restored_key_arn"])
+        for name in ("foodtech-deletion-progress-dev",
+                     "foodtech-synrestore-11111111-1111-1111-1111-111111111111-journal"):
+            journal = S3RecoveryJournal(client=client,
+                table_arn=f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/{name}",
+                key_arn=self.manifest["s3"]["mapping_key_arn"], kms_client=Mock(), providers=Mock(), sdk=Mock())
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "same storage scope"):
+                    journal.replay(s3, **options)
+                with self.assertRaisesRegex(ValueError, "same storage scope"):
+                    journal.read_verified(**options, expected_digest=self.manifest["s3"]["replay_plan_digest"],
+                                          max_steps=10)
+        self.assertFalse(client.mock_calls or s3.mock_calls)
 
     def test_mixed_canonical_and_synthetic_bindings_fail(self):
         edits = [

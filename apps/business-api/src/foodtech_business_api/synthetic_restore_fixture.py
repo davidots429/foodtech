@@ -20,14 +20,24 @@ def fixture_buckets(run):
     return (f"{BUCKET_PREFIX}{run}-src-dev", f"{BUCKET_PREFIX}{run}-dst-dev")
 
 
-def is_fixture_replay(source, restored, prefix):
-    """Reject mixing a known synthetic namespace with any other storage."""
+def fixture_replay_id(source, restored, prefix):
+    """Identify one exact run or reject mixing fixture and ordinary storage."""
     if not (source.startswith(BUCKET_PREFIX) or restored.startswith(BUCKET_PREFIX)):
-        return False
+        return None
     match = re.fullmatch(r"foodtech-rf-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})-src-dev", source)
     if match is None or (source, restored) != fixture_buckets(match[1]) or prefix != PREFIX:
         raise ValueError("S3 fixture replay must use the exact same-run buckets and prefix")
-    return True
+    return match[1]
+
+
+def is_fixture_replay(source, restored, prefix):
+    return fixture_replay_id(source, restored, prefix) is not None
+
+
+def recovery_journal_arn(account, source, restored, prefix):
+    run = fixture_replay_id(source, restored, prefix)
+    name = f"foodtech-synrestore-{run}-journal" if run else "foodtech-deletion-progress-dev"
+    return f"arn:aws:dynamodb:{REGION}:{account}:table/{name}"
 
 
 def fixture_item(run, purpose, phase):

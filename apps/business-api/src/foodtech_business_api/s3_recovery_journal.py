@@ -16,6 +16,7 @@ from boto3.dynamodb.types import TypeSerializer
 from .deletion_checkpoint_cipher import SUITE
 from .s3_recovery_replay import replay_s3_recovery
 from .s3_restore_verification import S3RecoveryPlan, S3RecoveryVersionMapping
+from .synthetic_restore_fixture import recovery_journal_arn
 
 
 class S3RecoveryJournalConflict(RuntimeError):
@@ -47,7 +48,8 @@ class S3RecoveryJournal:
 
     def __init__(self, *, client, table_arn: str, key_arn: str, kms_client, sdk=None, providers=None):
         table_match = re.fullmatch(
-            r"arn:aws:dynamodb:ap-southeast-2:([0-9]{12}):table/foodtech-deletion-progress-[a-z0-9-]{1,32}",
+            r"arn:aws:dynamodb:ap-southeast-2:([0-9]{12}):table/foodtech-(?:deletion-progress-dev|"
+            r"synrestore-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-journal)",
             table_arn if isinstance(table_arn, str) else "",
         )
         if not table_match or not isinstance(key_arn, str) or not re.fullmatch(
@@ -70,11 +72,17 @@ class S3RecoveryJournal:
         pk = "S3_RECOVERY#" + hashlib.sha256(_json([self.owner, bucket])).hexdigest()
         return {"pk": pk, "sk": "ATTEMPT"}
 
+    def _validate_journal_scope(self, plan):
+        if not isinstance(plan, S3RecoveryPlan) or plan.expected_owner != self.owner:
+            raise ValueError("S3 recovery plan must use the journal account")
+        if self.table_arn != recovery_journal_arn(self.owner, plan.source_bucket, plan.restored_bucket, plan.prefix):
+            raise ValueError("S3 recovery plan and journal must use the same storage scope")
+
     def read_verified(self, *, attempt_id: str, plan: S3RecoveryPlan, restored_kms_key: str,
                       expected_digest: str, max_steps: int) -> tuple[S3RecoveryVersionMapping, ...]:
         """Read a completed replay's exact mappings. Does not authorize deletion or opening."""
+        self._validate_journal_scope(plan)
         if (not isinstance(attempt_id, str) or str(UUID(attempt_id)) != attempt_id
-                or not isinstance(plan, S3RecoveryPlan) or plan.expected_owner != self.owner
                 or not isinstance(restored_kms_key, str) or not re.fullmatch(
                     rf"arn:aws:kms:ap-southeast-2:{self.owner}:key/[A-Za-z0-9-]+", restored_kms_key)
                 or type(max_steps) is not int or not 1 <= max_steps <= 10000 or len(plan.steps) > max_steps):
@@ -160,8 +168,7 @@ class S3RecoveryJournal:
     def replay(self, s3, *, attempt_id: str, plan: S3RecoveryPlan, restored_kms_key: str):
         if not isinstance(attempt_id, str) or str(UUID(attempt_id)) != attempt_id:
             raise ValueError("canonical S3 recovery attempt identifier required")
-        if not isinstance(plan, S3RecoveryPlan) or plan.expected_owner != self.owner:
-            raise ValueError("S3 recovery plan must use the journal account")
+        self._validate_journal_scope(plan)
 
         head = self._head_key(plan.restored_bucket)
         pk = head["pk"]

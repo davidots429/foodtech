@@ -1,8 +1,7 @@
 import { Stack } from "aws-cdk-lib";
 import { Construct } from "constructs";
-import { createHash } from "node:crypto";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
-import { fixtureNames, fixturePrefix } from "./s3-recovery-synthetic-fixture.js";
+import { fixtureNames } from "./s3-recovery-synthetic-fixture.js";
 
 export const verificationRoleName = "foodtech-s3-recovery-verify-task-dev";
 
@@ -11,7 +10,7 @@ export function verificationScope(scope: Construct, stage: string) {
   if (stage !== "dev" || region !== "ap-southeast-2" || !/^\d{12}$/.test(account)) {
     throw new Error("S3 recovery verification requires an explicit Sydney development account");
   }
-  const { source, restored, prefix } = reviewedS3RecoveryScope(scope);
+  const { source, restored, prefix, synthetic, journalName, journalArn: progress, journalPk } = reviewedS3RecoveryScope(scope);
   if (![source, restored].every(name => /^foodtech-[a-z0-9-]{0,49}[a-z0-9]-dev$/.test(name))) {
     throw new Error("S3 verification requires development buckets");
   }
@@ -22,15 +21,7 @@ export function verificationScope(scope: Construct, stage: string) {
   };
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   const recoveryId = required("s3RecoveryVerificationSetId", uuid);
-  const fixtureMode = scope.node.tryGetContext("s3RecoveryVerificationSynthetic") ?? "false";
-  if (fixtureMode !== "true" && fixtureMode !== "false") throw new Error("Invalid synthetic verification mode");
-  const synthetic = fixtureMode === "true";
   const names = fixtureNames(account, recoveryId);
-  if (synthetic
-      ? (source !== names.source || restored !== names.restored || prefix !== fixturePrefix)
-      : (source.startsWith("foodtech-rf-") || restored.startsWith("foodtech-rf-"))) {
-    throw new Error("S3 recovery fixture buckets and prefix must match the explicit same-run scope");
-  }
   const attemptId = required("s3RecoveryAttemptId", uuid);
   const restoreAt = required("s3RecoveryRestoreAt", /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   const stamp = new Date(restoreAt);
@@ -43,7 +34,7 @@ export function verificationScope(scope: Construct, stage: string) {
     source: required("s3RecoverySourceKeyArn", keyPattern),
     restored: required("s3RecoveryRestoredKeyArn", keyPattern),
     mapping: required("s3RecoveryMappingKeyArn", keyPattern),
-    progress: required("s3RecoveryProgressKeyArn", keyPattern),
+    progress: synthetic ? undefined : required("s3RecoveryProgressKeyArn", keyPattern),
   };
   if ([keys.source, keys.restored, keys.progress].includes(keys.mapping)) {
     throw new Error("S3 verification mapping key must be separate from storage keys");
@@ -66,8 +57,6 @@ export function verificationScope(scope: Construct, stage: string) {
   const tables = synthetic ? names.tables : Object.fromEntries(Object.entries(stems).map(([purpose, stem]) => [purpose, {
     source_arn: `${tableRoot}${stem}-dev`, restored_arn: `${tableRoot}${stem}-restore-${recoveryId}`,
   }]));
-  const progress = `${tableRoot}deletion-progress-dev`;
-  const journalPk = "S3_RECOVERY#" + createHash("sha256").update(JSON.stringify([account, restored])).digest("hex");
   const taskRole = `arn:aws:iam::${account}:role/${verificationRoleName}`;
   const fixtureScans = synthetic ? Object.values(tables).flatMap(table => [table.source_arn, table.restored_arn]) : [];
   const manifest = JSON.stringify({ account, recovery_id: recoveryId, restore_at: restoreAt, tables,
@@ -75,7 +64,7 @@ export function verificationScope(scope: Construct, stage: string) {
     s3: { source_bucket: source, restored_bucket: restored, prefix, journal_attempt_id: attemptId,
       replay_plan_digest: planDigest, mapping_key_arn: keys.mapping, restored_key_arn: keys.restored, max_steps: maxSteps },
   });
-  return { source, restored, prefix, account, region, keys, tables, progress, journalPk, taskRole, maxBytes,
+  return { source, restored, prefix, account, region, keys, tables, progress, journalName, journalPk, taskRole, maxBytes,
     manifest, attemptId, planDigest, fixtureScans,
     sourceBucketArn: `arn:aws:s3:::${source}`, restoredBucketArn: `arn:aws:s3:::${restored}`,
     sourceObjectArn: `arn:aws:s3:::${source}/${prefix}*`, restoredObjectArn: `arn:aws:s3:::${restored}/${prefix}*` };

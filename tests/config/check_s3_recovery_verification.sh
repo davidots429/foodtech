@@ -62,6 +62,20 @@ synth "$task" fixture-task -c provisionS3RecoveryVerification=true \
 synth "$isolation" fixture-isolation -c provisionS3RecoveryIsolation=true -c s3RecoveryVerificationReads=true
 synth "$network" fixture-network -c provisionRuntimeFoundation=true -c runtimeEgressMode=nat -c runtimeImageRepositoryMode=existing \
   -c runtimeS3RecoveryMode=isolated-verify
+access=FoodtechS3RecoveryAccess-dev
+synth "$access" fixture-access -c provisionS3RecoveryAccess=true
+runtime=FoodtechS3RecoveryRuntime-dev
+image="s3RecoveryImageUri=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/maintenance-dev@sha256:$(printf '%064d' 0)"
+synth "$runtime" fixture-runtime -c provisionS3RecoveryRuntime=true -c "$image"
+if synth "$runtime" mixed-fixture -c provisionS3RecoveryRuntime=true -c "$image" \
+    -c s3RecoveryRestoredBucket=foodtech-synthetic-restore-dev 2>"$tmp/rejection"; then
+  echo 'Accepted mismatched fixture scope in the replay runtime'; exit 1
+fi
+grep -q "fixture buckets and prefix must match" "$tmp/rejection"
+synth "$network" fixture-replay -c provisionRuntimeFoundation=true -c runtimeEgressMode=nat -c runtimeImageRepositoryMode=existing \
+  -c runtimeS3RecoveryMode=isolated-replay
 python3 ../../tests/config/check_s3_recovery_verification.py \
   "$tmp/fixture-task/$task.template.json" "$tmp/fixture-isolation/$isolation.template.json" \
-  "$tmp/fixture-network/$network.template.json" "$tmp/fixture-closed/$fixture.template.json" "$tmp/fixture-seed/$fixture.template.json"
+  "$tmp/fixture-network/$network.template.json" "$tmp/fixture-closed/$fixture.template.json" "$tmp/fixture-seed/$fixture.template.json" \
+  "$tmp/fixture-access/$access.template.json" "$tmp/fixture-replay/$network.template.json" \
+  "$tmp/fixture-runtime/$runtime.template.json"

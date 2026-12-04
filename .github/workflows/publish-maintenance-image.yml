@@ -155,6 +155,9 @@ jobs:
             status=0
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.s3_recovery_worker || status=$?
             test "$status" -eq 2
+            status=0
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.s3_recovery_verification_worker || status=$?
+            test "$status" -eq 1
           fi
       - name: Verify disabled deletion audit worker before obtaining AWS credentials
         if: inputs.operation == 'publish'

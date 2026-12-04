@@ -100,8 +100,41 @@ if synthetic:
     assert set(indexed["VerifyExactSyntheticContents"]["Resource"]) == fixture_arns
     assert manifest["s3"]["source_bucket"] == f"foodtech-rf-{fixture_id}-src-dev"
     assert manifest["s3"]["restored_bucket"] == f"foodtech-rf-{fixture_id}-dst-dev"
-    for template, expected_mode in zip(fixture, ("closed", "seed"), strict=True):
-        sources = resources(template, "AWS::DynamoDB::Table")
+    journal_name = f"foodtech-synrestore-{fixture_id}-journal"
+    journal_arn = f"arn:aws:dynamodb:ap-southeast-2:{account}:table/{journal_name}"
+    assert journal["Resource"] == journal_arn
+    assert scope["DecryptReviewedReplayMappings"]["Condition"]["StringEquals"]["kms:EncryptionContext:journal"] == journal_arn
+    assert "DecryptProgressStorageViaDynamoDb" not in scope
+    closed, seeded, access, replay, runtime = fixture
+    runtime_task, = resources(runtime, "AWS::ECS::TaskDefinition")
+    runtime_container, = runtime_task["ContainerDefinitions"]
+    assert runtime_container["EntryPoint"] == ["python", "-m", "foodtech_business_api.s3_recovery_worker"]
+    writer_vars = {row["Name"]: row["Value"] for row in runtime_container["Environment"]}
+    for field, label in (("source_bucket", "SOURCE_BUCKET"), ("restored_bucket", "RESTORED_BUCKET"), ("prefix", "PREFIX")):
+        assert writer_vars[f"FOODTECH_S3_RECOVERY_{label}"] == objects[field]
+    assert set(writer_vars).isdisjoint({"FOODTECH_S3_RECOVERY_JOURNAL_ARN", "FOODTECH_S3_RECOVERY_JOURNAL_TABLE"})
+    access_policies = [policy["PolicyDocument"]["Statement"] for policy in resources(access, "AWS::IAM::ManagedPolicy")]
+    writer, = [p for p in access_policies if "dynamodb:UpdateItem" in action_set(p)]
+    writer = {row["Sid"]: row for row in writer}
+    assert writer["WriteOnlyThisBucketJournal"]["Resource"] == journal_arn
+    assert writer["EncryptMappingOnly"]["Condition"]["StringEquals"]["kms:EncryptionContext:journal"] == journal_arn
+    assert "UseOnlyProgressStorageKey" not in writer
+    replay_dynamo, = [ep for ep in resources(replay, "AWS::EC2::VPCEndpoint") if action_set(
+        ep["PolicyDocument"]["Statement"]) & {"dynamodb:PutItem"}]
+    replay_write, = replay_dynamo["PolicyDocument"]["Statement"]
+    assert replay_write["Resource"] == journal_arn
+    assert set(replay_write["Action"]) == {"dynamodb:PutItem", "dynamodb:UpdateItem"}
+    assert replay_write["Condition"]["ForAllValues:StringEquals"] == journal["Condition"]["ForAllValues:StringEquals"]
+    for entry in (writer["WriteOnlyThisBucketJournal"], replay_write):
+        assert entry["Condition"]["StringEqualsIfExists"] == {"dynamodb:ReturnValues": "NONE"}
+        assert "dynamodb:ReturnValues" not in entry["Condition"]["StringEquals"]
+    for template, expected_mode in ((closed, "closed"), (seeded, "seed")):
+        all_tables = resources(template, "AWS::DynamoDB::Table")
+        journal_table, = [row for row in all_tables if row["TableName"] == journal_name]
+        assert journal_table["BillingMode"] == "PAY_PER_REQUEST"
+        assert "PointInTimeRecoverySpecification" not in journal_table
+        assert journal_table.get("SSESpecification", {"SSEEnabled": False}) == {"SSEEnabled": False}
+        sources = [row for row in all_tables if row is not journal_table]
         assert len(sources) == 3
         assert {item["TableName"] for item in sources} == {f"{name}-src".split(":table/")[1] for name in names.values()}
         for item in sources:
@@ -123,6 +156,8 @@ if synthetic:
         assert "s3:DeleteObjectVersion" in as_list(policy["SyntheticObjectVersionsStayIntact"]["Action"])
         assert (policy["SyntheticObjectWritesRequireReviewedSeeder"].get("Condition") is None) == (expected_mode == "closed")
 else:
+    assert journal["Resource"].endswith(":table/foodtech-deletion-progress-dev")
+    assert "DecryptProgressStorageViaDynamoDb" in scope
     assert "dynamodb:Scan" not in action_set(indexed.values())
 assert "s3:PutObject" not in action_set(indexed.values())
 print("Dedicated S3 recovery verifier task, role boundary, bucket phase and private endpoints match.")

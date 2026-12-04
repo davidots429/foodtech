@@ -43,10 +43,10 @@ export class S3RecoveryVerificationStack extends Stack {
           "kms:EncryptionContext:plan_digest": scope.planDigest,
           "kms:EncryptionContext:journal": scope.progress },
           Null: { "kms:EncryptionContext:index": "false", "kms:ViaService": "true" } } },
-      { sid: "DecryptProgressStorageViaDynamoDb", actions: ["kms:Decrypt"], resources: [keys.progress],
+      ...(keys.progress ? [{ sid: "DecryptProgressStorageViaDynamoDb", actions: ["kms:Decrypt"], resources: [keys.progress],
         conditions: { StringEquals: { ...regionCondition, "kms:ViaService": `dynamodb.${region}.amazonaws.com`,
           "kms:EncryptionContext:aws:dynamodb:subscriberId": account,
-          "kms:EncryptionContext:aws:dynamodb:tableName": "foodtech-deletion-progress-dev" } } },
+          "kms:EncryptionContext:aws:dynamodb:tableName": scope.journalName } } }] : []),
       { sid: "ReadOwnIdentity", actions: ["sts:GetCallerIdentity"], resources: ["*"],
         conditions: { StringEquals: regionCondition } },
     ];
