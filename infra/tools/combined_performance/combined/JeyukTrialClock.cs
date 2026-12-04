@@ -47,9 +47,18 @@ internal static partial class JeyukTrialClock
                 var raw = json.TryGetProperty("ClockDrift", out var c) ? c : default;
                 JsonElement? Read(string k) => raw.ValueKind == JsonValueKind.Object &&
                     raw.TryGetProperty(k, out var f) ? f : null;
+                var reference = Read("ReferenceTime");
+                var alternate = Read("ReferenceTimestamp");
+                if (reference is { ValueKind: not (JsonValueKind.String or JsonValueKind.Null) } ||
+                    alternate is { ValueKind: not (JsonValueKind.String or JsonValueKind.Null) })
+                    throw new InvalidDataException("Invalid task clock reference.");
+                var first = reference?.GetString();
+                var second = alternate?.GetString();
+                if (first is not null && second is not null && first != second)
+                    throw new InvalidDataException("Conflicting task clock references.");
                 Write(new { kind="CLOCK", role="mock", run, wallBeforeMs=wb, monotonicBeforeMs=mb,
                     wallAfterMs=wa, monotonicAfterMs=ma, family=wantedFamily,
-                    taskMetadata=new {TaskARN=task, ClockDrift=new {ReferenceTime=Read("ReferenceTime"),
+                    taskMetadata=new {TaskARN=task, ClockDrift=new {ReferenceTime=first ?? second,
                         ClockErrorBound=Read("ClockErrorBound"), ClockSynchronizationStatus=Read("ClockSynchronizationStatus")}}});
                 ready.TrySetResult();
             }
