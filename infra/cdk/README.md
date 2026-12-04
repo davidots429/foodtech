@@ -106,6 +106,8 @@ manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`�
 
 실행자는 사설 subnet과 지정 보안 그룹, 공인 IP 없음, 명령·환경·역할 재정의 없음으로 정확한 Task revision만 사용한다. 환경 변수의 해시는 전송 손상 검사이며 역할 정책을 대신하지 않는다. KMS 키 정책과 조합 권한, 기존 복제망 부재, 실제 정리·시간·예산은 실행 검토에서 확인한다. 적용·실행을 포함하지 않는 소스 검증은 `bash tests/config/check_s3_recovery_verification.sh`로 재현한다.
 
+합성 시험에 한해 `s3RecoveryVerificationMode=synthetic-s3-only`를 지정하면 별도 진입점이 같은 사설 역할에서 S3와 전용 암호화 저널만 읽는다. 원천·복원 표의 `DescribeTable`·`Scan`은 권한 경계에서 제외한다. 검증기는 실행 ID, 재생 시도 ID, 복원 시각, 계획 해시와 `SYNTHETIC_S3_LEG_VERIFIED` 상태를 반환한다. 이 결과만으로 공통 복원 통과, 데이터 삭제, 환경 개방을 판정하지 않는다. 동일 실행의 독립 DynamoDB 증거가 별도로 필요하다. 인수를 생략하면 기존 통합 검증 모드를 유지한다.
+
 ### 합성 전용 공통 복원 훈련
 
 `provisionSyntheticRestoreFixture=true`와 하나의 `s3RecoveryVerificationSetId`를 사용하면 기존 개인정보 표와 다른 합성 원천 3개 및 버전 관리 S3 원천 정의가 준비된다. 자동 데이터 생성·PITR 복원·네트워크 적용은 없다. 기본은 쓰기 차단이며, 필요한 창에만 `s3RecoverySyntheticSeedWrites=true`와 검토된 같은 계정의 정확한 `s3RecoverySyntheticSeederRoleArn`을 지정한다. 이 템플릿은 해당 역할에 IAM 권한을 부여하지 않는다. 초기화에는 공개 상수만 사용한다. `fixture_put_request`가 산출하는 BEFORE·AFTER 조건부 요청을 각 표에 한 번만 쓰고, 승인된 공통 UTC 복원점 전후와 실제 영수증을 확인한다. 쓰기 창을 닫은 뒤 전체 행을 대조한다. 합성 S3 원천에는 정확한 시험 키와 SSE-KMS 헤더를 사용한다. `s3RecoverySyntheticSeedOperatorRoleArn`으로 검토된 같은 계정 운영 역할을 지정하면 쓰기 창 안에서만 좁은 전용 seeder를 생성한다(기존 seeder 직접 지정과 배타적). 이 역할은 세 원천 표의 합성 파티션과 공개 S3 fixture 키 두 개만 쓴다. `fixture_s3_seed_requests`의 순서대로 실행하되, 앞서 기록한 동일 키의 버전과 다른 UTC 초가 된 다음 쓰며 실제 서비스의 `LastModified` 선후가 일치하는지 확인한다. 시각이 겹치거나 영수증을 잃으면 재발행하지 않으며 합성 복원점을 확정하지 않는다.

@@ -118,6 +118,38 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
                                           max_steps=10)
         self.assertFalse(client.mock_calls or s3.mock_calls)
 
+    def test_s3_only_checks_journal_and_contents_but_never_restores_or_claims_release(self):
+        scope = preflight.RecoveryStoreSet.from_manifest(self.manifest)
+        client, s3, kms = Mock(), Mock(), Mock()
+        with patch.object(preflight, "verify_restored_table") as tables, \
+                patch.object(preflight, "plan_s3_recovery", return_value=self.plan), \
+                patch.object(preflight, "S3RecoveryJournal") as journal, \
+                patch.object(preflight, "verify_s3_recovery_point", return_value=S3RestoreInventory(3, 1)) as body, \
+                patch.object(preflight, "verified_cleanup_digest", return_value="d" * 64):
+            result = scope.verify_synthetic_s3_leg(dynamodb=client, s3=s3, kms=kms, max_object_bytes=4096)
+            journal.return_value.read_verified.side_effect = [(), ("changed",)]
+            with self.assertRaises(preflight.S3RecoveryJournalConflict):
+                scope.verify_synthetic_s3_leg(dynamodb=client, s3=s3, kms=kms, max_object_bytes=4096)
+        self.assertEqual(result, {
+            "status": "SYNTHETIC_S3_LEG_VERIFIED", "run": self.run_id, "attempt": self.run_id,
+            "plan_digest": self.manifest["s3"]["replay_plan_digest"], "restore_at": self.manifest["restore_at"],
+            "s3_object_versions": 3, "s3_delete_markers": 1, "s3_inventory_sha256": "d" * 64,
+            "dynamodb_restore_verified": False, "deletion_authorized": False, "release_authorized": False,
+        })
+        self.assertEqual(body.call_args.kwargs["expected_source_digests"], fixture_s3_digests(self.plan))
+        tables.assert_not_called()
+        client.scan.assert_not_called()
+
+    def test_s3_only_rejects_ordinary_scope_and_excess_history_before_reads(self):
+        from dataclasses import replace
+
+        scope = preflight.RecoveryStoreSet.from_manifest(self.manifest)
+        client = Mock()
+        for invalid in (replace(scope, fixture_id=None), replace(scope, max_steps=4), replace(scope, max_steps=11)):
+            with self.assertRaisesRegex(ValueError, "bounded synthetic"):
+                invalid.verify_synthetic_s3_leg(dynamodb=client, s3=client, kms=client, max_object_bytes=1024)
+        self.assertFalse(client.mock_calls)
+
     def test_mixed_canonical_and_synthetic_bindings_fail(self):
         edits = [
             ("implicit", lambda m: m.pop("synthetic_fixture")),
