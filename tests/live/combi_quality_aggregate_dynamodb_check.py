@@ -13,7 +13,8 @@ from foodtech_business_api import cooking
 from foodtech_business_api.assessment_aggregate import _hash
 from foodtech_business_api.auth_store import Session
 from foodtech_business_api.combi_refresh_worker import process_pending_marker, RefreshNotAuthorized
-from foodtech_business_api.combi_refresh_backfill import backfill_pending_page
+from foodtech_business_api.combi_refresh_keys import refresh_partition
+from foodtech_business_api.combi_refresh_partition_migration import move_legacy_row
 from foodtech_business_api.cooking_store import meal_aggregate_shard
 from foodtech_business_api.cooking_store import DynamoCookingStore, Conflict
 from foodtech_business_api.main import app
@@ -27,7 +28,8 @@ async def scenario(store, partitions, auth, auth_keys):
     subject = 'synthetic-meal-aggregate-' + uuid4().hex
     meal_id, rice_id, transition_id, fish_id = (str(uuid4()) for _ in range(4))
     meal_pk = f'SCOPE#USER#{subject}#COMBI_MEAL#{meal_id}'
-    partitions.append(meal_pk)
+    refresh_pk = refresh_partition(meal_pk)
+    partitions.extend((meal_pk, refresh_pk))
     recipe = 'synthetic-' + uuid4().hex
     event_sk = 'EVENT#000000000002'
     pointer = {'version': 1, 'safety_version': 1, 'event_sk': event_sk, 'usable': True,
@@ -91,7 +93,7 @@ async def scenario(store, partitions, auth, auth_keys):
             assert retry.json()['result_id'] == result['result_id']
             group_key = {'pk': f'SCOPE#USER#{subject}#MEAL_AGGREGATE_GROUPS', 'sk': f'GROUP#{group}'}
             store.table.delete_item(Key=group_key)
-            dependency_key = {'pk': meal_pk, 'sk': f'MEAL_AGGREGATE#DEP#{group}'}
+            dependency_key = {'pk': refresh_pk, 'sk': f'MEAL_AGGREGATE#DEP#{group}'}
             store.table.delete_item(Key=dependency_key)
             repaired = await client.post('/api/customer/combi-quality-aggregates', headers=headers, json=body)
             repaired.raise_for_status()
@@ -139,7 +141,7 @@ async def scenario(store, partitions, auth, auth_keys):
             with patch.object(store, 'save_meal_aggregate', side_effect=change_before_save):
                 changed = await client.post('/api/customer/combi-quality-aggregates', headers=headers, json=body)
             assert changed.status_code == 409, changed.text
-            dirty = store.table.get_item(Key={'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True)['Item']
+            dirty = store.table.get_item(Key={'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True)['Item']
             assert int(dirty['version']) == 2 and dirty['state'] == 'PENDING'
             freshness = await client.get(link + '/freshness')
             assert freshness.json()['status'] == 'CHANGED'
@@ -152,7 +154,7 @@ async def scenario(store, partitions, auth, auth_keys):
             pending = await client.post(pending_path, headers=headers)
             pending.raise_for_status()
             assert pending.json() == {'status': 'REFRESHED', 'refreshed_group_count': 2, 'meal_version': 2}
-            assert not store.table.get_item(Key={'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
+            assert not store.table.get_item(Key={'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
             assert (await client.post(pending_path, headers=headers)).json()['status'] == 'NO_PENDING'
             list_path = f'/api/customer/combi-quality-aggregates/groups/{group}/results?limit=1'
             first_page = await client.get(list_path)
@@ -173,24 +175,31 @@ async def scenario(store, partitions, auth, auth_keys):
                 return acknowledge(*args)
             with patch.object(store, 'acknowledge_meal_aggregate_dirty', side_effect=change_before_ack):
                 assert (await client.post(pending_path, headers=headers)).status_code == 409
-            marker = store.table.get_item(Key={'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True)['Item']
+            marker = store.table.get_item(Key={'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True)['Item']
             assert int(marker['version']) == 4 and marker['state'] == 'PENDING'
-            # Emulate only this synthetic legacy marker without scanning the development table.
-            marker_key = {'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}
-            store.table.update_item(Key=marker_key, UpdateExpression='REMOVE aggregate_refresh_shard')
-            legacy = store.table.get_item(Key=marker_key, ConsistentRead=True)['Item']
-            class SyntheticPage:
-                meta = store.table.meta
-                def scan(self, **_kwargs):
-                    return {'Items': [legacy]}
-                def update_item(self, **kwargs):
-                    return store.table.update_item(**kwargs)
-            class StaleSyntheticPage(SyntheticPage):
-                def scan(self, **_kwargs):
-                    return {'Items': [{**legacy, 'version': 3}]}
-            assert backfill_pending_page(StaleSyntheticPage())['changed'] == 1
-            assert 'aggregate_refresh_shard' not in store.table.get_item(Key=marker_key, ConsistentRead=True)['Item']
-            assert backfill_pending_page(SyntheticPage())['updated'] == 1
+            # Only this synthetic partition is touched, never a shared table scan.
+            marker_key = {'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}
+            legacy = {**marker, 'pk': meal_pk}
+            legacy.pop('aggregate_refresh_shard')
+            store.table.put_item(Item=legacy, ConditionExpression='attribute_not_exists(pk)')
+            store.table.delete_item(Key=marker_key)
+            current_dependency = store.table.get_item(Key=dependency_key, ConsistentRead=True)['Item']
+            legacy_dependency = {**current_dependency, 'pk': meal_pk}
+            store.table.put_item(Item=legacy_dependency, ConditionExpression='attribute_not_exists(pk)')
+            store.table.delete_item(Key=dependency_key)
+            try:
+                move_legacy_row(store.table, store.client, auth_table=auth.name, row=legacy,
+                                expected_epoch=0, meal_version=4)
+                raise AssertionError('DIRTY migration must not skip the legacy dependency')
+            except Conflict:
+                pass
+            move_legacy_row(store.table, store.client, auth_table=auth.name, row=legacy_dependency,
+                            expected_epoch=0, meal_version=4)
+            assert store.table.get_item(Key=dependency_key, ConsistentRead=True)['Item'] == current_dependency
+            move_legacy_row(store.table, store.client, auth_table=auth.name, row=legacy,
+                            expected_epoch=0, meal_version=4)
+            assert not store.table.get_item(
+                Key={'pk': meal_pk, 'sk': marker_key['sk']}, ConsistentRead=True).get('Item')
             marker = store.table.get_item(Key=marker_key, ConsistentRead=True)['Item']
             assert marker['aggregate_refresh_shard'] == meal_aggregate_shard(meal_pk)
             checkpoint = 'a' * 64
@@ -214,7 +223,7 @@ async def scenario(store, partitions, auth, auth_keys):
                 raise AssertionError('locked account must be rejected')
             except RefreshNotAuthorized:
                 pass
-            assert store.table.get_item(Key={'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
+            assert store.table.get_item(Key={'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
             auth.update_item(Key=auth_key, UpdateExpression='REMOVE deletion_lock_request')
             save_aggregate = store.save_meal_aggregate
             def lock_before_save(*args):
@@ -246,7 +255,7 @@ async def scenario(store, partitions, auth, auth_keys):
             auth.update_item(Key=auth_key, UpdateExpression='REMOVE deletion_lock_request')
             retry_pending = await asyncio.to_thread(process_pending_marker, store, auth, marker)
             assert retry_pending == {'status': 'REFRESHED', 'refreshed_group_count': 2, 'meal_version': 4}
-            assert not store.table.get_item(Key={'pk': meal_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
+            assert not store.table.get_item(Key={'pk': refresh_pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
             compared = await client.post('/api/customer/combi-quality-aggregates/compare', headers=headers,
                                          json=compare_body)
             assert compared.json()['baseline']['freshness']['status'] == 'CHANGED'

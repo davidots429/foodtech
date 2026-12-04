@@ -12,6 +12,7 @@ if __name__ == "__main__":
     prefix = f"SCOPE#USER#{uuid}"
     meal = f"{prefix}#COMBI_MEAL#{uuid}"
     source, live, meals = f"{meal}#SOURCE", f"{meal}#LIVE", f"{prefix}#COMBI_MEALS"
+    refresh = f"{prefix}#COMBI_REFRESH#{uuid}"
     table = f"arn:aws:dynamodb:{region}:{account}:table/foodtech-cooking-jobs-dev"
 
     def grants(principal, *, endpoint=False):
@@ -20,7 +21,7 @@ if __name__ == "__main__":
             if not endpoint:
                 return keys
             return [{meal: match, source: f"{match}#SOURCE", live: f"{match}#LIVE",
-                     meals: "SCOPE#USER#*#COMBI_MEALS"}[key] for key in keys]
+                     meals: "SCOPE#USER#*#COMBI_MEALS", refresh: "SCOPE#USER#*#COMBI_REFRESH#*"}[key] for key in keys]
         def conditions(keys, caller, operation):
             checks = condition(keys_for_policy(keys), caller, operation)
             if endpoint:
@@ -36,9 +37,9 @@ if __name__ == "__main__":
                 ("GetItem", [meal, source, live], "read"),
                 ("Query", [meal, live], "read"),
                 ("Query", [meals], "list-meal-refs"),
-                ("PutItem", [meal, source, meals], "mutation"),
+                ("PutItem", [meal, source, meals, refresh], "mutation"),
                 ("UpdateItem", [meals], "mutation"),
-                ("ConditionCheckItem", [live], "condition-check"),
+                ("ConditionCheckItem", [meal, live], "condition-check"),
             )
         ]
 

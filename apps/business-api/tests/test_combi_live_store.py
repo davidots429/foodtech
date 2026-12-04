@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from boto3.dynamodb.types import TypeSerializer
+from foodtech_business_api.combi_refresh_keys import refresh_partition
 from foodtech_business_api.cooking_store import DynamoCookingStore, MemoryCookingStore, Conflict
 
 class CombiLiveStoreTests(unittest.TestCase):
@@ -12,7 +13,7 @@ class CombiLiveStoreTests(unittest.TestCase):
         store.table = SimpleNamespace(name='table')
         store.client = Mock()
         store.serializer = TypeSerializer(); store.auth_table_name = 'auth'
-        store.append_meal_live('SCOPE#USER#owner#COMBI_MEAL#meal', 5, {'sk':'META', 'count':10}, {'sk':'CHUNK#000005', 'records':['x']})
+        store.append_meal_live('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', 5, {'sk':'META', 'count':10}, {'sk':'CHUNK#000005', 'records':['x']})
         ops = store.client.transact_write_items.call_args.kwargs['TransactItems']
         self.assertEqual(len(ops), 4)
         self.assertIn('attribute_exists(pk)', ops[0]['ConditionCheck']['ConditionExpression'])
@@ -25,22 +26,22 @@ class CombiLiveStoreTests(unittest.TestCase):
     def test_final_attachment_guards_live_cursor(self):
         store = DynamoCookingStore.__new__(DynamoCookingStore)
         store.table = SimpleNamespace(name='table'); store.client = Mock(); store.serializer = TypeSerializer(); store.auth_table_name = 'auth'
-        store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#meal', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], 10)
+        store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], 10)
         ops = store.client.transact_write_items.call_args.kwargs['TransactItems']
         self.assertIn('attribute_exists(pk)', ops[0]['ConditionCheck']['ConditionExpression'])
         self.assertEqual(ops[3]['Put']['Item']['sk'], {'S': 'MEAL_AGGREGATE#DIRTY'})
         self.assertEqual(ops[3]['Put']['Item']['version'], {'N': '2'})
         self.assertRegex(ops[3]['Put']['Item']['aggregate_refresh_shard']['S'], r'^PENDING#0[0-9a-f]$')
         self.assertEqual(ops[4]['ConditionCheck']['ExpressionAttributeValues'][':expected'], {'N':'10'})
-        store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#meal', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], None)
+        store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], None)
         ops = store.client.transact_write_items.call_args.kwargs['TransactItems']
         self.assertEqual(ops[4]['ConditionCheck']['ConditionExpression'], 'attribute_not_exists(pk)')
 
     def test_creation_and_step_use_owner_epoch_guard(self):
         store = DynamoCookingStore.__new__(DynamoCookingStore)
         store.table = SimpleNamespace(name='table'); store.client = Mock(); store.serializer = TypeSerializer(); store.auth_table_name = 'auth'
-        pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
-        store.create_meal(pk, [{'sk': 'META', 'version': 1, 'meal_batch_id': 'meal'}], 4)
+        pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
+        store.create_meal(pk, [{'sk': 'META', 'version': 1, 'meal_batch_id': '00000000-0000-4000-8000-000000000001'}], 4)
         guard = store.client.transact_write_items.call_args.kwargs['TransactItems'][0]['ConditionCheck']
         self.assertEqual(guard['Key']['pk'], {'S': 'USER#owner'})
         self.assertEqual(guard['ExpressionAttributeValues'][':expected'], {'N': '4'})
@@ -61,32 +62,32 @@ class CombiLiveStoreTests(unittest.TestCase):
         store.client.exceptions.TransactionCanceledException = Canceled
         store.client.transact_write_items.side_effect = Canceled(["None", "TransactionConflict", "None"])
         with self.assertRaises(Conflict):
-            store.append_meal_live("SCOPE#USER#owner#COMBI_MEAL#meal", 0, {"sk": "META", "count": 1}, {"sk": "CHUNK#000000"})
+            store.append_meal_live("SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001", 0, {"sk": "META", "count": 1}, {"sk": "CHUNK#000000"})
         store.client.transact_write_items.side_effect = Canceled(["TransactionConflict", "ProvisionedThroughputExceeded"])
         with self.assertRaises(Canceled):
-            store.append_meal_live("SCOPE#USER#owner#COMBI_MEAL#meal", 0, {"sk": "META", "count": 1}, {"sk": "CHUNK#000000"})
+            store.append_meal_live("SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001", 0, {"sk": "META", "count": 1}, {"sk": "CHUNK#000000"})
 
     def test_memory_finalization_detects_competing_append(self):
         store = MemoryCookingStore()
-        store.create_meal('SCOPE#USER#owner#COMBI_MEAL#meal', [{'sk':'META','version':1,'meal_batch_id':'meal'}])
-        store.append_meal_live('SCOPE#USER#owner#COMBI_MEAL#meal', 0, {'sk':'META','count':5}, {'sk':'CHUNK#000000'})
+        store.create_meal('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', [{'sk':'META','version':1,'meal_batch_id':'00000000-0000-4000-8000-000000000001'}])
+        store.append_meal_live('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', 0, {'sk':'META','count':5}, {'sk':'CHUNK#000000'})
         with self.assertRaises(Conflict):
-            store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#meal', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], None)
-        self.assertIsNone(store.read('SCOPE#USER#owner#COMBI_MEAL#meal')[0].get('source'))
+            store.attach_meal_source('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001', 1, {'sk':'META','version':2}, {'sk':'EVENT#2'}, [], None)
+        self.assertIsNone(store.read('SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001')[0].get('source'))
 
     def test_successful_revision_records_pending_version_and_conflict_keeps_it(self):
         store = MemoryCookingStore()
-        pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
-        store.create_meal(pk, [{'sk': 'META', 'version': 1, 'meal_batch_id': 'meal'}, {'sk': 'JOB', 'status': 'PENDING'}])
+        pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
+        store.create_meal(pk, [{'sk': 'META', 'version': 1, 'meal_batch_id': '00000000-0000-4000-8000-000000000001'}, {'sk': 'JOB', 'status': 'PENDING'}])
         store.advance_meal(pk, 1, {'sk': 'META', 'version': 2}, {'sk': 'JOB', 'status': 'DONE'}, {'sk': 'EVENT#2'})
-        marker = store.items[(pk, 'MEAL_AGGREGATE#DIRTY')]
+        marker = store.items[(refresh_partition(pk), 'MEAL_AGGREGATE#DIRTY')]
         self.assertEqual((marker['state'], marker['version']), ('PENDING', 2))
         shard = marker['aggregate_refresh_shard']
         self.assertRegex(shard, r'^PENDING#0[0-9a-f]$')
         with self.assertRaises(Conflict):
             store.advance_meal(pk, 1, {'sk': 'META', 'version': 2}, {'sk': 'JOB', 'status': 'DONE'}, {'sk': 'EVENT#3'})
-        self.assertEqual(store.items[(pk, 'MEAL_AGGREGATE#DIRTY')]['version'], 2)
-        self.assertEqual(store.items[(pk, 'MEAL_AGGREGATE#DIRTY')]['aggregate_refresh_shard'], shard)
+        self.assertEqual(store.items[(refresh_partition(pk), 'MEAL_AGGREGATE#DIRTY')]['version'], 2)
+        self.assertEqual(store.items[(refresh_partition(pk), 'MEAL_AGGREGATE#DIRTY')]['aggregate_refresh_shard'], shard)
 
     def test_meal_inventory_is_owner_scoped_paginated_and_atomic(self):
         store = MemoryCookingStore()

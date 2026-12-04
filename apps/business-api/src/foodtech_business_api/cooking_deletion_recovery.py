@@ -31,24 +31,37 @@ class CookingDeletionRecovery:
         scope = {'subject': authenticated_subject, 'request_id': request_id, 'domain': 'COOKING_RECOVERY'}
         item = self.store.load_checkpoint(cipher=self.cipher, **scope)
         if item is None:
-            phase, version = 'PROFILE', 0
+            phase, version, schema = 'PROFILE', 0, 3
         else:
             try:
                 state = json.loads(item['checkpoint'])
                 if not isinstance(state, dict) or set(state) != {'schema', 'phase'} or \
-                        type(state['schema']) is not int or state['schema'] not in {1, 2} or \
+                        type(state['schema']) is not int or state['schema'] not in {1, 2, 3} or \
                         state['phase'] not in {'PROFILE', 'JOB', 'MEAL', 'AGGREGATES', 'VERIFYING'} or \
                         (state['schema'] == 1 and state['phase'] == 'AGGREGATES') or \
                         type(item['version']) is not int or item['version'] < 1 or \
                         item['state'] != ('VERIFYING' if state['phase'] == 'VERIFYING' else 'IN_PROGRESS'):
                     raise ValueError
-                phase, version = state['phase'], item['version']
-                if state['schema'] == 1 and phase == 'VERIFYING':
+                phase, version, schema = state['phase'], item['version'], state['schema']
+                if schema == 1 and phase == 'VERIFYING':
                     phase = 'AGGREGATES'
             except (KeyError, TypeError, ValueError, UnicodeError):
                 raise ValueError('invalid cooking deletion checkpoint') from None
         if not self._writer_quiescence_proven(subject=authenticated_subject, request_id=request_id):
             return {'phase': 'QUIESCENCE', 'writer_quiescence_required': True}
+        if schema < 3 and phase in {'AGGREGATES', 'VERIFYING'}:
+            # Old outer checkpoints can skip MEAL altogether. Use the same
+            # locked nested recovery to obtain its upgraded residual proof.
+            meal = self.meal.step(authenticated_subject=authenticated_subject, request_id=request_id, limit=limit)
+            invalid = not isinstance(meal, dict) or not isinstance(meal.get('phase'), str)
+            if invalid:
+                raise ValueError('invalid meal cleanup result')
+            gates = {key: True for key in ('residual_found', 'source_ownership_required', 'writer_quiescence_required')
+                     if meal.get(key)}
+            if gates or meal['phase'] != 'VERIFYING':
+                return {'phase': 'MEAL', 'domain_phase': meal['phase'], **gates}
+            if phase == 'VERIFYING':
+                self._save_phase(scope, version, phase)
         if phase == 'VERIFYING':
             return {'phase': 'VERIFYING'}
         recovery = {'PROFILE': self.profile, 'JOB': self.job, 'MEAL': self.meal, 'AGGREGATES': self.aggregate}[phase]
@@ -63,7 +76,10 @@ class CookingDeletionRecovery:
         if result['phase'] != 'VERIFYING':
             return {'phase': phase, 'domain_phase': result['phase']}
         next_phase = {'PROFILE': 'JOB', 'JOB': 'MEAL', 'MEAL': 'AGGREGATES', 'AGGREGATES': 'VERIFYING'}[phase]
-        raw = json.dumps({'schema': 2, 'phase': next_phase}, sort_keys=True, separators=(',', ':')).encode('ascii')
-        self.store.save_checkpoint(cipher=self.cipher, **scope, expected_version=version,
-            state='VERIFYING' if next_phase == 'VERIFYING' else 'IN_PROGRESS', checkpoint=raw)
+        self._save_phase(scope, version, next_phase)
         return {'phase': next_phase}
+
+    def _save_phase(self, scope, version, phase):
+        raw = json.dumps({'schema': 3, 'phase': phase}, sort_keys=True, separators=(',', ':')).encode('ascii')
+        self.store.save_checkpoint(cipher=self.cipher, **scope, expected_version=version,
+            state='VERIFYING' if phase == 'VERIFYING' else 'IN_PROGRESS', checkpoint=raw)

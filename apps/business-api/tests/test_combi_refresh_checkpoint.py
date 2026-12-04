@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
+from foodtech_business_api.combi_refresh_keys import refresh_partition
 from foodtech_business_api.assessment_aggregate import _hash
 from foodtech_business_api.combi_quality_aggregate import refresh_pending_for_subject
 from foodtech_business_api.cooking_store import Conflict, MemoryCookingStore
@@ -16,8 +17,8 @@ class RefreshCheckpointTests(unittest.IsolatedAsyncioTestCase):
         self.meal_id = UUID('00000000-0000-4000-8000-000000000001')
         self.pk = f'SCOPE#USER#customer#COMBI_MEAL#{self.meal_id}'
         self.create_meal(self.pk, self.meal_id)
-        self.marker_key = (self.pk, 'MEAL_AGGREGATE#DIRTY')
-        self.store.items[self.marker_key] = {'pk': self.pk, 'sk': self.marker_key[1], 'version': 2, 'state': 'PENDING'}
+        self.marker_key = (refresh_partition(self.pk), 'MEAL_AGGREGATE#DIRTY')
+        self.store.items[self.marker_key] = {'pk': self.marker_key[0], 'sk': self.marker_key[1], 'version': 2, 'state': 'PENDING'}
         self.groups = sorted(
             (self.group(str(i)) for i in range(1, 1002)), key=lambda group: group['group_id'],
         )

@@ -5,11 +5,11 @@ Discovery, execution role and scheduling are separate deployment responsibilitie
 
 import asyncio
 import json
-import re
 from decimal import Decimal
 from uuid import UUID
 
 from .combi_quality_aggregate import refresh_pending_for_subject
+from .combi_refresh_keys import DIRTY, meal_partition, meal_scope, refresh_partition
 
 
 class RefreshNotAuthorized(Exception):
@@ -17,19 +17,9 @@ class RefreshNotAuthorized(Exception):
 
 
 def _scope(marker: dict) -> tuple[str, UUID]:
-    if not isinstance(marker, dict) or marker.get('sk') != 'MEAL_AGGREGATE#DIRTY':
+    if not isinstance(marker, dict) or marker.get('sk') != DIRTY:
         raise ValueError('invalid pending marker')
-    pk = marker.get('pk')
-    match = re.fullmatch(r'SCOPE#USER#([A-Za-z0-9_-]{1,128})#COMBI_MEAL#([0-9a-f-]{36})', pk) if isinstance(pk, str) else None
-    if not match:
-        raise ValueError('invalid pending marker scope')
-    try:
-        meal_id = UUID(match.group(2))
-        if str(meal_id) != match.group(2):
-            raise ValueError
-    except ValueError:
-        raise ValueError('invalid pending marker scope') from None
-    return match.group(1), meal_id
+    return meal_scope(meal_partition(marker.get('pk')))
 
 
 def _authorized_epoch(principal: dict | None, *, require_principal: bool = False) -> int:
@@ -143,8 +133,8 @@ def parse_refresh_targets(raw: str) -> tuple[dict, ...]:
         if type(value) is not dict or set(value) != {'subject', 'meal_id'} or \
                 type(value['subject']) is not str or type(value['meal_id']) is not str:
             raise ValueError('invalid meal refresh target')
-        marker = {'pk': f"SCOPE#USER#{value['subject']}#COMBI_MEAL#{value['meal_id']}",
-                  'sk': 'MEAL_AGGREGATE#DIRTY'}
+        marker = {'pk': refresh_partition(f"SCOPE#USER#{value['subject']}#COMBI_MEAL#{value['meal_id']}"),
+                  'sk': DIRTY}
         _scope(marker)
         if marker['pk'] in seen:
             raise ValueError('duplicate meal refresh target')
@@ -178,19 +168,21 @@ def refresh_targets(store, auth_table, targets: tuple[dict, ...]) -> dict:
     for target in targets:
         try:
             pk = target['pk']
+            canonical = meal_partition(pk)
+            pending_shard = meal_aggregate_shard(canonical)
             page = store.table.query(IndexName='MealAggregatePending',
-                KeyConditionExpression=Key('aggregate_refresh_shard').eq(meal_aggregate_shard(pk)) & Key('pk').eq(pk),
+                KeyConditionExpression=Key('aggregate_refresh_shard').eq(pending_shard) & Key('pk').eq(pk),
                 Limit=2)
             totals['pages'] += 1
             rows = page.get('Items', [])
             if type(rows) is not list or len(rows) > 1 or page.get('LastEvaluatedKey') is not None or \
                     any(not isinstance(row, dict) or row.get('pk') != pk or row.get('sk') != target['sk'] or
-                        row.get('aggregate_refresh_shard') != meal_aggregate_shard(pk) for row in rows):
+                        row.get('aggregate_refresh_shard') != pending_shard for row in rows):
                 raise ValueError('unexpected target index response')
-            current = store.read_meal_aggregate_dirty(pk)
+            current = store.read_meal_aggregate_dirty(canonical)
             if current is not None and (not rows or not isinstance(current, dict) or
-                    current.get('pk', pk) != pk or current.get('sk') != target['sk'] or
-                    current.get('aggregate_refresh_shard') != meal_aggregate_shard(pk)):
+                    current.get('pk') != pk or current.get('sk') != target['sk'] or
+                    current.get('aggregate_refresh_shard') != pending_shard):
                 raise ValueError('pending target index unavailable')
             result = process_pending_marker(store, auth_table, target)
             if result.get('status') not in {'NO_PENDING', 'REFRESHED', 'PARTIAL'}:

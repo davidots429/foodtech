@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from foodtech_contracts.combi_quality_load import RULE_VERSION, classify
 
+from .combi_refresh_keys import DEPENDENCY, DIRTY, refresh_partition
 from .assessment_aggregate import _hash, _percent, _valid_hash
 from .combi_meal import _pk, read_meal_for_subject
 from .combi_quality_sample import current_quality
@@ -53,11 +54,7 @@ async def _read_stable_meal(store, subject: str, meal_id: UUID) -> dict:
     return view
 
 
-async def create_meal_aggregate_for_subject(
-    store, subject: str, epoch: int, body: MealAggregateRequest, *,
-    read_view: Callable[[UUID], Awaitable[dict]] | None = None,
-) -> dict:
-    """Create a snapshot for an already-authorized subject; writes recheck account state."""
+def _canonical_meal_selection(body: MealAggregateRequest) -> dict:
     if body.period_start.utcoffset() is None or body.period_end.utcoffset() is None:
         raise HTTPException(422, '집계 기간에는 시간대가 필요합니다.')
     start, end = body.period_start.astimezone(timezone.utc), body.period_end.astimezone(timezone.utc)
@@ -66,9 +63,19 @@ async def create_meal_aggregate_for_subject(
     meal_ids = sorted(str(meal_id) for meal_id in body.meal_ids)
     if len(set(meal_ids)) != len(meal_ids) or not body.recipe_version.strip():
         raise HTTPException(422, '중복 배치 또는 빈 레시피 버전을 확인해 주세요.')
-    selection = {'meal_ids': meal_ids, 'menu': body.menu, 'equipment_size': body.equipment_size,
+    return {'meal_ids': meal_ids, 'menu': body.menu, 'equipment_size': body.equipment_size,
                  'recipe_version': body.recipe_version.strip(), 'load_band': body.load_band,
                  'period_start': start.isoformat(), 'period_end': end.isoformat(), 'load_rule_version': RULE_VERSION}
+
+
+async def create_meal_aggregate_for_subject(
+    store, subject: str, epoch: int, body: MealAggregateRequest, *,
+    read_view: Callable[[UUID], Awaitable[dict]] | None = None,
+) -> dict:
+    """Create a snapshot for an already-authorized subject; writes recheck account state."""
+    selection = _canonical_meal_selection(body)
+    meal_ids = selection['meal_ids']
+    start, end = datetime.fromisoformat(selection['period_start']), datetime.fromisoformat(selection['period_end'])
     snapshots, references, included = [], [], []
     for meal_id in meal_ids:
         selected_id = UUID(meal_id)
@@ -175,12 +182,15 @@ async def list_meal_dependencies_for_subject(store, subject: str, meal_id: UUID,
     meta = await _store_call(store, store.read_meta, meal_pk)
     if not meta or meta.get('meal_batch_id') != str(meal_id):
         raise HTTPException(404, '식사 배치를 찾을 수 없습니다.')
-    page = await _store_call(store, store.list_meal_aggregate_dependencies, meal_pk, limit, cursor)
+    try:
+        page = await _store_call(store, store.list_meal_aggregate_dependencies, meal_pk, limit, cursor)
+    except Conflict as exc:
+        raise HTTPException(409, '기존 집계 연결을 먼저 이관해야 합니다.') from exc
     groups = []
     try:
         for row in page['items']:
             group_id, selection = row['group_id'], row['selection']
-            if not _valid_hash(group_id) or row['pk'] != meal_pk or row['sk'] != f'MEAL_AGGREGATE#DEP#{group_id}' or \
+            if not _valid_hash(group_id) or row['pk'] != refresh_partition(meal_pk) or row['sk'] != f'{DEPENDENCY}{group_id}' or \
                     not isinstance(selection, dict) or _hash(selection) != group_id or \
                     str(meal_id) not in selection['meal_ids']:
                 raise ValueError
@@ -203,11 +213,15 @@ async def refresh_pending_for_subject(store, subject: str, epoch: int, meal_id: 
     meta = await _store_call(store, store.read_meta, meal_pk)
     if not meta or meta.get('meal_batch_id') != str(meal_id):
         raise HTTPException(404, '식사 배치를 찾을 수 없습니다.')
-    marker = await _store_call(store, store.read_meal_aggregate_dirty, meal_pk)
+    try:
+        marker = await _store_call(store, store.read_meal_aggregate_dirty, meal_pk)
+    except Conflict as exc:
+        raise HTTPException(409, '기존 재집계 대기 작업을 먼저 이관해야 합니다.') from exc
     if marker is None:
         return {'status': 'NO_PENDING', 'refreshed_group_count': 0}
     version = marker.get('version')
-    if type(version) is not int or version < 1 or marker.get('state') != 'PENDING' or meta.get('version') != version:
+    if type(version) is not int or version < 1 or marker.get('state') != 'PENDING' or meta.get('version') != version or \
+            marker.get('pk') != refresh_partition(meal_pk) or marker.get('sk') != DIRTY:
         raise HTTPException(409, '재집계 대기 상태가 변경되었습니다. 다시 시도해 주세요.')
     initial_cursor = marker.get('cursor')
     if initial_cursor is not None and not _valid_hash(initial_cursor):

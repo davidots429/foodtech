@@ -15,6 +15,8 @@ from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from foodtech_contracts import stream_binding_key
 
+from .combi_refresh_keys import DEPENDENCY, DIRTY, refresh_partition
+
 
 class Conflict(Exception):
     pass
@@ -61,7 +63,7 @@ def _meal_aggregate_dirty(pk, expected_version, meta):
     if type(expected_version) is not int or expected_version < 1 or not isinstance(meta, dict) or \
             type(meta.get('version')) is not int or meta['version'] != expected_version + 1:
         raise ValueError('invalid meal revision for aggregate refresh')
-    return {'sk': 'MEAL_AGGREGATE#DIRTY', 'version': meta['version'], 'state': 'PENDING',
+    return {'pk': refresh_partition(pk), 'sk': DIRTY, 'version': meta['version'], 'state': 'PENDING',
             'aggregate_refresh_shard': meal_aggregate_shard(pk)}
 
 
@@ -417,8 +419,12 @@ class MemoryCookingStore:
     def save_meal_aggregate(self, pk: str, snapshots: list[tuple[str, int]], record: dict,
                             subject: str, expected_epoch: int) -> dict:
         _meal_aggregate_scope(pk, snapshots, record, subject, expected_epoch)
+        partitions = [refresh_partition(meal_pk) for meal_pk, _ in snapshots]
+        dependency_sk = f"{DEPENDENCY}{record['group_id']}"
         with self.lock:
             for meal_pk, version in snapshots:
+                if (meal_pk, dependency_sk) in self.items:
+                    raise Conflict('legacy meal dependency must be migrated')
                 meta = self.items.get((meal_pk, 'META'))
                 if not meta or meta.get('version') != version:
                     raise Conflict
@@ -432,9 +438,8 @@ class MemoryCookingStore:
             index_pk, index_sk = f'SCOPE#USER#{subject}#MEAL_AGGREGATE_GROUPS', f"GROUP#{record['group_id']}"
             self.items[(index_pk, index_sk)] = {'pk': index_pk, 'sk': index_sk,
                 'group_id': record['group_id'], 'selection': record['selection']}
-            for meal_pk, _ in snapshots:
-                dependency_sk = f"MEAL_AGGREGATE#DEP#{record['group_id']}"
-                self.items[(meal_pk, dependency_sk)] = {'pk': meal_pk, 'sk': dependency_sk,
+            for derived in partitions:
+                self.items[(derived, dependency_sk)] = {'pk': derived, 'sk': dependency_sk,
                     'group_id': record['group_id'], 'selection': record['selection']}
             return self.items[key].copy()
 
@@ -447,16 +452,21 @@ class MemoryCookingStore:
             return {'items': page, 'next_cursor': page[-1]['group_id'] if len(rows) > limit else None}
 
     def list_meal_aggregate_dependencies(self, pk: str, limit: int, cursor: str | None) -> dict:
-        prefix = 'MEAL_AGGREGATE#DEP#'
+        prefix = DEPENDENCY
+        derived = refresh_partition(pk)
         with self.lock:
+            if any(item_pk == pk and sk.startswith(prefix) for item_pk, sk in self.items):
+                raise Conflict('legacy meal dependencies must be migrated')
             rows = [item.copy() for (item_pk, sk), item in sorted(self.items.items())
-                    if item_pk == pk and sk.startswith(prefix) and (cursor is None or sk > prefix + cursor)]
+                    if item_pk == derived and sk.startswith(prefix) and (cursor is None or sk > prefix + cursor)]
             page = rows[:limit]
             return {'items': page, 'next_cursor': page[-1]['group_id'] if len(rows) > limit else None}
 
     def read_meal_aggregate_dirty(self, pk: str) -> dict | None:
         with self.lock:
-            row = self.items.get((pk, 'MEAL_AGGREGATE#DIRTY'))
+            if (pk, DIRTY) in self.items:
+                raise Conflict('legacy meal marker must be migrated')
+            row = self.items.get((refresh_partition(pk), DIRTY))
             return row.copy() if row else None
 
     def checkpoint_meal_aggregate_dirty(self, pk: str, version: int, subject: str, expected_epoch: int,
@@ -466,7 +476,7 @@ class MemoryCookingStore:
             raise ValueError('next meal refresh cursor is required')
         _meal_cursor_scope(expected_cursor, next_cursor)
         with self.lock:
-            meta, dirty = self.items.get((pk, 'META')), self.items.get((pk, 'MEAL_AGGREGATE#DIRTY'))
+            meta, dirty = self.items.get((pk, 'META')), self.items.get((refresh_partition(pk), DIRTY))
             if not meta or meta.get('version') != version or not dirty or dirty.get('version') != version or \
                     dirty.get('state') != 'PENDING' or dirty.get('cursor') != expected_cursor:
                 raise Conflict
@@ -477,16 +487,18 @@ class MemoryCookingStore:
         _meal_dirty_scope(pk, version, subject, expected_epoch)
         _meal_cursor_scope(expected_cursor)
         with self.lock:
-            meta, dirty = self.items.get((pk, 'META')), self.items.get((pk, 'MEAL_AGGREGATE#DIRTY'))
+            meta, dirty = self.items.get((pk, 'META')), self.items.get((refresh_partition(pk), DIRTY))
             if not meta or meta.get('version') != version or not dirty or dirty.get('version') != version or \
                     dirty.get('state') != 'PENDING' or dirty.get('cursor') != expected_cursor:
                 raise Conflict
-            del self.items[(pk, 'MEAL_AGGREGATE#DIRTY')]
+            del self.items[(refresh_partition(pk), DIRTY)]
 
     def advance_meal(self, pk: str, expected_version: int, meta: dict,
                      step: dict, event: dict, expected_epoch: int = 0) -> None:
         dirty = _meal_aggregate_dirty(pk, expected_version, meta)
         with self.lock:
+            if (pk, DIRTY) in self.items:
+                raise Conflict('legacy meal marker must be migrated')
             current = self.items.get((pk, "META"))
             if (not current or current["version"] != expected_version or
                     (pk, step["sk"]) not in self.items or (pk, event["sk"]) in self.items):
@@ -494,13 +506,15 @@ class MemoryCookingStore:
             self._advance_meal_history(pk)
             for row in (meta, step, event):
                 self.items[(pk, row["sk"])] = {"pk": pk, **row}
-            self.items[(pk, dirty['sk'])] = {'pk': pk, **dirty}
+            self.items[(dirty['pk'], dirty['sk'])] = dirty
 
     def attach_meal_source(self, pk: str, expected_version: int, meta: dict,
                            event: dict, chunks: list[dict], live_count: int | None = None, expected_epoch: int = 0) -> None:
         dirty = _meal_aggregate_dirty(pk, expected_version, meta)
         source_pk = pk + "#SOURCE"
         with self.lock:
+            if (pk, DIRTY) in self.items:
+                raise Conflict('legacy meal marker must be migrated')
             current = self.items.get((pk, "META"))
             live = self.items.get((pk + "#LIVE", "META"))
             if (not current or current["version"] != expected_version or (pk, event["sk"]) in self.items or
@@ -510,7 +524,7 @@ class MemoryCookingStore:
             self._advance_meal_history(pk)
             self.items[(pk, "META")] = {"pk": pk, **meta}
             self.items[(pk, event["sk"])] = {"pk": pk, **event}
-            self.items[(pk, dirty['sk'])] = {'pk': pk, **dirty}
+            self.items[(dirty['pk'], dirty['sk'])] = dirty
             for row in chunks:
                 self.items[(source_pk, row["sk"])] = {"pk": source_pk, **row}
 
@@ -1041,6 +1055,10 @@ class DynamoCookingStore:
             if not start:
                 return _api_numbers(rows)
 
+    def _legacy_refresh_absent(self, pk, sk):
+        return {'ConditionCheck': {'TableName': self.table.name, 'Key': self._item({'pk': pk, 'sk': sk}),
+            'ConditionExpression': 'attribute_not_exists(pk)', 'ReturnValuesOnConditionCheckFailure': 'NONE'}}
+
     def save_meal_aggregate(self, pk: str, snapshots: list[tuple[str, int]], record: dict,
                             subject: str, expected_epoch: int) -> dict:
         _meal_aggregate_scope(pk, snapshots, record, subject, expected_epoch)
@@ -1054,12 +1072,14 @@ class DynamoCookingStore:
             for meal_pk, version in snapshots
         ]
         for meal_pk, _ in snapshots:
-            dependency = {'pk': meal_pk, 'sk': f"MEAL_AGGREGATE#DEP#{record['group_id']}",
+            dependency = {'pk': refresh_partition(meal_pk), 'sk': f"{DEPENDENCY}{record['group_id']}",
                           'group_id': record['group_id'], 'selection': record['selection']}
             operations.append({'Put': {'TableName': self.table.name, 'Item': self._item(dependency)}})
         index = {'pk': f'SCOPE#USER#{subject}#MEAL_AGGREGATE_GROUPS', 'sk': f"GROUP#{record['group_id']}",
                  'group_id': record['group_id'], 'selection': record['selection']}
         operations.append({'Put': {'TableName': self.table.name, 'Item': self._item(index)}})
+        operations.extend(self._legacy_refresh_absent(meal_pk, f"{DEPENDENCY}{record['group_id']}")
+                          for meal_pk, _ in snapshots)
         operations.append({'Put': {'TableName': self.table.name,
             'Item': self._item({'pk': pk, 'sk': f"RESULT#{record['result_id']}", **record}),
             'ConditionExpression': 'attribute_not_exists(pk)'}})
@@ -1101,11 +1121,16 @@ class DynamoCookingStore:
                 'next_cursor': shown[-1]['group_id'] if shown and has_more else None}
 
     def list_meal_aggregate_dependencies(self, pk: str, limit: int, cursor: str | None) -> dict:
-        prefix = 'MEAL_AGGREGATE#DEP#'
-        args = {'KeyConditionExpression': Key('pk').eq(pk) & Key('sk').begins_with(prefix),
+        pk_new = refresh_partition(pk)
+        prefix = DEPENDENCY
+        legacy = self.table.query(KeyConditionExpression=Key('pk').eq(pk) & Key('sk').begins_with(prefix),
+                                  ConsistentRead=True, Limit=1, ProjectionExpression='pk, sk')
+        if legacy.get('Items') or legacy.get('LastEvaluatedKey'):
+            raise Conflict('legacy meal dependencies must be migrated')
+        args = {'KeyConditionExpression': Key('pk').eq(pk_new) & Key('sk').begins_with(prefix),
                 'ConsistentRead': True, 'Limit': limit + 1}
         if cursor:
-            args['ExclusiveStartKey'] = {'pk': pk, 'sk': prefix + cursor}
+            args['ExclusiveStartKey'] = {'pk': pk_new, 'sk': prefix + cursor}
         page = self.table.query(**args)
         rows = page.get('Items', [])
         shown = rows[:limit]
@@ -1114,7 +1139,11 @@ class DynamoCookingStore:
                 'next_cursor': shown[-1]['group_id'] if shown and has_more else None}
 
     def read_meal_aggregate_dirty(self, pk: str) -> dict | None:
-        row = self.table.get_item(Key={'pk': pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}, ConsistentRead=True).get('Item')
+        pk_new = refresh_partition(pk)
+        legacy = self.table.get_item(Key={'pk': pk, 'sk': DIRTY}, ConsistentRead=True, ProjectionExpression='pk, sk')
+        if legacy.get('Item') is not None:
+            raise Conflict('legacy meal marker must be migrated')
+        row = self.table.get_item(Key={'pk': pk_new, 'sk': DIRTY}, ConsistentRead=True).get('Item')
         return _api_numbers(row)
 
     def checkpoint_meal_aggregate_dirty(self, pk: str, version: int, subject: str, expected_epoch: int,
@@ -1140,7 +1169,7 @@ class DynamoCookingStore:
         else:
             condition += '#cursor = :cursor'
             values[':cursor'] = expected_cursor
-        mutation = {'TableName': self.table.name, 'Key': self._item({'pk': pk, 'sk': 'MEAL_AGGREGATE#DIRTY'}),
+        mutation = {'TableName': self.table.name, 'Key': self._item({'pk': refresh_partition(pk), 'sk': DIRTY}),
                     'ConditionExpression': condition, 'ExpressionAttributeNames': names}
         if next_cursor is not None:
             values[':next'] = next_cursor
@@ -1176,7 +1205,8 @@ class DynamoCookingStore:
                      "ConditionExpression": "attribute_exists(pk)"}},
             {"Put": {"TableName": self.table.name, "Item": self._item({"pk": pk, **event}),
                      "ConditionExpression": "attribute_not_exists(pk)"}},
-            {"Put": {"TableName": self.table.name, "Item": self._item({"pk": pk, **dirty})}},
+            {"Put": {"TableName": self.table.name, "Item": self._item(dirty)}},
+            self._legacy_refresh_absent(pk, DIRTY),
             self._meal_history_update(pk),
         ]
         try:
@@ -1196,7 +1226,7 @@ class DynamoCookingStore:
                      "ExpressionAttributeValues": {":expected": {"N": str(expected_version)}}}},
             {"Put": {"TableName": self.table.name, "Item": self._item({"pk": pk, **event}),
                      "ConditionExpression": "attribute_not_exists(pk)"}},
-            {"Put": {"TableName": self.table.name, "Item": self._item({"pk": pk, **dirty})}},
+            {"Put": {"TableName": self.table.name, "Item": self._item(dirty)}},
         ]
         live_check = {"TableName": self.table.name, "Key": self._item({"pk": pk + "#LIVE", "sk": "META"}),
                       "ConditionExpression": "attribute_not_exists(pk)" if live_count is None else "#count = :expected"}
@@ -1204,6 +1234,7 @@ class DynamoCookingStore:
             live_check["ExpressionAttributeNames"] = {"#count": "count"}
             live_check["ExpressionAttributeValues"] = {":expected": {"N": str(live_count)}}
         operations.append({"ConditionCheck": live_check})
+        operations.append(self._legacy_refresh_absent(pk, DIRTY))
         operations.extend({"Put": {"TableName": self.table.name,
                                    "Item": self._item({"pk": pk + "#SOURCE", **row}),
                                    "ConditionExpression": "attribute_not_exists(pk)"}} for row in chunks)

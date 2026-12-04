@@ -89,7 +89,24 @@ class CookingDeletionRecoveryTests(unittest.TestCase):
         self.store.items[key] = {'version': 1, 'state': 'VERIFYING',
             'checkpoint': json.dumps({'schema': 1, 'phase': 'VERIFYING'}).encode()}
         self.assertEqual(self.service.step(**self.scope), {'phase': 'VERIFYING'})
+        self.meal.step.assert_called_once()
         self.aggregate.step.assert_called_once()
+
+    def test_old_outer_checkpoint_cannot_skip_new_meal_residual_proof(self):
+        self.service._writer_quiescence_proven = Mock(return_value=True)
+        key = (self.scope['authenticated_subject'], self.scope['request_id'], 'COOKING_RECOVERY')
+        for phase in ('AGGREGATES', 'VERIFYING'):
+            with self.subTest(phase=phase):
+                self.store.items[key] = {'version': 1, 'state': 'VERIFYING' if phase == 'VERIFYING' else 'IN_PROGRESS',
+                    'checkpoint': json.dumps({'schema': 2, 'phase': phase}).encode()}
+                self.meal.step.return_value = {'phase': 'FINAL', 'residual_found': True}
+                self.assertEqual(self.service.step(**self.scope),
+                                 {'phase': 'MEAL', 'domain_phase': 'FINAL', 'residual_found': True})
+                self.aggregate.step.assert_not_called()
+                self.assertEqual(self.store.items[key]['version'], 1)
+        self.meal.step.return_value = {'phase': 'VERIFYING'}
+        self.assertEqual(self.service.step(**self.scope), {'phase': 'VERIFYING'})
+        self.assertEqual(json.loads(self.store.items[key]['checkpoint']), {'schema': 3, 'phase': 'VERIFYING'})
 
 
 if __name__ == '__main__':

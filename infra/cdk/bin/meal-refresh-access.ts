@@ -30,26 +30,32 @@ export class MealRefreshAccessStack extends Stack {
       "ForAllValues:StringLike": { "dynamodb:LeadingKeys": patterns },
       Null: { "dynamodb:LeadingKeys": "false" },
     });
-    const meals = "SCOPE#USER#*#COMBI_MEAL#*", results = "SCOPE#USER#*#MEAL_AGGREGATE#*";
+    const uuid = "????????-????-????-????-????????????";
+    const meals = `SCOPE#USER#*#COMBI_MEAL#${uuid}`;
+    const derived = `SCOPE#USER#*#COMBI_REFRESH#${uuid}`;
+    const results = `SCOPE#USER#*#MEAL_AGGREGATE#${"?".repeat(64)}`;
+    const noCanonicalWrites = { "ForAllValues:StringNotLike": { "dynamodb:LeadingKeys": [
+      "SCOPE#USER#*#COMBI_MEAL#*", "SCOPE#USER#*#COMBI_MEALS*",
+    ] } };
     const statements = [
       new iam.PolicyStatement({ actions: generated("dynamodb:DescribeTable"), resources: [auth, cooking],
         conditions: { StringEquals: regional } }),
       new iam.PolicyStatement({ actions: generated("dynamodb:GetItem", "dynamodb:ConditionCheckItem"), resources: [auth],
         conditions: { ...keys("USER#*"), StringEquals: regional } }),
       new iam.PolicyStatement({ actions: generated("dynamodb:GetItem", "dynamodb:ConditionCheckItem"), resources: [cooking],
-        conditions: { ...keys(meals, results), StringEquals: regional } }),
+        conditions: { ...keys(meals, derived, results), StringEquals: regional } }),
       new iam.PolicyStatement({ actions: generated("dynamodb:Query"), resources: [cooking],
-        conditions: { ...keys(meals), StringEquals: regional } }),
+        conditions: { ...keys(meals, derived), StringEquals: regional } }),
       new iam.PolicyStatement({ actions: generated("dynamodb:Query"), resources: [`${cooking}/index/MealAggregatePending`],
         conditions: { ...keys(...Array.from({ length: 16 }, (_, n) => `PENDING#${n.toString(16).padStart(2, "0")}`)),
           StringEquals: regional } }),
       new iam.PolicyStatement({ actions: generated("dynamodb:PutItem"), resources: [cooking],
-        conditions: { ...keys(meals, results, "SCOPE#USER#*#MEAL_AGGREGATE_GROUPS"),
+        conditions: { ...keys(derived, results, "SCOPE#USER#*#MEAL_AGGREGATE_GROUPS"), ...noCanonicalWrites,
           StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" } } }),
       // IAM LeadingKeys scopes partitions, not individual sort keys. The runtime
       // must enforce DIRTY-only mutations and compare-and-set versions/cursors.
       new iam.PolicyStatement({ actions: generated("dynamodb:UpdateItem", "dynamodb:DeleteItem"), resources: [cooking],
-        conditions: { ...keys(meals), StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" } } }),
+        conditions: { ...keys(derived), ...noCanonicalWrites, StringEquals: { ...regional, "dynamodb:EnclosingOperation": "TransactWriteItems" } } }),
       new iam.PolicyStatement({ actions: generated("sts:GetCallerIdentity"), resources: ["*"], conditions: { StringEquals: regional } }),
     ];
     const trust = () => new iam.ServicePrincipal("ecs-tasks.amazonaws.com", { conditions: {

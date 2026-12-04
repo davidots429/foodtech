@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from boto3.dynamodb.conditions import Attr
 
-from .combi_refresh_worker import _scope
+from .combi_refresh_keys import meal_scope
 from .cooking_store import meal_aggregate_shard
 
 
@@ -22,7 +22,7 @@ def backfill_pending_page(table, *, cursor: dict | None = None, limit: int = 100
     page = table.scan(**args)
     updated, changed = 0, 0
     for row in page.get('Items', []):
-        _scope(row)
+        meal_scope(row.get('pk'))
         version = row.get('version')
         if isinstance(version, bool) or not isinstance(version, (int, Decimal)) or \
                 (isinstance(version, Decimal) and not version.is_finite()) or int(version) != version or version < 1:
