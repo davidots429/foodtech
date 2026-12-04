@@ -16,8 +16,10 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .dynamodb_restore_verification import verify_restored_table
 from .s3_recovery_journal import S3RecoveryJournal, S3RecoveryJournalConflict
 from .s3_restore_verification import plan_s3_recovery, verify_s3_recovery_point
+from .synthetic_restore_cleanup import verified_cleanup_digest
 from .synthetic_restore_fixture import (
-    BUCKET_PREFIX, PREFIX, fixture_buckets, fixture_s3_digests, fixture_tables, recovery_journal_arn, verify_fixture_tables,
+    AFTER_S3_CONTENT, BUCKET_PREFIX, PREFIX, fixture_buckets, fixture_s3_digests, fixture_tables,
+    recovery_journal_arn, verify_fixture_tables,
 )
 
 REGION = "ap-southeast-2"
@@ -126,7 +128,12 @@ class RecoveryStoreSet:
             verify_restored_table(dynamodb, source_arn=source, restored_arn=restored, restore_at=self.restore_at)
         if self.fixture_id is not None:
             verify_fixture_tables(dynamodb, self.account, self.fixture_id)
-            max_object_bytes = min(1024, max_object_bytes) if max_object_bytes is not None else 1024
+            if max_object_bytes is not None and type(max_object_bytes) is not int:
+                raise ValueError("positive S3 verification byte bound required")
+            total = min(1024, max_object_bytes) if max_object_bytes is not None else 1024
+            max_object_bytes = total - len(AFTER_S3_CONTENT)
+            if max_object_bytes <= 0:
+                raise ValueError("S3 verification byte bound must include the post-cutoff fixture")
         scope = {"source_bucket": self.source_bucket, "restored_bucket": self.restored_bucket,
                  "expected_owner": self.account, "prefix": self.prefix, "restore_at": self.restore_at,
                  "max_history": self.max_steps}
@@ -140,6 +147,9 @@ class RecoveryStoreSet:
         versions = journal.read_verified(**options)
         objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan,
                                            max_object_bytes=max_object_bytes, expected_source_digests=expected)
+        cleanup_digest = (verified_cleanup_digest(s3, run=self.fixture_id, plan=plan, mappings=versions,
+                                                  attempt_id=self.attempt_id, plan_digest=self.plan_digest)
+                          if self.fixture_id is not None else None)
         if journal.read_verified(**options) != versions:
             raise S3RecoveryJournalConflict("S3 recovery journal changed during verification")
         return {
@@ -149,6 +159,7 @@ class RecoveryStoreSet:
             "dynamodb_tables": len(self.tables),
             "s3_object_versions": objects.object_versions,
             "s3_delete_markers": objects.delete_markers,
+            **({"synthetic_cleanup_evidence_sha256": cleanup_digest} if cleanup_digest is not None else {}),
         }
 
 

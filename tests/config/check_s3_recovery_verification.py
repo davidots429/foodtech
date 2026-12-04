@@ -62,7 +62,14 @@ assert as_list(journal["Condition"]["ForAllValues:StringEquals"]["dynamodb:Leadi
 assert scope["DecryptReviewedReplayMappings"]["Condition"]["StringEquals"]["kms:EncryptionContext:plan_digest"] == objects["replay_plan_digest"]
 assert scope["DecryptReviewedReplayMappings"]["Condition"]["StringEquals"]["kms:EncryptionContext:attempt_id"] == objects["journal_attempt_id"]
 assert scope["DecryptReviewedReplayMappings"]["Condition"]["Null"] == {"kms:EncryptionContext:index": "false", "kms:ViaService": "true"}
-assert scope["ListExactReviewedPrefix"]["Condition"]["StringEquals"]["s3:prefix"] == objects["prefix"]
+list_version = scope["ListWholeSyntheticInventory" if synthetic else "ListExactReviewedPrefix"]
+reviewed_buckets = {f"arn:aws:s3:::{objects[name]}" for name in ("source_bucket", "restored_bucket")}
+assert set(as_list(list_version["Resource"])) == reviewed_buckets
+if synthetic:
+    assert list_version["Condition"] == {"StringEquals": {"aws:RequestedRegion": "ap-southeast-2",
+                                                        "s3:ResourceAccount": manifest["account"]}}
+else:
+    assert list_version["Condition"]["StringEquals"]["s3:prefix"] == objects["prefix"]
 assert set(as_list(scope["ReadOnlyVersionedObjects"]["Resource"])) == {
     f"arn:aws:s3:::{objects[name]}/{objects['prefix']}*" for name in ("source_bucket", "restored_bucket")}
 
@@ -72,7 +79,10 @@ task_arn = "arn:aws:iam::123456789012:role/foodtech-s3-recovery-verify-task-dev"
 assert all(row["Effect"] == "Deny" for row in denies.values())
 for sid in ("OnlyVerifierListsVersions", "OnlyVerifierReadsVersions"):
     assert denies[sid]["Condition"] == {"ArnNotEquals": {"aws:PrincipalArn": task_arn}}
-assert denies["VerifierListsReviewedPrefixOnly"]["Condition"]["StringNotEquals"] == {"s3:prefix": objects["prefix"]}
+if synthetic:
+    assert "VerifierListsReviewedPrefixOnly" not in denies  # only the named verifier may list the whole fixture
+else:
+    assert denies["VerifierListsReviewedPrefixOnly"]["Condition"]["StringNotEquals"] == {"s3:prefix": objects["prefix"]}
 for unconditional in ("BlockUnversionedReads", "BlockLatestReadsAndTags", "RestrictReplayWrites",
                       "PreventPurgeAndUntrackedMutation", "KeepVersioningAndRetentionStable"):
     assert "Condition" not in denies[unconditional]
@@ -87,6 +97,10 @@ indexed = {entry.get("Sid"): entry for endpoint in endpoints for entry in endpoi
 assert len(indexed) == (7 if synthetic else 6)
 for sid in ("VerifyBucketVersioning", "VerifyVersionList", "VerifyVersionReads", "VerifyRestoreOrigin", "VerifyBucketJournal"):
     assert indexed[sid]["Condition"]["StringEquals"]["aws:PrincipalArn"] == task_arn
+assert set(as_list(indexed["VerifyVersionList"]["Resource"])) == reviewed_buckets
+list_context = indexed["VerifyVersionList"]["Condition"]["StringEquals"]
+assert list_context["aws:ResourceAccount"] == manifest["account"]
+assert list_context.get("s3:prefix") == (None if synthetic else objects["prefix"])
 assert set(as_list(indexed["VerifyRestoreOrigin"]["Resource"])) == tables
 assert indexed["VerifyBucketJournal"]["Resource"] == journal["Resource"]
 assert indexed["VerifyBucketJournal"]["Condition"]["ForAllValues:StringEquals"] == journal["Condition"]["ForAllValues:StringEquals"]

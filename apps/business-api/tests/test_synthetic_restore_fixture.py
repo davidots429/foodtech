@@ -11,8 +11,8 @@ from foodtech_business_api.s3_restore_verification import (
     S3RecoveryPlan, S3RecoveryStep, S3RestoreInventory, S3RestoreVerificationError,
 )
 from foodtech_business_api.synthetic_restore_fixture import (
-    PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests, fixture_s3_seed_requests,
-    fixture_tables, verify_fixture_tables,
+    AFTER_S3_CONTENT, PREFIX, PURPOSES, fixture_buckets, fixture_item, fixture_put_request, fixture_s3_digests,
+    fixture_s3_seed_requests, fixture_tables, verify_fixture_tables,
 )
 
 
@@ -82,20 +82,24 @@ class SyntheticRestoreFixtureTests(unittest.TestCase):
         mock = Mock()
         mock.scan.side_effect = self.scan_rows
         scope = preflight.RecoveryStoreSet.from_manifest(self.manifest)
+        client = object()
         with patch.object(preflight, "verify_restored_table") as table, \
                 patch.object(preflight, "plan_s3_recovery", return_value=self.plan), \
                 patch.object(preflight, "S3RecoveryJournal") as journal, \
-                patch.object(preflight, "verify_s3_recovery_point", return_value=S3RestoreInventory(3, 1)) as s3:
-            result = scope.verify(dynamodb=mock, s3=object(), kms=object(), max_object_bytes=10000)
-        self.assertEqual(result["status"], "SYNTHETIC_STORE_PROVENANCE_VERIFIED")
-        self.assertEqual(result["dynamodb_tables"], 3)
+                patch.object(preflight, "verify_s3_recovery_point", return_value=S3RestoreInventory(3, 1)) as s3, \
+                patch.object(preflight, "verified_cleanup_digest", return_value="a" * 64) as bridge:
+            result = scope.verify(dynamodb=mock, s3=client, kms=object(), max_object_bytes=10000)
+        self.assertEqual(result, {"status": "SYNTHETIC_STORE_PROVENANCE_VERIFIED", "restore_at": self.manifest["restore_at"],
+            "dynamodb_tables": 3, "s3_object_versions": 3, "s3_delete_markers": 1, "synthetic_cleanup_evidence_sha256": "a" * 64})
         self.assertEqual(table.call_count, 3)
         self.assertEqual(mock.scan.call_count, 6)
         self.assertEqual(journal.return_value.read_verified.call_count, 2)
         expected_journal = f"arn:aws:dynamodb:ap-southeast-2:{self.account}:table/foodtech-synrestore-{self.run_id}-journal"
         self.assertEqual(journal.call_args.kwargs["table_arn"], expected_journal)
-        self.assertEqual(s3.call_args.kwargs["max_object_bytes"], 1024)
+        self.assertEqual(s3.call_args.kwargs["max_object_bytes"], 1024 - len(AFTER_S3_CONTENT))
         self.assertEqual(s3.call_args.kwargs["expected_source_digests"], fixture_s3_digests(self.plan))
+        bridge.assert_called_once_with(client, run=self.run_id, plan=self.plan,
+            mappings=journal.return_value.read_verified.return_value, attempt_id=scope.attempt_id, plan_digest=scope.plan_digest)
 
     def test_shared_or_other_run_journal_fails_before_aws(self):
         client, s3 = Mock(), Mock()

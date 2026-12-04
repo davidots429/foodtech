@@ -1,15 +1,20 @@
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 import unittest
 
+from foodtech_business_api.s3_restore_verification import S3RecoveryPlan, S3RecoveryStep, S3RecoveryVersionMapping
 from foodtech_business_api.synthetic_restore_cleanup import (
     SyntheticRestoreCleanupError, cleanup_cdk_inventory, execute_cleanup, freeze_cleanup_receipts, plan_cleanup,
+    plan_cleanup_from_evidence, verified_cleanup_digest,
 )
-from foodtech_business_api.synthetic_restore_fixture import PREFIX, REGION, fixture_buckets
+from foodtech_business_api.synthetic_restore_fixture import AFTER_S3_CONTENT, PREFIX, REGION, fixture_buckets
 
 
 ACCOUNT = "123456789012"
 RUN = "11111111-1111-4111-8111-111111111111"
+ATTEMPT = "11111111-1111-4111-8111-111111111112"
+PLAN_DIGEST = "a" * 64
 SOURCE, RESTORED = fixture_buckets(RUN)
 REPLACED, DELETED = PREFIX + "replaced.txt", PREFIX + "deleted.txt"
 
@@ -96,9 +101,11 @@ class FakeBucketService:
         return {"Status": self.versioning}
 
     def list_object_versions(self, *, Bucket, ExpectedBucketOwner, MaxKeys):
+        assert ExpectedBucketOwner == ACCOUNT
         self.calls.append(("all-versions", Bucket, ExpectedBucketOwner, MaxKeys))
         def items(marker):
-            return [{"Key": row["key"], "VersionId": row["version_id"]}
+            return [{"Key": row["key"], "VersionId": row["version_id"],
+                     **{key: row[key] for key in ("LastModified", "IsLatest") if key in row}}
                     for row in self.rows[Bucket] if row["delete_marker"] is marker]
         return {"Name": Bucket, "IsTruncated": False, "Versions": items(False), "DeleteMarkers": items(True),
                 **self.list_overrides}
@@ -146,6 +153,94 @@ class SyntheticRestoreCleanupTests(unittest.TestCase):
         context = cleanup_cdk_inventory(self.manifest, approved_digest=plan.digest)
         for bucket, key in ((SOURCE, "source_receipts"), (RESTORED, "restored_receipts")):
             self.assertCountEqual(context[bucket], self.manifest[key])
+
+    def evidence(self):
+        point = datetime(2026, 12, 4, 1, 1, tzinfo=timezone.utc)
+        before = [row for row in self.manifest["source_receipts"] if row["version_id"] != "source-r3"]
+        plan = S3RecoveryPlan(SOURCE, RESTORED, ACCOUNT, PREFIX, point,
+                              tuple(S3RecoveryStep(row["key"], row["version_id"], row["delete_marker"]) for row in before))
+        mapping = tuple(S3RecoveryVersionMapping(row["key"], row["version_id"], row["version_id"].replace("source", "restored"))
+                        for row in before)
+        for index, row in enumerate(self.client.rows[SOURCE]):
+            after = row["version_id"] == "source-r3"
+            row["LastModified"] = point + timedelta(seconds=1 if after else index - 6)
+            row["IsLatest"] = after or row["delete_marker"]
+        self.after_body = AFTER_S3_CONTENT
+
+        def head(*, Bucket, ExpectedBucketOwner, Key, VersionId):
+            self.assertEqual((Bucket, ExpectedBucketOwner, Key, VersionId), (SOURCE, ACCOUNT, REPLACED, "source-r3"))
+            return {"VersionId": VersionId, "ContentLength": len(self.after_body)}
+
+        def read(**args):
+            from types import SimpleNamespace
+            return {**head(**args), "Body": SimpleNamespace(iter_chunks=lambda **_: iter((self.after_body,)), close=lambda: None)}
+
+        self.client.head_object, self.client.get_object = head, read
+        return plan, mapping
+
+    def verifier_digest(self, plan, mapping):
+        return verified_cleanup_digest(self.client, run=RUN, plan=plan, mappings=mapping,
+                                       attempt_id=ATTEMPT, plan_digest=PLAN_DIGEST)
+
+    def test_verified_digest_round_trips_using_frozen_source_receipts_and_full_listings(self):
+        plan, mapping = self.evidence()
+        actual = self.verifier_digest(plan, mapping)
+        self.assertNotEqual(actual, freeze_cleanup_receipts(self.manifest))
+        self.assertEqual([call for call in self.client.calls if call[0] == "all-versions"],
+                         [("all-versions", SOURCE, ACCOUNT, 10), ("all-versions", RESTORED, ACCOUNT, 10)])
+        recovered = plan_cleanup_from_evidence(self.client, account=ACCOUNT, run=RUN,
+            source_receipts=list(reversed(self.manifest["source_receipts"])), verified_digest=actual,
+            attempt_id=ATTEMPT, plan_digest=PLAN_DIGEST, restore_at=plan.restore_at)
+        approved = freeze_cleanup_receipts(self.manifest)
+        self.assertEqual(freeze_cleanup_receipts(recovered), approved)
+        self.assertEqual(set(cleanup_cdk_inventory(recovered, approved_digest=approved)), {SOURCE, RESTORED})
+        self.assertFalse(self.client.deletions)
+
+    def test_full_inventory_rejects_extra_key_and_unmapped_destination(self):
+        plan, mapping = self.evidence()
+        for bucket in (SOURCE, RESTORED):
+            self.client.rows[bucket].append(receipt("outside-historical-prefix.txt", "external-v"))
+            with self.subTest(bucket=bucket), self.assertRaisesRegex(SyntheticRestoreCleanupError, "unexpected key"):
+                self.verifier_digest(plan, mapping)
+            self.client.rows[bucket].pop()
+        self.client.rows[RESTORED][0]["version_id"] = "restored-unmapped"
+        with self.assertRaisesRegex(SyntheticRestoreCleanupError, "whole source or target"):
+            self.verifier_digest(plan, mapping)
+
+    def test_post_cutoff_source_must_match_concrete_fixture_and_time(self):
+        plan, mapping = self.evidence()
+        self.after_body = b"X" * len(AFTER_S3_CONTENT)
+        with self.assertRaisesRegex(SyntheticRestoreCleanupError, "post-cutoff bytes"):
+            self.verifier_digest(plan, mapping)
+        self.after_body = AFTER_S3_CONTENT
+        row = next(row for row in self.client.rows[SOURCE] if row["version_id"] == "source-r3")
+        row["LastModified"] = plan.restore_at
+        with self.assertRaisesRegex(SyntheticRestoreCleanupError, "post-cutoff version"):
+            self.verifier_digest(plan, mapping)
+
+    def test_reconstruction_cannot_adopt_same_shape_changed_source_or_destination(self):
+        plan, mapping = self.evidence()
+        digest = self.verifier_digest(plan, mapping)
+        args = {"account": ACCOUNT, "run": RUN, "verified_digest": digest,
+                "attempt_id": ATTEMPT, "plan_digest": PLAN_DIGEST, "restore_at": plan.restore_at,
+                "source_receipts": self.manifest["source_receipts"]}
+        for bucket in (SOURCE, RESTORED):
+            row = self.client.rows[bucket][0]
+            before = row["version_id"]
+            row["version_id"] = "different-v"
+            with self.subTest(bucket=bucket), self.assertRaises(SyntheticRestoreCleanupError):
+                plan_cleanup_from_evidence(self.client, **args)
+            row["version_id"] = before
+        forged = deepcopy(self.manifest["source_receipts"])
+        forged[0]["version_id"] = "unreviewed-seed"
+        with self.assertRaises(SyntheticRestoreCleanupError):
+            plan_cleanup_from_evidence(self.client, **{**args, "source_receipts": forged})
+        for key, value in (("attempt_id", RUN), ("plan_digest", "b" * 64),
+                           ("restore_at", plan.restore_at + timedelta(seconds=1)),
+                           ("verified_digest", freeze_cleanup_receipts(self.manifest))):
+            with self.subTest(evidence_field=key), self.assertRaisesRegex(SyntheticRestoreCleanupError, "bound verifier"):
+                plan_cleanup_from_evidence(self.client, **{**args, key: value})
+        self.assertFalse(self.client.deletions)
 
     def test_either_stack_not_yet_closed_stops_before_first_delete(self):
         digest = plan_cleanup(self.client, self.manifest).digest
