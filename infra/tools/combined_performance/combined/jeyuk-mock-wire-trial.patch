@@ -1,0 +1,60 @@
+--- a/Program.cs
++++ b/Program.cs
+@@ -7,6 +7,11 @@
+
+ const string programVersion = "1.0.0";
+ var options = ParseArgs(args);
++if (args.Length > 0 && args[0] == "serve-jeyuk-suite")
++{
++    await JeyukTrialSuite.Run(Required(options, "fixture-dir"));
++    return;
++}
+ if (args.Length > 0 && args[0] == "serve-ua-json")
+ {
+     await UaJsonMock.Run(Required(options, "fixture"), Required(options, "cert"),
+@@ -138,6 +143,25 @@
+ var realtime = options.ContainsKey("realtime");
+ if (realtime && !(combi || jeyuk)) throw new ArgumentException("Real-time replay requires a synthetic combi or Jeyuk profile.");
+ var replayClock = Stopwatch.StartNew();
++var deferredReplay = TimeSpan.Zero;
++JeyukWireReceipt? wireReceipt = null;
++if (options.TryGetValue("trial-wire-observation-run", out var trialRun))
++{
++    if (!jeyuk || faultForReceipt() || !realtime)
++        throw new ArgumentException("Trial observation requires the healthy synthetic realtime Jeyuk route.");
++    wireReceipt = new JeyukWireReceipt(trialRun, root.GetProperty("fixtureId").GetString()!, Console.WriteLine);
++}
++if (options.TryGetValue("trial-replay-start-unix-ms", out var trialStartText))
++{
++    if (wireReceipt is null || !long.TryParse(trialStartText, NumberStyles.None, CultureInfo.InvariantCulture, out var trialStart))
++        throw new ArgumentException("Exact trial replay UTC is only available for an observed Jeyuk fixture.");
++    var nowUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
++    var currentElapsed = replayClock.Elapsed;
++    if (trialStart < nowUtcMs + 20 || trialStart > nowUtcMs + 450_000)
++        throw new ArgumentOutOfRangeException(nameof(trialStart), "Trial replay must be in the bounded future.");
++    deferredReplay = currentElapsed + TimeSpan.FromMilliseconds(trialStart - nowUtcMs);
++}
++bool faultForReceipt() => disconnectOnce || options.ContainsKey("fault");
+ // The prefix array permits replay from any cursor without skipping preceding samples.
+ var priorityThrough = new int[recordLines.Length + 1];
+ if (realtime && combi)
+@@ -168,7 +192,7 @@
+ int AvailableRecords()
+ {
+     if (!realtime) return recordLines.Length;
+-    var elapsed = Math.Min(recordLines.Length, (int)replayClock.Elapsed.TotalSeconds);
++    var elapsed = Math.Clamp((int)(replayClock.Elapsed - deferredReplay).TotalSeconds, 0, recordLines.Length);
+     if (jeyuk) return elapsed;
+     return Math.Max(elapsed / 5 * 5, priorityThrough[elapsed]);
+ }
+@@ -229,7 +253,9 @@
+         return Results.Bytes(bytes, "application/x-ndjson");
+     }
+     var lines = string.Join("\n", recordLines.Skip(start).Take(end - start));
+-    return Results.Text(lines.Length == 0 ? "" : lines + "\n", "application/x-ndjson", Encoding.UTF8);
++    var outgoingBody = lines.Length == 0 ? "" : lines + "\n";
++    return wireReceipt is null ? Results.Text(outgoingBody, "application/x-ndjson", Encoding.UTF8) :
++        wireReceipt.Observe(context, recordLines, start, end, outgoingBody);
+ });
+
+ app.MapGet("/health", () => Results.Json(new { status = "ok", programVersion, provenance = "SYNTHETIC" }));

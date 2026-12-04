@@ -1,0 +1,163 @@
+name: Publish combined performance probes
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Inspect OIDC or explicitly publish the three development probes
+        required: true
+        default: inspect
+        type: choice
+        options: [inspect, publish]
+      expected_sha:
+        description: Full reviewed main commit
+        required: false
+        type: string
+      trial_run:
+        description: Canonical synthetic run UUID
+        required: false
+        type: string
+      expected_workload_sha256:
+        description: SHA-256 of the reconstructed synthetic manifest
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foodtech-combined-performance-publish
+  cancel-in-progress: false
+
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-southeast-2
+      PUBLISH_ACCOUNT_ID: ${{ vars.FOODTECH_AWS_ACCOUNT_ID }}
+      OPERATION: ${{ inputs.operation }}
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
+      TRIAL_RUN: ${{ inputs.trial_run }}
+      EXPECTED_WORKLOAD_SHA256: ${{ inputs.expected_workload_sha256 }}
+      TOOL: infra/tools/combined_performance/combined
+    steps:
+      - name: Require manual trusted main context
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = davidots429/foodtech
+          test "$GITHUB_REF" = refs/heads/main
+          test "$OPERATION" = inspect || test "$OPERATION" = publish
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Inspect workflow identity without printing tokens
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 infra/scripts/performance_publish.py inspect --output "$RUNNER_TEMP/performance-oidc.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: performance-oidc-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/performance-oidc.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Validate both existing publishing authorities before building
+        if: inputs.operation == 'publish'
+        env:
+          MOCK_ROLE: ${{ vars.FOODTECH_MOCK_PUBLISH_ROLE_ARN }}
+          MAINTENANCE_ROLE: ${{ vars.FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          export GITHUB_OUTPUT="$RUNNER_TEMP/performance-target-validation"
+          for target in trial-mock trial-python trial-browser; do
+            export PERFORMANCE_TARGET="$target"
+            if [[ "$target" = trial-mock ]]; then export PUBLISH_ROLE_ARN="$MOCK_ROLE"
+            else export PUBLISH_ROLE_ARN="$MAINTENANCE_ROLE"; fi
+            python3 infra/scripts/performance_publish.py target
+          done
+      - uses: actions/setup-node@v7
+        if: inputs.operation == 'publish'
+        with:
+          node-version-file: .node-version
+      - uses: actions/setup-dotnet@v6
+        if: inputs.operation == 'publish'
+        with:
+          global-json-file: global.json
+      - uses: astral-sh/setup-uv@v10.3.2
+        if: inputs.operation == 'publish'
+        with:
+          version: '0.12.17'
+          python-version: '3.12'
+      - name: Reproduce frozen synthetic corpus from tracked fixtures
+        if: inputs.operation == 'publish'
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          uv sync --locked --no-dev --package foodtech-contracts
+          dotnet restore apps/mock-control/MockControl.csproj --locked-mode
+          dotnet build apps/mock-control/MockControl.csproj --no-restore --configuration Release
+          uv run --no-sync python "$TOOL/freeze-workload.py" "$TRIAL_RUN" dotnet \
+            apps/mock-control/bin/Release/net10.0/MockControl.dll fixtures "$RUNNER_TEMP/performance-corpus"
+          test "$(cat "$RUNNER_TEMP/performance-corpus/frozen-workload.sha256")" = "$EXPECTED_WORKLOAD_SHA256"
+          uv run --no-sync python "$TOOL/prepare-image-context.py" "$GITHUB_WORKSPACE" \
+            "$RUNNER_TEMP/performance-context" "$RUNNER_TEMP/performance-corpus" > "$RUNNER_TEMP/performance-context.json"
+      - uses: docker/setup-buildx-action@v3
+        if: inputs.operation == 'publish'
+      - name: Build and smoke-test all probes before obtaining AWS credentials
+        if: inputs.operation == 'publish'
+        run: |
+          set -euo pipefail
+          for target in trial-mock trial-python trial-browser; do
+            docker buildx build --load --platform linux/amd64 --target "$target" \
+              --label "org.opencontainers.image.source=https://github.com/davidots429/foodtech" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "foodtech-sdf:$target" "$RUNNER_TEMP/performance-context"
+            test "$(docker image inspect --format '{{.Config.User}}' "foodtech-sdf:$target")" = "10001:10001"
+          done
+          run=(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
+          "${run[@]}" --entrypoint sh foodtech-sdf:trial-mock -c 'test -s /app/MockControl.dll && test -s /app/trial-fixtures/normal.json'
+          "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import boto3,httpx,uvicorn,foodtech_collection_adapter,foodtech_standardization_worker,foodtech_business_api'
+          "${run[@]}" --entrypoint sh foodtech-sdf:trial-browser -c 'chromium --version && command -v certutil && /app/.venv/bin/python -c "import aiohttp"'
+      - name: Obtain repository-scoped Mock publishing credentials
+        if: inputs.operation == 'publish'
+        uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          aws-region: ap-southeast-2
+          role-to-assume: ${{ vars.FOODTECH_MOCK_PUBLISH_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.FOODTECH_AWS_ACCOUNT_ID }}
+          role-duration-seconds: 900
+          role-session-name: sdf-mock-${{ github.run_id }}-${{ github.run_attempt }}
+          unset-current-credentials: true
+      - name: Publish and verify one Mock probe
+        if: inputs.operation == 'publish'
+        env:
+          PUBLISH_ROLE_ARN: ${{ vars.FOODTECH_MOCK_PUBLISH_ROLE_ARN }}
+        run: infra/tools/combined_performance/push-probes.sh trial-mock
+      - name: Obtain repository-scoped maintenance publishing credentials
+        if: inputs.operation == 'publish'
+        uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          aws-region: ap-southeast-2
+          role-to-assume: ${{ vars.FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.FOODTECH_AWS_ACCOUNT_ID }}
+          role-duration-seconds: 900
+          role-session-name: sdf-python-${{ github.run_id }}-${{ github.run_attempt }}
+          unset-current-credentials: true
+      - name: Publish and verify the Python and browser probes
+        if: inputs.operation == 'publish'
+        env:
+          PUBLISH_ROLE_ARN: ${{ vars.FOODTECH_MAINTENANCE_PUBLISH_ROLE_ARN }}
+        run: infra/tools/combined_performance/push-probes.sh trial-python trial-browser
+      - uses: actions/upload-artifact@v7
+        if: inputs.operation == 'publish' && always()
+        with:
+          name: performance-images-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/performance-context.json
+            ${{ runner.temp }}/performance-image-*-receipt.json
+          if-no-files-found: ignore
+          retention-days: 7

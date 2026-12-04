@@ -1,0 +1,139 @@
+"""Private Chrome runner without business IAM or an externally reachable debugger."""
+import asyncio
+from contextlib import asynccontextmanager
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from time import time_ns
+
+import aiohttp
+
+ROOT=Path(__file__).resolve().parent
+DOMAIN="core.sdf.foodtech.invalid"
+ORIGIN="https://"+DOMAIN+":8443"
+
+
+def now():return time_ns()//1_000_000
+
+
+@asynccontextmanager
+async def open_browser(root,ip,ca):
+    home=root/"home"
+    nss=home/".pki"/"nssdb"
+    nss.mkdir(parents=True,mode=0o700)
+    for args in (["-N","--empty-password"],["-A","-n","foodtech-ephemeral-trial-ca","-t","C,,","-i",str(ca)]):
+        subprocess.run(["certutil","-d",f"sql:{nss}",*args],check=True,stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL,timeout=5)
+    env={"PATH":os.environ["PATH"],"HOME":str(home),"TMPDIR":str(root),"XDG_CONFIG_HOME":str(home/".config"),
+         "XDG_CACHE_HOME":str(home/".cache"),"LANG":"C.UTF-8"}
+    data=home/"chrome"
+    proc=subprocess.Popen(["chromium","--headless=new","--no-sandbox","--disable-dev-shm-usage","--disable-gpu",
+        "--no-first-run","--disable-background-networking","--disable-component-update","--no-proxy-server",
+        "--disable-sync","--disable-extensions","--remote-debugging-address=127.0.0.1","--remote-debugging-port=0",
+        f"--host-resolver-rules=MAP {DOMAIN} {ip}, MAP * ~NOTFOUND",f"--user-data-dir={data}","about:blank"],
+        env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        port_file=data/"DevToolsActivePort"
+        for _ in range(100):
+            if port_file.exists():break
+            if proc.poll() is not None: raise RuntimeError("Chrome exited before local attachment")
+            await asyncio.sleep(.05)
+        port=port_file.read_text().splitlines()[0]
+        async with aiohttp.ClientSession(trust_env=False,timeout=aiohttp.ClientTimeout(total=8)) as h:
+            async with h.get(f"http://127.0.0.1:{int(port)}/json/list") as r: pages=await r.json()
+            url=next(x["webSocketDebuggerUrl"] for x in pages if x["type"]=="page" and x["url"]=="about:blank")
+            if not url.startswith(f"ws://127.0.0.1:{int(port)}/devtools/page/"):
+                raise ValueError("CDP not on exact loopback socket")
+            async with h.ws_connect(url,max_msg_size=4_000_000) as ws:
+                counter=itertools.count(1)
+                async def cdp(name,data):
+                    i=next(counter);await ws.send_json({"id":i,"method":name,"params":data})
+                    while True:
+                        r=await ws.receive_json(timeout=5)
+                        if r.get("id")==i:
+                            if "error" in r or "exceptionDetails" in r.get("result",{}):
+                                raise RuntimeError("browser command failed")
+                            return r["result"]
+                yield cdp
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:await asyncio.to_thread(proc.wait,5)
+            except subprocess.TimeoutExpired:
+                proc.kill();await asyncio.to_thread(proc.wait,5)
+        if data.exists():
+            for _ in range(20):
+                try:shutil.rmtree(data);break
+                except FileNotFoundError:break
+                except OSError:await asyncio.sleep(.1)
+        if data.exists():raise RuntimeError("could not remove disposable browser profile")
+
+
+async def measure(cdp, *, origin, windows, jobs, owner, other, observer, bundle, emit):
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{43}",x) for x in (owner,other)) or owner==other:
+        raise ValueError("require two distinct synthetic cookies")
+    async def js(expression):
+        r=await cdp("Runtime.evaluate",{"expression":expression,"returnByValue":True,"awaitPromise":True})
+        return r["result"].get("value")
+    async def wait(expression,deadline):
+        while now()<deadline:
+            try:
+                v=await js(expression)
+                if v:return v
+            except RuntimeError:
+                pass
+            await asyncio.sleep(.075)
+        raise TimeoutError("expected private browser observation was missing")
+    async def cookie(value):
+        got=await cdp("Network.setCookie",{"url":origin+"/api/","path":"/api","name":"ft_session","value":value,
+                                          "secure":True,"httpOnly":True,"sameSite":"Strict"})
+        if not got.get("success"):raise RuntimeError("synthetic cookie rejected")
+    for phase in windows:
+        job=next(j for j in jobs if j["phase"]==phase["phase"])
+        path="/api/customer/cooking-jobs/"+job["job"]
+        await cdp("Page.navigate",{"url":origin+"/"})
+        await cdp("Page.bringToFront",{})
+        await wait(f"isSecureContext && location.origin === {json.dumps(origin)} && document.title === 'Private rehearsal'",
+                   phase["browserReadyDeadlineMs"])
+        get_status=f"fetch({json.dumps(path)}, {{cache:'no-store'}}).then(r=>r.status)"
+        await cdp("Network.deleteCookies",{"name":"ft_session","url":origin+"/api/","path":"/api"})
+        if await js(get_status)!=401:raise ValueError("anonymous boundary differs")
+        await cookie(other)
+        if await js(get_status)!=404:raise ValueError("other synthetic owner boundary differs")
+        await cookie(owner)
+        if await js(get_status)!=200:raise ValueError("owner boundary differs")
+        await js(f'document.body.innerHTML="<div id=root></div>";window.fixtureJob={json.dumps(job["job"])};'
+                 f'window.fixtureSample={phase["designatedSecond"]};')
+        await js(observer);await js(bundle)
+        target=phase["designatedSecond"]
+        row=await wait(f"window.observeFixture?.observations[{target}]",phase["renderObservationDeadlineMs"])
+        absent,paint=row["lastAbsentMs"],row["firstPaintMs"]
+        if (row["foreground"] is not True or row["job"]!=job["job"] or row["sampleSecond"]!=target
+                or not re.fullmatch(r"[a-f0-9-]{36}",row["requestId"] or "") or type(absent) is not int
+                or type(paint) is not int or not absent<paint or paint-absent>2000
+                or not 0<=row["receivedMs"]-absent<=2000):
+            raise ValueError("unqualified target marker or absence boundary")
+        timing=await js("({observed: window.observeFixture.ms(), wall: Date.now()})")
+        if abs(timing["wall"]-timing["observed"])>25:
+            raise ValueError("browser and host wall times diverged")
+        emit({"kind":"BROWSER_DISPLAYED","phase":phase["phase"],**row})
+
+
+async def run(env,plan,windows,emit,exact_address):
+    address=exact_address(env["TRIAL_CORE_IPV4"])
+    owner,other=env.pop("TRIAL_OWNER_COOKIE"),env.pop("TRIAL_OTHER_COOKIE")
+    ca_text=env.pop("TRIAL_CA_PEM")
+    if not ca_text.startswith("-----BEGIN CERTIFICATE-----") or len(ca_text)>65536:
+        raise ValueError("unreviewed Chrome CA")
+    with TemporaryDirectory(dir="/trial-scratch",prefix="chrome-") as value:
+        root=Path(value)
+        ca=root/"root.pem";ca.write_text(ca_text);ca.chmod(0o600)
+        async with open_browser(root,address,ca) as cdp:
+            await measure(cdp,origin=ORIGIN,windows=windows["phases"],jobs=plan["jobs"],owner=owner,other=other,
+                          observer=(ROOT/"jeyuk-browser-observer.js").read_text(),
+                          bundle=(ROOT/"customer-trial.js").read_text(),emit=emit)
