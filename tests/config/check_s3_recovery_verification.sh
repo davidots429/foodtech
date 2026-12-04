@@ -44,6 +44,11 @@ if synth "$task" invalid-image -c provisionS3RecoveryVerification=true \
   echo 'Accepted mutable tag'; exit 1
 fi
 grep -q "requires the reviewed maintenance image digest" "$tmp/rejection"
+if synth "$task" ordinary-s3-only -c provisionS3RecoveryVerification=true \
+    -c s3RecoveryVerificationMode=synthetic-s3-only 2>"$tmp/rejection"; then
+  echo 'Accepted S3-only verification for an ordinary recovery set'; exit 1
+fi
+grep -q "S3-only mode requires an explicit bounded synthetic fixture" "$tmp/rejection"
 python3 ../../tests/config/check_s3_recovery_verification.py \
   "$tmp/task/$task.template.json" "$tmp/isolation/$isolation.template.json" "$tmp/network/$network.template.json"
 
@@ -52,6 +57,7 @@ scope=("${scope[@]/s3RecoverySourceBucket=foodtech-synthetic-source-dev/s3Recove
 scope=("${scope[@]/s3RecoveryRestoredBucket=foodtech-synthetic-restore-dev/s3RecoveryRestoredBucket=foodtech-rf-$fixture_id-dst-dev}")
 scope=("${scope[@]/s3RecoveryObjectPrefix=sample\/history\//s3RecoveryObjectPrefix=trial\/restore-v1\/}")
 scope=("${scope[@]/s3RecoveryVerificationAdditionalStores=auth,prompts/s3RecoveryVerificationAdditionalStores=}")
+scope=("${scope[@]/s3RecoveryVerificationMaxSteps=12/s3RecoveryVerificationMaxSteps=10}")
 scope+=(-c s3RecoveryVerificationSynthetic=true)
 fixture=FoodtechSyntheticRestoreFixture-dev
 synth "$fixture" fixture-closed -c provisionSyntheticRestoreFixture=true
@@ -83,6 +89,15 @@ python3 ../../tests/config/check_s3_recovery_verification.py \
 receipt_operator=arn:aws:iam::123456789012:role/local-reviewed-reader
 receipt_flag="s3RecoverySyntheticEvidenceReaderOperatorRoleArn=$receipt_operator"
 verify_image="s3RecoveryVerificationImageUri=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/maintenance-dev@sha256:$(printf '%064d' 0)"
+synth "$task" fixture-s3-only -c provisionS3RecoveryVerification=true -c "$verify_image" \
+  -c s3RecoveryVerificationMode=synthetic-s3-only
+if synth "$task" fixture-s3-only-short -c provisionS3RecoveryVerification=true -c "$verify_image" \
+    -c s3RecoveryVerificationMode=synthetic-s3-only -c s3RecoveryVerificationMaxSteps=4 2>"$tmp/rejection"; then
+  echo 'Accepted a source history bound smaller than the complete fixture'; exit 1
+fi
+grep -q 'S3-only mode requires an explicit bounded synthetic fixture' "$tmp/rejection"
+python3 ../../tests/config/check_s3_recovery_partial_verification.py \
+  "$tmp/fixture-task/$task.template.json" "$tmp/fixture-s3-only/$task.template.json"
 synth "$task" receipt-task -c provisionS3RecoveryVerification=true -c "$verify_image" -c "$receipt_flag"
 synth "$isolation" receipt-target -c provisionS3RecoveryIsolation=true -c s3RecoveryVerificationReads=true -c "$receipt_flag"
 python3 ../../tests/config/check_s3_recovery_receipt_reader.py "$tmp/receipt-task/$task.template.json" \

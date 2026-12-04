@@ -63,6 +63,31 @@ class VerificationWorkerTests(unittest.TestCase):
         self.session.client.assert_not_called()
         self.scope.verify.assert_not_called()
 
+    def test_dedicated_module_only_uses_synthetic_s3_dispatch(self):
+        import runpy
+
+        with patch.object(worker, "main", return_value=0) as main, self.assertRaises(SystemExit) as result:
+            runpy.run_module("foodtech_business_api.s3_recovery_synthetic_verification_worker", run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        main.assert_called_once_with(synthetic_s3_only=True)
+
+    def test_s3_only_dispatch_reuses_exact_role_and_has_no_ordinary_fallback(self):
+        self.scope.fixture_id = "reviewed-fixture"
+        self.scope.max_steps = 10
+        self.scope.verify_synthetic_s3_leg = Mock(return_value={"status": "SYNTHETIC_S3_LEG_VERIFIED"})
+        with patch.dict(os.environ, self.environment, clear=True), \
+                patch.object(worker.boto3, "Session", return_value=self.session) as factory, \
+                patch.object(worker.RecoveryStoreSet, "from_manifest", return_value=self.scope):
+            self.assertEqual(worker.verify_configured(synthetic_s3_only=True)["status"], "SYNTHETIC_S3_LEG_VERIFIED")
+            self.scope.verify_synthetic_s3_leg.assert_called_once_with(dynamodb=self.clients["dynamodb"],
+                kms=self.clients["kms"], s3=self.clients["s3"], max_object_bytes=1048576)
+            factory.reset_mock()
+            self.scope.fixture_id = None
+            with self.assertRaisesRegex(ValueError, "bounded synthetic"):
+                worker.verify_configured(synthetic_s3_only=True)
+            factory.assert_not_called()
+        self.scope.verify.assert_not_called()
+
     def test_rejects_replayer_and_foreign_account_before_data_access(self):
         for identity in ({**self.identity, "Account": "999999999999"},
                          {**self.identity, "Arn": self.identity["Arn"].replace("-verify-task-", "-task-")}):

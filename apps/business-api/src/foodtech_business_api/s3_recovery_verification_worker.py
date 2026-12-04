@@ -14,7 +14,7 @@ from .recovery_store_preflight import REGION, RecoveryStoreSet, _unique_manifest
 from .withdrawal_identity_worker import deadline
 
 
-def verify_configured():
+def verify_configured(*, synthetic_s3_only=False):
     manifest = os.environ.get("FOODTECH_S3_VERIFY_MANIFEST", "")
     expected_hash = os.environ.get("FOODTECH_S3_VERIFY_MANIFEST_SHA256", "")
     max_bytes = os.environ.get("FOODTECH_S3_VERIFY_MAX_BYTES", "")
@@ -25,6 +25,8 @@ def verify_configured():
             or not re.fullmatch(r"[1-9]\d{0,8}", max_bytes, flags=re.ASCII)):
         raise ValueError("explicit reviewed S3 verification task required")
     scope = RecoveryStoreSet.from_manifest(json.loads(manifest, object_pairs_hook=_unique_manifest_fields))
+    if synthetic_s3_only and (scope.fixture_id is None or not 5 <= scope.max_steps <= 10):
+        raise ValueError("explicit bounded synthetic S3 recovery fixture required")
     session = boto3.Session(region_name=REGION)
     credentials = session.get_credentials()
     if credentials is None or credentials.method != "container-role":
@@ -41,13 +43,14 @@ def verify_configured():
     expected = rf"arn:aws:sts::{scope.account}:assumed-role/foodtech-s3-recovery-verify-task-dev/[A-Za-z0-9+=,.@_-]{{2,64}}"
     if caller.get("Account") != scope.account or not re.fullmatch(expected, caller.get("Arn", "")):
         raise ValueError("unexpected S3 verification task credentials")
-    return scope.verify(dynamodb=client("dynamodb"), s3=client("s3"), kms=client("kms"), max_object_bytes=int(max_bytes))
+    verify = scope.verify_synthetic_s3_leg if synthetic_s3_only else scope.verify
+    return verify(dynamodb=client("dynamodb"), s3=client("s3"), kms=client("kms"), max_object_bytes=int(max_bytes))
 
 
-def main():
+def main(*, synthetic_s3_only=False):
     try:
         with deadline(300):
-            result = verify_configured()
+            result = verify_configured(synthetic_s3_only=synthetic_s3_only)
     except Exception:
         print("S3 recovery evidence could not be verified. Leave the recovery set isolated.", file=sys.stderr)
         return 1

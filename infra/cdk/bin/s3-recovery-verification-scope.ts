@@ -80,7 +80,7 @@ export function verificationScope(scope: Construct, stage: string) {
     s3: { source_bucket: source, restored_bucket: restored, prefix, journal_attempt_id: attemptId,
       replay_plan_digest: planDigest, mapping_key_arn: keys.mapping, restored_key_arn: keys.restored, max_steps: maxSteps },
   });
-  return { source, restored, prefix, account, region, keys, tables, progress, journalName, journalPk, taskRole, maxBytes, synthetic,
+  return { source, restored, prefix, account, region, keys, tables, progress, journalName, journalPk, taskRole, maxBytes, maxSteps, synthetic,
     fixtureRun: synthetic ? recoveryId : undefined,
     manifest, attemptId, planDigest, fixtureScans,
     sourceBucketArn: `arn:aws:s3:::${source}`, restoredBucketArn: `arn:aws:s3:::${restored}`,

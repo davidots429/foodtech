@@ -12,6 +12,14 @@ export class S3RecoveryVerificationStack extends Stack {
     super(parent, id, props);
     const scope = verificationScope(this, stage);
     const { account, region, keys } = scope;
+    const mode = this.node.tryGetContext("s3RecoveryVerificationMode") ?? "common";
+    if (mode !== "common" && mode !== "synthetic-s3-only") {
+      throw new Error("Unknown S3 recovery verification mode");
+    }
+    const syntheticS3Only = mode === "synthetic-s3-only";
+    if (syntheticS3Only && (!scope.synthetic || scope.maxSteps < 5 || scope.maxSteps > 10)) {
+      throw new Error("S3-only mode requires an explicit bounded synthetic fixture");
+    }
     const verificationImage = this.node.tryGetContext("s3RecoveryVerificationImageUri");
     const imagePattern = new RegExp(`^${account}\\.dkr\\.ecr\\.${region}\\.amazonaws\\.com/foodtech/maintenance-dev@sha256:[a-f0-9]{64}$`);
     if (typeof verificationImage !== "string" || !imagePattern.test(verificationImage)) {
@@ -45,8 +53,8 @@ export class S3RecoveryVerificationStack extends Stack {
         conditions: { StringEquals: scope.synthetic ? bucketOwner : { ...bucketOwner, "s3:prefix": scope.prefix } } },
       { sid: "ReadOnlyVersionedObjects", actions: ["s3:GetObjectVersion"], resources: objects,
         conditions: { StringEquals: bucketOwner } },
-      { sid: "DescribeReviewedRestores", actions: ["dynamodb:DescribeTable"], resources: restoredTables,
-        conditions: { StringEquals: regionCondition } },
+      ...(!syntheticS3Only ? [{ sid: "DescribeReviewedRestores", actions: ["dynamodb:DescribeTable"],
+        resources: restoredTables, conditions: { StringEquals: regionCondition } }] : []),
       { sid: "ReadThisBucketJournal", actions: ["dynamodb:GetItem", "dynamodb:Query"], resources: [scope.progress],
         conditions: { StringEquals: regionCondition,
           "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": [scope.journalPk] },
@@ -71,11 +79,25 @@ export class S3RecoveryVerificationStack extends Stack {
         conditions: { StringEquals: { ...regionCondition, "kms:ViaService": `s3.${region}.amazonaws.com` },
           StringLike: { "kms:EncryptionContext:aws:s3:arn": [buckets[index], objects[index]] } } });
     }
-    if (scope.fixtureScans.length) statements.push({ sid: "ScanOnlyDedicatedSyntheticTables",
+    if (!syntheticS3Only && scope.fixtureScans.length) statements.push({ sid: "ScanOnlyDedicatedSyntheticTables",
       actions: ["dynamodb:Scan"], resources: scope.fixtureScans, conditions: { StringEquals: regionCondition } });
+    if (syntheticS3Only) {
+      const readActions = ["dynamodb:GetItem", "dynamodb:Query"];
+      statements.push(
+        { sid: "DenyReadsOutsideSyntheticJournal", effect: iam.Effect.DENY,
+          actions: readActions, notResources: [scope.progress] },
+        { sid: "DenyOtherSyntheticJournalPartitions", effect: iam.Effect.DENY,
+          actions: readActions, resources: [scope.progress],
+          conditions: { "ForAnyValue:StringNotEquals": { "dynamodb:LeadingKeys": [scope.journalPk] } } },
+        { sid: "DenyUnkeyedSyntheticJournalReads", effect: iam.Effect.DENY,
+          actions: readActions, resources: [scope.progress],
+          conditions: { Null: { "dynamodb:LeadingKeys": "true" } } },
+      );
+    }
     // A resource policy granting a role session directly cannot override this explicit mutation deny.
     statements.push({ sid: "DenyEverythingExceptVerificationOperations", effect: iam.Effect.DENY,
-      notActions: [...new Set(statements.flatMap(statement => statement.actions ?? []))], resources: ["*"] });
+      notActions: [...new Set(statements.filter(statement => statement.effect !== iam.Effect.DENY)
+        .flatMap(statement => statement.actions ?? []))], resources: ["*"] });
     const boundary = new iam.ManagedPolicy(this, "VerifierReadBoundary", {
       statements: statements.map(statement => new iam.PolicyStatement(statement)),
     });
@@ -111,7 +133,9 @@ export class S3RecoveryVerificationStack extends Stack {
       containerDefinitions: [{ name: "verifier", image: verificationImage, essential: true,
         user: "10001:10001", readonlyRootFilesystem: true, privileged: false, stopTimeout: 30,
         linuxParameters: { capabilities: { drop: ["ALL"] } },
-        entryPoint: ["python", "-m", "foodtech_business_api.s3_recovery_verification_worker"],
+        entryPoint: ["python", "-m", syntheticS3Only
+          ? "foodtech_business_api.s3_recovery_synthetic_verification_worker"
+          : "foodtech_business_api.s3_recovery_verification_worker"],
         environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
         logConfiguration: { logDriver: "awslogs", options: {
           "awslogs-group": group.logGroupName, "awslogs-region": region, "awslogs-stream-prefix": "verifier",

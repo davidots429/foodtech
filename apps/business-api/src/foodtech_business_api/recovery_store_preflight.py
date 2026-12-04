@@ -128,6 +128,42 @@ class RecoveryStoreSet:
             verify_restored_table(dynamodb, source_arn=source, restored_arn=restored, restore_at=self.restore_at)
         if self.fixture_id is not None:
             verify_fixture_tables(dynamodb, self.account, self.fixture_id)
+        objects, cleanup_digest = self._verify_s3(dynamodb=dynamodb, s3=s3, kms=kms,
+                                                   max_object_bytes=max_object_bytes)
+        return {
+            "status": ("SYNTHETIC_STORE_PROVENANCE_VERIFIED" if self.fixture_id is not None
+                       else "STORE_PROVENANCE_VERIFIED"),
+            "restore_at": self.restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "dynamodb_tables": len(self.tables),
+            "s3_object_versions": objects.object_versions,
+            "s3_delete_markers": objects.delete_markers,
+            **({"synthetic_cleanup_evidence_sha256": cleanup_digest} if cleanup_digest is not None else {}),
+        }
+
+    def verify_synthetic_s3_leg(self, *, dynamodb, s3, kms, max_object_bytes):
+        """Verify only S3 and its encrypted fixture journal, never the DynamoDB restore or release."""
+        if self.fixture_id is None or not 5 <= self.max_steps <= 10:
+            raise ValueError("explicit bounded synthetic S3 recovery fixture required")
+        objects, inventory_digest = self._verify_s3(dynamodb=dynamodb, s3=s3, kms=kms,
+                                                     max_object_bytes=max_object_bytes)
+        if (objects.object_versions, objects.delete_markers) != (3, 1) or inventory_digest is None:
+            raise ValueError("exact complete synthetic S3 inventory required")
+        return {
+            "status": "SYNTHETIC_S3_LEG_VERIFIED",
+            "run": self.fixture_id,
+            "attempt": self.attempt_id,
+            "plan_digest": self.plan_digest,
+            "restore_at": self.restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "s3_object_versions": objects.object_versions,
+            "s3_delete_markers": objects.delete_markers,
+            "s3_inventory_sha256": inventory_digest,
+            "dynamodb_restore_verified": False,
+            "deletion_authorized": False,
+            "release_authorized": False,
+        }
+
+    def _verify_s3(self, *, dynamodb, s3, kms, max_object_bytes):
+        if self.fixture_id is not None:
             if max_object_bytes is not None and type(max_object_bytes) is not int:
                 raise ValueError("positive S3 verification byte bound required")
             total = min(1024, max_object_bytes) if max_object_bytes is not None else 1024
@@ -152,15 +188,7 @@ class RecoveryStoreSet:
                           if self.fixture_id is not None else None)
         if journal.read_verified(**options) != versions:
             raise S3RecoveryJournalConflict("S3 recovery journal changed during verification")
-        return {
-            "status": ("SYNTHETIC_STORE_PROVENANCE_VERIFIED" if self.fixture_id is not None
-                       else "STORE_PROVENANCE_VERIFIED"),
-            "restore_at": self.restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "dynamodb_tables": len(self.tables),
-            "s3_object_versions": objects.object_versions,
-            "s3_delete_markers": objects.delete_markers,
-            **({"synthetic_cleanup_evidence_sha256": cleanup_digest} if cleanup_digest is not None else {}),
-        }
+        return objects, cleanup_digest
 
 
 def main():
