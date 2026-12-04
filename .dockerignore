@@ -38,6 +38,7 @@
 !infra/containers/
 !infra/containers/ai_service_entrypoint.py
 !infra/containers/collection_entrypoint.py
+!infra/containers/check_maintenance_runtime_security.py
 **/__pycache__/
 **/*.pyc
 **/bin/

@@ -158,6 +158,11 @@ jobs:
             status=0
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.s3_recovery_verification_worker || status=$?
             test "$status" -eq 1
+            status=0
+            output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --entrypoint python "foodtech-maintenance:$TAG" -m foodtech_business_api.s3_recovery_synthetic_verification_worker 2>&1) || status=$?
+            test "$status" -eq 1
+            test "$output" = 'S3 recovery evidence could not be verified. Leave the recovery set isolated.'
           fi
       - name: Verify disabled deletion audit worker before obtaining AWS credentials
         if: inputs.operation == 'publish'
@@ -190,12 +195,12 @@ jobs:
             test "$status" -eq 2
             test "$output" = 'Explicit withdrawal due task configuration is required.'
           fi
-      - name: Verify patched maintenance library before obtaining AWS credentials
+      - name: Verify maintenance security updates before obtaining AWS credentials
         if: inputs.operation == 'publish'
         env:
           TAG: ${{ steps.target.outputs.tag }}
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" -c 'import subprocess; version = subprocess.check_output(["dpkg-query", "--show", "--showformat=${Version}", "libzstd1"], text=True).strip(); subprocess.run(["dpkg", "--compare-versions", version, "ge", "1.5.7+dfsg-1+deb13u1"], check=True); print("Debian libzstd1 security floor verified")'
+          docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "foodtech-maintenance:$TAG" - < infra/containers/check_maintenance_runtime_security.py
       - name: Obtain short-lived publishing credentials
         uses: aws-actions/configure-aws-credentials@v6.3.1
         if: inputs.operation == 'publish'

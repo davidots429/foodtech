@@ -1,9 +1,17 @@
+# syntax=docker/dockerfile:1
 FROM python:3.12-slim-trixie AS base
-# DSA-6657-1: use Debian 13's security update, without unstable repositories.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
-    && dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
-    && rm -rf /var/lib/apt/lists/*
+# Debian 13 security updates DSA-6657-1, DSA-6661-1 and DSA-6682-1.
+# Upgrade existing binaries only, including the shared OpenSSL library and provider.
+RUN --mount=type=bind,source=infra/containers/check_maintenance_runtime_security.py,target=/tmp/check-runtime-security.py \
+    set -eu; \
+    packages="$(dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Status}\n')"; \
+    installed="$(printf '%s\n' "$packages" | awk '$3 == "installed" && ($2 == "openssl" || $2 == "shadow") {print $1}')"; \
+    test -n "$installed"; \
+    set -- $installed; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends --only-upgrade libzstd1 "$@"; \
+    python /tmp/check-runtime-security.py; \
+    rm -rf /var/lib/apt/lists/*
 
 FROM base AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
