@@ -9,7 +9,7 @@ from foodtech_business_api.combi_refresh_worker import process_pending_marker, p
 
 class CombiRefreshWorkerTests(unittest.TestCase):
     def setUp(self):
-        self.marker = {'pk': 'SCOPE#USER#customer-1#COMBI_MEAL#00000000-0000-4000-8000-000000000001',
+        self.marker = {'pk': 'SCOPE#USER#customer-1#COMBI_REFRESH#00000000-0000-4000-8000-000000000001',
                        'sk': 'MEAL_AGGREGATE#DIRTY'}
         self.auth = MagicMock()
         self.store = object()
@@ -26,7 +26,7 @@ class CombiRefreshWorkerTests(unittest.TestCase):
     def test_invalid_scope_never_reads_account(self):
         for marker in ({'pk': self.marker['pk'] + '#extra', 'sk': self.marker['sk']},
                        {'pk': self.marker['pk'], 'sk': 'META'},
-                       {'pk': 'SCOPE#USER#other#COMBI_MEAL#not-a-uuid', 'sk': self.marker['sk']}):
+                       {'pk': 'SCOPE#USER#other#COMBI_REFRESH#not-a-uuid', 'sk': self.marker['sk']}):
             with self.subTest(marker=marker), self.assertRaises(ValueError):
                 process_pending_marker(self.store, self.auth, marker)
         self.auth.get_item.assert_not_called()

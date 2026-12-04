@@ -487,6 +487,7 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
                                        dynamodb_resource=database, dynamodb_client=client)
         database.Table.return_value.name = core.COOKING_TABLE
         meal = f"SCOPE#USER#{SUBJECT}#COMBI_MEAL#{EXECUTION}"
+        refresh = f"SCOPE#USER#{SUBJECT}#COMBI_REFRESH#{EXECUTION}"
         store.attach_meal_source(meal, 1, {"sk": "META", "version": 2}, {"sk": "EVENT#02"},
                                  [{"sk": "RAW#0000"}], expected_epoch=4)
         transaction = client.transact_write_items.call_args.kwargs["TransactItems"]
@@ -496,18 +497,20 @@ class CustomerCoreSurfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("#epoch = :expected", user_check["ConditionExpression"])
         self.assertIn("attribute_not_exists(deletion_lock_request)", user_check["ConditionExpression"])
         self.assertEqual(user_check["ExpressionAttributeValues"][":expected"], {"N": "4"})
-        live_check, = [item["ConditionCheck"] for item in transaction[1:] if "ConditionCheck" in item]
+        live_check, legacy_check = [item["ConditionCheck"] for item in transaction[1:] if "ConditionCheck" in item]
+        self.assertEqual(legacy_check["Key"], {"pk": {"S": meal}, "sk": {"S": "MEAL_AGGREGATE#DIRTY"}})
+        self.assertEqual(legacy_check["ConditionExpression"], "attribute_not_exists(pk)")
         self.assertEqual(live_check["Key"], {"pk": {"S": f"{meal}#LIVE"}, "sk": {"S": "META"}})
         self.assertEqual(live_check["ConditionExpression"], "attribute_not_exists(pk)")
         self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in transaction if "Put" in item},
-                         {meal, f"{meal}#SOURCE"})
+                         {meal, f"{meal}#SOURCE", refresh})
         self.assertEqual(transaction[-1]["Update"]["Key"]["pk"], {"S": f"SCOPE#USER#{SUBJECT}#COMBI_MEALS"})
 
         store.advance_meal(meal, 2, {"sk": "META", "version": 3}, {"sk": f"JOB#RICE#{EXECUTION}"},
                            {"sk": "EVENT#03"}, expected_epoch=4)
         preparation = client.transact_write_items.call_args.kwargs["TransactItems"]
-        self.assertEqual([item["ConditionCheck"] for item in preparation if "ConditionCheck" in item], [user_check])
-        self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in preparation if "Put" in item}, {meal})
+        self.assertEqual([item["ConditionCheck"] for item in preparation if "ConditionCheck" in item], [user_check, legacy_check])
+        self.assertEqual({item["Put"]["Item"]["pk"]["S"] for item in preparation if "Put" in item}, {meal, refresh})
         self.assertEqual(preparation[-1]["Update"]["Key"], transaction[-1]["Update"]["Key"])
 
     async def test_core_cooking_uses_only_opted_in_owned_storage(self):

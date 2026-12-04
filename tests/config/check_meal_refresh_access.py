@@ -44,19 +44,22 @@ def check(template, account):
         assert trust['Condition'] == expected
     arn = f'arn:aws:dynamodb:ap-southeast-2:{account}:table/foodtech-'
     auth, cooking = arn + 'auth-sessions-dev', arn + 'cooking-jobs-dev'
-    meals, results = 'SCOPE#USER#*#COMBI_MEAL#*', 'SCOPE#USER#*#MEAL_AGGREGATE#*'
+    uuid = '????????-????-????-????-????????????'
+    meals = f'SCOPE#USER#*#COMBI_MEAL#{uuid}'
+    derived = f'SCOPE#USER#*#COMBI_REFRESH#{uuid}'
+    results = 'SCOPE#USER#*#MEAL_AGGREGATE#' + '?' * 64
     task = by_role[role_ids['task']]
     statements = task['Properties']['PolicyDocument']['Statement']
     assert len(statements) == 8
     expected = [
         ({'dynamodb:DescribeTable'}, {auth, cooking}, None, False),
         ({'dynamodb:GetItem', 'dynamodb:ConditionCheckItem'}, {auth}, ['USER#*'], False),
-        ({'dynamodb:GetItem', 'dynamodb:ConditionCheckItem'}, {cooking}, [meals, results], False),
-        ({'dynamodb:Query'}, {cooking}, [meals], False),
+        ({'dynamodb:GetItem', 'dynamodb:ConditionCheckItem'}, {cooking}, [meals, derived, results], False),
+        ({'dynamodb:Query'}, {cooking}, [meals, derived], False),
         ({'dynamodb:Query'}, {cooking + '/index/MealAggregatePending'},
          [f'PENDING#{n:02x}' for n in range(16)], False),
-        ({'dynamodb:PutItem'}, {cooking}, [meals, results, 'SCOPE#USER#*#MEAL_AGGREGATE_GROUPS'], True),
-        ({'dynamodb:UpdateItem', 'dynamodb:DeleteItem'}, {cooking}, [meals], True),
+        ({'dynamodb:PutItem'}, {cooking}, [derived, results, 'SCOPE#USER#*#MEAL_AGGREGATE_GROUPS'], True),
+        ({'dynamodb:UpdateItem', 'dynamodb:DeleteItem'}, {cooking}, [derived], True),
         ({'sts:GetCallerIdentity'}, {'*'}, None, False),
     ]
     for statement, (actions, targets, keys, transaction) in zip(statements, expected, strict=True):
@@ -68,6 +71,9 @@ def check(template, account):
                               'Null': {'dynamodb:LeadingKeys': 'false'}})
         if transaction:
             condition['StringEquals']['dynamodb:EnclosingOperation'] = 'TransactWriteItems'
+            condition['ForAllValues:StringNotLike'] = {
+                'dynamodb:LeadingKeys': ['SCOPE#USER#*#COMBI_MEAL#*', 'SCOPE#USER#*#COMBI_MEALS*']}
+            assert not any(key == meals for key in keys)
         assert statement['Condition'] == condition
     baseline = Path(__file__).resolve().parents[2] / 'infra/cdk/bin/meal-refresh-baseline.json'
     assert task['Metadata']['GeneratedBaselineSha256'] == hashlib.sha256(baseline.read_bytes()).hexdigest()

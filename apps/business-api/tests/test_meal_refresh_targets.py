@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
+from foodtech_business_api.combi_refresh_keys import meal_partition, refresh_partition
 from foodtech_business_api import meal_refresh_runtime as runtime
 from foodtech_business_api.combi_refresh_worker import parse_refresh_targets, refresh_targets
 from foodtech_business_api.cooking_store import MemoryCookingStore, meal_aggregate_shard
@@ -79,7 +80,7 @@ class MealRefreshTargetTests(unittest.TestCase):
         args = store.table.query.call_args.kwargs
         condition = args['KeyConditionExpression'].get_expression()['values']
         self.assertEqual([x.get_expression()['values'][0].name for x in condition], ['aggregate_refresh_shard', 'pk'])
-        self.assertEqual([x.get_expression()['values'][1] for x in condition], [meal_aggregate_shard(PK), PK])
+        self.assertEqual([x.get_expression()['values'][1] for x in condition], [meal_aggregate_shard(PK), refresh_partition(PK)])
         process.assert_called_once()
         self.assertEqual(process.call_args.args[2], TARGETS[0])
 
@@ -99,7 +100,7 @@ class MealRefreshTargetTests(unittest.TestCase):
                 process.assert_not_called()
 
     def test_stale_index_or_completed_target_uses_the_existing_account_and_marker_checks(self):
-        for rows in ([], [{'pk': PK, 'sk': 'MEAL_AGGREGATE#DIRTY', 'aggregate_refresh_shard': meal_aggregate_shard(PK)}]):
+        for rows in ([], [{'pk': refresh_partition(PK), 'sk': 'MEAL_AGGREGATE#DIRTY', 'aggregate_refresh_shard': meal_aggregate_shard(PK)}]):
             store, _ = self.store()
             store.table.query.return_value = {'Items': rows}
             store.read_meal_aggregate_dirty.return_value = None
@@ -129,7 +130,7 @@ class MealRefreshTargetTests(unittest.TestCase):
             def query(self, **kwargs):
                 conditions = kwargs['KeyConditionExpression'].get_expression()['values']
                 pk = conditions[1].get_expression()['values'][1]
-                dirty = store.read_meal_aggregate_dirty(pk)
+                dirty = store.read_meal_aggregate_dirty(meal_partition(pk))
                 return {'Items': [{**dirty, 'pk': pk}] if dirty else []}
         store.table = Index()
         pks, groups = [], []
@@ -150,7 +151,7 @@ class MealRefreshTargetTests(unittest.TestCase):
         # A meal refresh also writes its dependent aggregate and group listing.
         # Other meals, customers and unrelated groups must remain byte-for-byte.
         def selected(key):
-            return key[0] in {PK, f'SCOPE#USER#{SUBJECT}#MEAL_AGGREGATE#{groups[0]}'} or \
+            return key[0] in {refresh_partition(PK), f'SCOPE#USER#{SUBJECT}#MEAL_AGGREGATE#{groups[0]}'} or \
                 (key[0] == f'SCOPE#USER#{SUBJECT}#MEAL_AGGREGATE_GROUPS' and groups[0] in key[1])
         before = {k: copy.deepcopy(v) for k, v in store.items.items() if not selected(k)}
         self.assertEqual(refresh_targets(store, auth, TARGETS), {'processed': 1, 'partial': 0, 'failed': 0, 'pages': 1})

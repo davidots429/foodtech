@@ -411,10 +411,14 @@ DISABLE_IAM_POLICY_AUTOPILOT_TELEMETRY=true uvx iam-policy-autopilot@latest gene
 
 Run that command from the repository root. The task reads/checks only `USER#`
 authentication records. Cooking writes require `TransactWriteItems` and selected
-meal/aggregate partitions; there is no auth mutation, credential access or
-unrelated cooking-job write. IAM partition-key conditions do not enforce a
-specific sort key inside an allowed meal partition. DIRTY-only cursor mutations
-and version/epoch checks remain runtime responsibilities.
+refresh/aggregate partitions; the role may read/check the canonical Combi
+meal partition but cannot write it. There is no auth mutation, credential access
+or unrelated cooking-job write. IAM partition-key conditions do not enforce a
+specific sort key inside the derived refresh partition. DIRTY-only cursor
+mutations and version/epoch checks remain runtime responsibilities. Apply
+the runtime and IAM policy only after all writers are stopped, the legacy
+marker/dependency migration is reconciled, and the GSI has caught up. Offline
+migration is not an operation granted to the refresh role.
 
 The execution role can pull only the existing maintenance repository and write
 its own log streams. Invocation is limited to one fixed rule and supplied cluster, the

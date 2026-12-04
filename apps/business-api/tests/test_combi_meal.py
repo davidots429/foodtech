@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 import httpx
 
+from foodtech_business_api.combi_refresh_keys import refresh_partition
 from foodtech_business_api import cooking, combi_meal, combi_quality_aggregate
 from foodtech_business_api.auth_store import Session
 from foodtech_business_api.cooking_store import MemoryCookingStore
@@ -277,10 +278,10 @@ class CombiMealTests(unittest.IsolatedAsyncioTestCase):
         dependency_path = f"{path}/meals/{meta['meal_batch_id']}/groups"
         dependencies = await self.client.get(dependency_path)
         self.assertEqual(dependencies.json()['items'][0]['group_id'], result['group_id'])
-        del self.store.items[(pk, 'MEAL_AGGREGATE#DEP#' + result['group_id'])]
+        del self.store.items[(refresh_partition(pk), 'MEAL_AGGREGATE#DEP#' + result['group_id'])]
         retry = await self.client.post(path, headers=headers, json=body)
         self.assertEqual(retry.json()['result_id'], result['result_id'])
-        self.assertIn((pk, 'MEAL_AGGREGATE#DEP#' + result['group_id']), self.store.items)
+        self.assertIn((refresh_partition(pk), 'MEAL_AGGREGATE#DEP#' + result['group_id']), self.store.items)
         excluded = await self.client.post(path, headers=headers, json={**body, 'load_band': 'REFERENCE'})
         self.assertEqual(excluded.status_code, 201, excluded.text)
         self.assertEqual(excluded.json()['sample_count'], 0)
@@ -327,15 +328,15 @@ class CombiMealTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(refreshed.json()['result_id'], result['result_id'])
         self.assertEqual((await self.client.post(link + '/recalculate', headers=headers)).json()['result_id'],
                          refreshed.json()['result_id'])
-        marker_key = (pk, 'MEAL_AGGREGATE#DIRTY')
-        self.store.items[marker_key] = {'pk': pk, 'sk': marker_key[1], 'version': 2, 'state': 'PENDING'}
+        marker_key = (refresh_partition(pk), 'MEAL_AGGREGATE#DIRTY')
+        self.store.items[marker_key] = {'pk': marker_key[0], 'sk': marker_key[1], 'version': 2, 'state': 'PENDING'}
         refresh_path = f"{path}/meals/{meta['meal_batch_id']}/refresh-pending"
         processed = await self.client.post(refresh_path, headers=headers)
         self.assertEqual(processed.status_code, 200, processed.text)
         self.assertEqual(processed.json(), {'status': 'REFRESHED', 'refreshed_group_count': 3, 'meal_version': 2})
         self.assertNotIn(marker_key, self.store.items)
         self.assertEqual((await self.client.post(refresh_path, headers=headers)).json()['status'], 'NO_PENDING')
-        self.store.items[marker_key] = {'pk': pk, 'sk': marker_key[1], 'version': 2, 'state': 'PENDING'}
+        self.store.items[marker_key] = {'pk': marker_key[0], 'sk': marker_key[1], 'version': 2, 'state': 'PENDING'}
         acknowledge = self.store.acknowledge_meal_aggregate_dirty
         def change_before_ack(*args):
             self.store.items[(pk, 'META')]['version'] = 3

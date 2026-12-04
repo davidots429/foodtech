@@ -12,7 +12,7 @@ from botocore.validate import validate_parameters
 from foodtech_business_api.cooking_store import MemoryCookingStore, DynamoCookingStore, Conflict
 
 
-def records(meal='meal'):
+def records(meal='00000000-0000-4000-8000-000000000001'):
     return [{'sk': 'META', 'meal_batch_id': meal, 'version': 1}, {'sk': 'JOB#rice', 'status': 'PENDING'}]
 
 
@@ -23,20 +23,20 @@ class Cancelled(Exception):
 
 class CombiHistoryRevisionTests(unittest.TestCase):
     def test_create_advance_and_source_attachment_share_one_owner_revision(self):
-        store = MemoryCookingStore(); pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
+        store = MemoryCookingStore(); pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
         self.assertIsNone(store.meal_history_revision('owner'))
         store.create_meal(pk, records())
         self.assertEqual(store.meal_history_revision('owner'), 1)
         with self.assertRaises(Conflict): store.create_meal(pk, records())
         self.assertEqual(store.meal_history_revision('owner'), 1)
-        store.advance_meal(pk, 1, {'sk': 'META', 'version': 2, 'meal_batch_id': 'meal'},
+        store.advance_meal(pk, 1, {'sk': 'META', 'version': 2, 'meal_batch_id': '00000000-0000-4000-8000-000000000001'},
                            {'sk': 'JOB#rice', 'status': 'RUNNING'}, {'sk': 'EVENT#2'})
         self.assertEqual(store.meal_history_revision('owner'), 2)
         before = deepcopy(store.items)
         with self.assertRaises(Conflict):
             store.advance_meal(pk, 1, {'sk': 'META', 'version': 2}, {'sk': 'JOB#rice'}, {'sk': 'EVENT#3'})
         self.assertEqual(store.items, before)
-        store.attach_meal_source(pk, 2, {'sk': 'META', 'version': 3, 'meal_batch_id': 'meal'},
+        store.attach_meal_source(pk, 2, {'sk': 'META', 'version': 3, 'meal_batch_id': '00000000-0000-4000-8000-000000000001'},
             {'sk': 'EVENT#3'}, [{'sk': 'RAW#0000', 'records': ['raw']}])
         self.assertEqual(store.meal_history_revision('owner'), 3)
         self.assertIsNone(store.history_revision('owner'))
@@ -55,7 +55,7 @@ class CombiHistoryRevisionTests(unittest.TestCase):
         self.assertEqual(listed, {'items': [{'meal_batch_id': 'legacy'}], 'next_cursor': None})
 
     def test_counter_failure_never_partially_mutates_memory_state(self):
-        store = MemoryCookingStore(); pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
+        store = MemoryCookingStore(); pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
         store.create_meal(pk, records())
         legacy = 'SCOPE#USER#owner#COMBI_MEAL#legacy'
         store.items[(legacy, 'META')] = records('legacy')[0]
@@ -76,10 +76,10 @@ class CombiHistoryRevisionTests(unittest.TestCase):
 
     def test_a_different_meal_by_the_same_owner_invalidates_the_history_revision(self):
         store = MemoryCookingStore()
-        first, second = 'SCOPE#USER#owner#COMBI_MEAL#one', 'SCOPE#USER#owner#COMBI_MEAL#two'
-        store.create_meal(first, records('one'))
+        first, second = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000002', 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000003'
+        store.create_meal(first, records('00000000-0000-4000-8000-000000000002'))
         observed = store.meal_history_revision('owner')
-        store.create_meal(second, records('two'))
+        store.create_meal(second, records('00000000-0000-4000-8000-000000000003'))
         self.assertNotEqual(store.meal_history_revision('owner'), observed)
         observed = store.meal_history_revision('owner')
         store.advance_meal(second, 1, {'sk': 'META', 'version': 2}, {'sk': 'JOB#rice'}, {'sk': 'EVENT#2'})
@@ -94,12 +94,12 @@ class CombiHistoryRevisionTests(unittest.TestCase):
         return store
 
     def test_all_dynamo_mutations_include_counter_in_the_same_valid_transaction(self):
-        store = self.dynamo(); pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
+        store = self.dynamo(); pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
         store.create_meal(pk, records(), 2)
         store.advance_meal(pk, 1, {'sk': 'META', 'version': 2}, {'sk': 'JOB#rice'}, {'sk': 'EVENT#2'}, 2)
         store.attach_meal_source(pk, 1, {'sk': 'META', 'version': 2}, {'sk': 'EVENT#2'},
                                  [{'sk': 'RAW#0000', 'records': ['raw']}], None, 2)
-        store.ensure_meal_listed('owner', 'meal')
+        store.ensure_meal_listed('owner', '00000000-0000-4000-8000-000000000001')
         shape = get_session().get_service_model('dynamodb').operation_model('TransactWriteItems').input_shape
         self.assertEqual(store.client.transact_write_items.call_count, 4)
         for call in store.client.transact_write_items.call_args_list:
@@ -139,7 +139,7 @@ class CombiHistoryRevisionTests(unittest.TestCase):
         with self.assertRaises(ValueError): store.meal_history_revision('owner#foreign')
 
     def test_shared_counter_transaction_contention_retries_but_failed_conditions_do_not(self):
-        store = self.dynamo(); pk = 'SCOPE#USER#owner#COMBI_MEAL#meal'
+        store = self.dynamo(); pk = 'SCOPE#USER#owner#COMBI_MEAL#00000000-0000-4000-8000-000000000001'
         store.client.transact_write_items.side_effect = [Cancelled(['TransactionConflict', 'None', 'None', 'None', 'None']), None]
         with patch('foodtech_business_api.cooking_store.time.sleep') as sleep:
             store.create_meal(pk, records())

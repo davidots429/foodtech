@@ -12,13 +12,21 @@ class MealDeletionCoordinator:
     def __init__(self, *, meals, worker, residual, metadata, final_residual, sources):
         if worker.inventory is not meals or metadata.inventory is not meals or metadata.residual is not residual or \
                 sources.inventory is not meals or getattr(residual, 'DOMAIN', None) != 'MEAL_RESIDUAL' or \
-                getattr(final_residual, 'DOMAIN', None) != 'MEAL_FINAL_RESIDUAL' or \
+                getattr(final_residual, 'DOMAIN', None) != 'MEAL_FINAL_RESIDUAL_V2' or \
                 any(check.source_table is not meals.source_table or check.progress_store is not meals.progress_store or
                     check.cipher is not meals.cipher for check in (residual, final_residual)):
             raise ValueError('meal deletion dependencies do not match')
         self.meals, self.worker, self.residual = meals, worker, residual
         self.metadata, self.final_residual, self.sources = metadata, final_residual, sources
         self.store, self.cipher = meals.progress_store, meals.cipher
+
+    def _final_page(self, *, subject, request_id, limit):
+        result = self.final_residual.observe_page(subject=subject, request_id=request_id, limit=limit)
+        if result.get('residual_found') and self.final_residual.repair_one(
+                subject=subject, request_id=request_id, limit=limit) == {'removed': True}:
+            # A deletion is progress, not a clean observation or a receipt.
+            return {'scan_complete': False, 'residual_found': False}
+        return result
 
     def step(self, *, subject, request_id, limit=20):
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -53,6 +61,15 @@ class MealDeletionCoordinator:
                 return {'phase': 'LISTINGS'}
             if listing != {'state': 'VERIFYING', 'removed': False}:
                 raise ValueError('invalid resumed meal listing cleanup result')
+        if phase in {'SOURCES', 'VERIFYING'}:
+            # Older coordinator checkpoints could reach these phases after a
+            # scan of only the legacy namespace. Keep the existing source cursor
+            # but require the upgraded final scan before proceeding.
+            scan = self._final_page(subject=subject, request_id=request_id, limit=limit)
+            if scan.get('residual_found'):
+                return {'phase': 'FINAL', 'residual_found': True}
+            if scan.get('scan_complete') is not True:
+                return {'phase': 'FINAL'}
         if phase == 'VERIFYING':
             return {'phase': 'VERIFYING'}
         if phase == 'CAPTURE':
@@ -69,8 +86,8 @@ class MealDeletionCoordinator:
             if state['index'] == state['total']:
                 state['phase'] = 'RESIDUAL'
         elif phase in {'RESIDUAL', 'FINAL'}:
-            check = self.residual if phase == 'RESIDUAL' else self.final_residual
-            result = check.observe_page(subject=subject, request_id=request_id, limit=limit)
+            observe = self.residual.observe_page if phase == 'RESIDUAL' else self._final_page
+            result = observe(subject=subject, request_id=request_id, limit=limit)
             if result['residual_found']:
                 return {'phase': phase, 'residual_found': True}
             if result['scan_complete']:

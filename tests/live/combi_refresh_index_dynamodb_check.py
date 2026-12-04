@@ -6,6 +6,7 @@ from uuid import uuid4
 import boto3
 from foodtech_business_api.cooking import SCORE_ITEMS
 from foodtech_business_api.cooking_store import DynamoCookingStore, meal_aggregate_shard
+from foodtech_business_api.combi_refresh_keys import refresh_partition
 from foodtech_business_api.combi_refresh_worker import process_pending_page
 from foodtech_business_api.combi_quality_aggregate import MealAggregateRequest, create_meal_aggregate_for_subject
 from boto3.dynamodb.conditions import Key
@@ -26,7 +27,7 @@ meta = {'sk': 'META', 'version': 1, 'meal_batch_id': meal_id,
         'rice_cooking_job_id': 'rice', 'mode_transition_id': 'transition',
         'mackerel_cooking_job_id': 'fish', 'equipment_size': 'MEDIUM_FIXED_RACK_10',
         'mackerel_recipe_version': 'synthetic'}
-extra_partitions = []
+extra_partitions = [refresh_partition(pk), f'SCOPE#USER#{subject}#COMBI_MEALS']
 auth_created = False
 meal_created = False
 try:
@@ -50,7 +51,7 @@ try:
     original = asyncio.run(create_meal_aggregate_for_subject(store, subject, 0, request))
     assert original['sample_count'] == 1 and original['mean_quality_score_percent'] == '80.00'
     group_pk = f"SCOPE#USER#{subject}#MEAL_AGGREGATE#{original['group_id']}"
-    extra_partitions = [group_pk, f'SCOPE#USER#{subject}#MEAL_AGGREGATE_GROUPS']
+    extra_partitions.extend([group_pk, f'SCOPE#USER#{subject}#MEAL_AGGREGATE_GROUPS'])
     store.advance_meal(pk, 1, {**meta, 'version': 2}, {'sk': 'JOB#RICE#rice', 'status': 'DONE'}, {'sk': 'EVENT#2'})
     shard = int(meal_aggregate_shard(pk).split('#')[1], 16)
     for _ in range(30):

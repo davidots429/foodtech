@@ -36,14 +36,15 @@ const mealKey = `${customer}#COMBI_MEAL#${uuid}`;
 const mealSourceKey = `${mealKey}#SOURCE`;
 const mealLiveKey = `${mealKey}#LIVE`;
 const mealListingKey = `${customer}#COMBI_MEALS`;
+const mealRefreshKey = `${customer}#COMBI_REFRESH#${uuid}`;
 export const customerCoreCombiFilePermissions = [
   { actions: ["dynamodb:GetItem"], keys: [mealKey, mealSourceKey, mealLiveKey], operation: "read" as const },
   { actions: ["dynamodb:Query"], keys: [mealKey, mealLiveKey], operation: "read" as const },
   { actions: ["dynamodb:Query"], keys: [mealListingKey], operation: "list-meal-refs" as const },
-  { actions: ["dynamodb:PutItem"], keys: [mealKey, mealSourceKey, mealListingKey], operation: "mutation" as const },
+  { actions: ["dynamodb:PutItem"], keys: [mealKey, mealSourceKey, mealListingKey, mealRefreshKey], operation: "mutation" as const },
   { actions: ["dynamodb:UpdateItem"], keys: [mealListingKey], operation: "mutation" as const },
-  // A file must match any previously recorded live stream. Only the import checks its final state.
-  { actions: ["dynamodb:ConditionCheckItem"], keys: [mealLiveKey], operation: "condition-check" as const },
+  // Match the recorded live stream on import and block writes over legacy refresh markers.
+  { actions: ["dynamodb:ConditionCheckItem"], keys: [mealKey, mealLiveKey], operation: "condition-check" as const },
 ];
 
 // Keep exact key widths in the identity role. VPC endpoint wildcards need six
@@ -57,6 +58,7 @@ const endpointKeys = new Map<string, string[]>([
   [mealSourceKey, [`${endpointCustomer}#COMBI_MEAL#*#SOURCE`]],
   [mealLiveKey, [`${endpointCustomer}#COMBI_MEAL#*#LIVE`]],
   [mealListingKey, [`${endpointCustomer}#COMBI_MEALS`]],
+  [mealRefreshKey, [`${endpointCustomer}#COMBI_REFRESH#*`]],
   [customerCoreTierKey, ["TENANT#*"]],
 ]);
 export function customerCoreEndpointKeys(keys: string[]): string[] {
