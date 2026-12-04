@@ -29,6 +29,7 @@ import { DeletionAuditResumeTaskStack } from "./deletion-audit-resume-task.js";
 import { S3RecoveryRuntimeStack } from "./s3-recovery-runtime.js";
 import { S3RecoveryAccessStack } from "./s3-recovery-access.js";
 import { S3RecoveryVerificationStack } from "./s3-recovery-verification.js";
+import { SyntheticRestoreFixtureStack } from "./s3-recovery-synthetic-fixture.js";
 import { BillingLedgerStorageStack } from "./billing-ledger-storage.js";
 import { DeletionAuditDispatchStorageStack } from "./deletion-audit-dispatch-storage.js";
 import { SourceGrantDeletionAccessStack } from "./source-grant-deletion-access.js";
@@ -364,6 +365,10 @@ if (app.node.tryGetContext("provisionS3RecoveryRuntime") === "true") {
   const runtime = new S3RecoveryRuntimeStack(app, `FoodtechS3RecoveryRuntime-${stage}`, { env }, stage);
   Tags.of(runtime).add("Project", "foodtech");
   Tags.of(runtime).add("Environment", stage);
+}
+
+if (app.node.tryGetContext("provisionSyntheticRestoreFixture") === "true") {
+  new SyntheticRestoreFixtureStack(app, `FoodtechSyntheticRestoreFixture-${stage}`, { env }, stage);
 }
 
 if (app.node.tryGetContext("provisionS3RecoveryVerification") === "true") {

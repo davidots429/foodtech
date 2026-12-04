@@ -13,6 +13,7 @@ from botocore.config import Config
 
 from .s3_recovery_journal import S3RecoveryJournal, s3_recovery_plan_digest
 from .s3_restore_verification import plan_s3_recovery
+from .synthetic_restore_fixture import is_fixture_replay
 from .withdrawal_identity_worker import deadline
 
 _REGION = "ap-southeast-2"
@@ -34,6 +35,7 @@ def configured_replay():
                                   for name in (source, restored))
             or len(prefix) > 900 or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)+", prefix)):
         raise ValueError("reviewed isolated bucket scope required")
+    synthetic = is_fixture_replay(source, restored, prefix)
     attempt, point, digest = config("ATTEMPT_ID"), config("RESTORE_AT"), config("PLAN_DIGEST")
     if (str(UUID(attempt)) != attempt or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", point)
             or not re.fullmatch(r"[a-f0-9]{64}", digest)):
@@ -52,7 +54,7 @@ def configured_replay():
     def client(service, attempts=2):
         cfg = Config(retries={"mode": "standard", "total_max_attempts": attempts}, connect_timeout=5,
                      read_timeout=15, proxies={}, ignore_configured_endpoint_urls=True,
-                     account_id_endpoint_mode="disabled")
+                     account_id_endpoint_mode="disabled", response_checksum_validation="when_required")
         return session.client(service, config=cfg, endpoint_url=f"https://{service}.{_REGION}.amazonaws.com")
 
     caller = client("sts").get_caller_identity()
@@ -62,7 +64,7 @@ def configured_replay():
 
     s3 = client("s3", attempts=1)
     plan = plan_s3_recovery(s3, source_bucket=source, restored_bucket=restored,
-                            expected_owner=role[1], prefix=prefix, restore_at=restore_at)
+                            expected_owner=role[1], prefix=prefix, restore_at=restore_at, max_history=10 if synthetic else None)
     if s3_recovery_plan_digest(plan, restored_key) != digest:
         raise ValueError("S3 recovery plan differs from the reviewed digest")
     journal = S3RecoveryJournal(client=client("dynamodb"),

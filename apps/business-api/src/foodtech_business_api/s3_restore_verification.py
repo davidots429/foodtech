@@ -227,7 +227,8 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
                              prefix: str, restore_at: datetime,
                              versions: tuple[S3RecoveryVersionMapping, ...],
                              plan: S3RecoveryPlan | None = None, max_history: int | None = None,
-                             max_object_bytes: int | None = None) -> S3RestoreInventory:
+                             max_object_bytes: int | None = None,
+                             expected_source_digests: dict[tuple[str, str], bytes] | None = None) -> S3RestoreInventory:
     """Match retained versions and object bytes at the cutoff to the destination."""
     _validate_scope(source_bucket, restored_bucket, expected_owner, prefix)
     if not aware_timestamp(restore_at) or not isinstance(versions, tuple):
@@ -266,6 +267,11 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
     if mapping.keys() != selected.keys():
         raise S3RestoreVerificationError("S3 recovery mapping differs from source versions at recovery point")
 
+    if expected_source_digests is not None and expected_source_digests.keys() != {
+        identifier for identifier, (marker, _) in selected.items() if not marker
+    }:
+        raise S3RestoreVerificationError("synthetic S3 source versions differ from the fixture")
+
     expected = tuple(RestoredS3Version(key, mapping[key, source_version], marker, latest)
                      for (key, source_version), (marker, latest) in selected.items())
     inventory = verify_s3_restored_versions(client, source_bucket=source_bucket, restored_bucket=restored_bucket,
@@ -274,6 +280,8 @@ def verify_s3_recovery_point(client, *, source_bucket: str, restored_bucket: str
         if marker:
             continue
         source_digest = _version_digest(client, source_bucket, expected_owner, key, source_version, remaining)
+        if expected_source_digests is not None and source_digest != expected_source_digests[key, source_version]:
+            raise S3RestoreVerificationError("synthetic S3 source bytes differ from the fixture")
         restored_digest = _version_digest(client, restored_bucket, expected_owner, key, mapping[key, source_version], remaining)
         if source_digest != restored_digest:
             raise S3RestoreVerificationError("restored S3 object bytes differ from the original version")

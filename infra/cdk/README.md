@@ -106,6 +106,14 @@ manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`�
 
 실행자는 사설 subnet과 지정 보안 그룹, 공인 IP 없음, 명령·환경·역할 재정의 없음으로 정확한 Task revision만 사용한다. 환경 변수의 해시는 전송 손상 검사이며 역할 정책을 대신하지 않는다. KMS 키 정책과 조합 권한, 기존 복제망 부재, 실제 정리·시간·예산은 실행 검토에서 확인한다. 적용·실행을 포함하지 않는 소스 검증은 `bash tests/config/check_s3_recovery_verification.sh`로 재현한다.
 
+### 합성 전용 공통 복원 훈련
+
+`provisionSyntheticRestoreFixture=true`와 하나의 `s3RecoveryVerificationSetId`를 사용하면 기존 개인정보 표와 다른 합성 원천 3개 및 버전 관리 S3 원천 정의가 준비된다. 자동 데이터 생성·PITR 복원·네트워크 적용은 없다. 기본은 쓰기 차단이며, 필요한 창에만 `s3RecoverySyntheticSeedWrites=true`와 검토된 같은 계정의 정확한 `s3RecoverySyntheticSeederRoleArn`을 지정한다. 이 템플릿은 해당 역할에 IAM 권한을 부여하지 않는다. 초기화에는 공개 상수만 사용한다. `fixture_put_request`가 산출하는 BEFORE·AFTER 조건부 요청을 각 표에 한 번만 쓰고, 승인된 공통 UTC 복원점 전후와 실제 영수증을 확인한다. 쓰기 창을 닫은 뒤 전체 행을 대조한다. 합성 S3 원천에는 정확한 시험 키와 SSE-KMS 헤더를 사용한다.
+
+같은 시험 ID의 합성 S3 버킷 쌍과 `trial/restore-v1/`을 지정하고 `s3RecoveryVerificationSynthetic=true`로 Task와 endpoint를 만들면 같은 시험의 복원 표 메타데이터와 합성 표 6개 내용만 점검할 수 있다. 각 원천에는 BEFORE·AFTER, 각 복원본에는 BEFORE만 있어야 한다. S3 복제 작업자는 저널을 예약하거나 복원 버킷에 쓰기 전에 정해진 버전 구조와 공개 시험 바이트를 비교한다. 독립 검증기는 이를 재대조한다. 혼합 경로나 업무 이름과 섞인 입력을 거부하고 `SYNTHETIC_STORE_PROVENANCE_VERIFIED`만 출력한다. 일반 복원 검증 모드에는 합성 표 Scan 권한이 없다.
+
+실제 훈련 전 승인된 별도 PITR 운영 주체, 각 표의 공통 복원 가능 시각, 만들 대상 이름과 AWS 복원 메타데이터, 늦어지는 복원 표의 격리·정리, 버킷의 실제 소유 버전만 지우는 승인된 정리 정책 및 보관 비용을 검토한다. 합성 원천 버킷과 보호 정책은 Retain이므로 스택 삭제만으로 정리되지 않는다. PITR이 켜진 채 합성 표를 삭제하면 AWS가 시스템 백업을 따로 보존하므로 정리 경계에 포함한다. 실제 고객 저장소의 재적용이나 환경 개방 증거가 아니다.
+
 수집 격리 버킷은 `FoodtechMinimalDataFlow-dev`에 S3 관리형 암호화·공개 차단·TLS 강제·RETAIN으로 정의하고 `IngestionDlqBucketName`으로 출력한다. 이 정의는 아직 배포되지 않았다.
 
 수집 어댑터 Task 역할은 데이터 흐름 테이블의 조회·기록, `STREAM#` 파티션의 순서 복구 항목 삭제, Ordered FIFO 전송과 격리 버킷 `ingestion/` 객체 저장 권한을 갖도록 정의한다. CDK 합성과 합성 정책의 허용·거부 시뮬레이션만 확인했으며 아직 배포되지 않았다. 실제 ECS 실행 및 조직 정책 검증도 남았다.

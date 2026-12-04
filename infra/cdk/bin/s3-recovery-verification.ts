@@ -56,6 +56,8 @@ export class S3RecoveryVerificationStack extends Stack {
         conditions: { StringEquals: { ...regionCondition, "kms:ViaService": `s3.${region}.amazonaws.com` },
           StringLike: { "kms:EncryptionContext:aws:s3:arn": [buckets[index], objects[index]] } } });
     }
+    if (scope.fixtureScans.length) statements.push({ sid: "ScanOnlyDedicatedSyntheticTables",
+      actions: ["dynamodb:Scan"], resources: scope.fixtureScans, conditions: { StringEquals: regionCondition } });
     // A resource policy granting a role session directly cannot override this explicit mutation deny.
     statements.push({ sid: "DenyEverythingExceptVerificationOperations", effect: iam.Effect.DENY,
       notActions: [...new Set(statements.flatMap(statement => statement.actions ?? []))], resources: ["*"] });

@@ -8,10 +8,12 @@ from .s3_restore_verification import (
     S3RecoveryVersionMapping,
     S3RestoreInventory,
     S3RestoreVerificationError,
+    _version_digest,
     plan_s3_recovery,
     verify_s3_recovery_point,
     verify_s3_restored_versions,
 )
+from .synthetic_restore_fixture import fixture_s3_digests, is_fixture_replay
 
 _COPY_OBJECT_MAX_BYTES = 5 * 1024**3
 
@@ -41,7 +43,15 @@ def replay_s3_recovery(client, *, plan: S3RecoveryPlan, restored_kms_key: str,
         "expected_owner": plan.expected_owner, "prefix": plan.prefix,
     }
     restore_scope = {**scope, "restore_at": plan.restore_at}
-    if plan_s3_recovery(client, **restore_scope) != plan:
+    synthetic = is_fixture_replay(plan.source_bucket, plan.restored_bucket, plan.prefix)
+    if synthetic:
+        budget = [1024]
+        # Validate the approved immutable source versions before claiming the journal or writing a destination.
+        for (key, version), expected in fixture_s3_digests(plan).items():
+            actual = _version_digest(client, plan.source_bucket, plan.expected_owner, key, version, budget)
+            if actual != expected:
+                raise S3RestoreVerificationError("synthetic replay source bytes differ from the fixture")
+    if plan_s3_recovery(client, **restore_scope, max_history=10 if synthetic else None) != plan:
         raise S3RestoreVerificationError("S3 recovery plan no longer matches source history")
     claim_destination(plan)
     verify_s3_restored_versions(client, **scope, expected=())
@@ -77,4 +87,7 @@ def replay_s3_recovery(client, *, plan: S3RecoveryPlan, restored_kms_key: str,
         record_mapping(mapping)
         mappings.append(mapping)
 
-    return verify_s3_recovery_point(client, **restore_scope, versions=tuple(mappings), plan=plan)
+    return verify_s3_recovery_point(client, **restore_scope, versions=tuple(mappings), plan=plan,
+                                   max_history=10 if synthetic else None,
+                                   max_object_bytes=1024 if synthetic else None,
+                                   expected_source_digests=fixture_s3_digests(plan) if synthetic else None)
