@@ -7,6 +7,7 @@ REGION = "ap-southeast-2"
 PURPOSES = ("billing_ledger", "identity_vault", "link_capsule")
 PREFIX = "trial/restore-v1/"
 BUCKET_PREFIX = "foodtech-rf-"
+AFTER_S3_CONTENT = b"synthetic-after-cutoff"
 
 
 def fixture_tables(account, run):
@@ -68,7 +69,7 @@ def fixture_s3_seed_requests(account, run, key_arn, phase):
     writes = {
         "BEFORE": (("replaced.txt", b"synthetic-replaced-v1"), ("replaced.txt", b"synthetic-replaced-v2"),
                    ("deleted.txt", b"synthetic-deleted-v1"), ("deleted.txt", None)),
-        "AFTER": (("replaced.txt", b"synthetic-after-cutoff"),),
+        "AFTER": (("replaced.txt", AFTER_S3_CONTENT),),
     }
     if phase not in writes:
         raise ValueError("unknown synthetic restore marker")

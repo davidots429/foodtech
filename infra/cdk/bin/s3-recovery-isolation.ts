@@ -5,7 +5,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import { Construct } from "constructs";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
 import { lockSyntheticVersionPurge, syntheticCleanupScope } from "./s3-recovery-synthetic-cleanup.js";
-import { verificationRoleName } from "./s3-recovery-verification-scope.js";
+import { syntheticVerificationMetadataReader, verificationRoleName } from "./s3-recovery-verification-scope.js";
 
 /** Isolated replay destination. Application access is never enabled here. */
 export class S3RecoveryIsolationStack extends Stack {
@@ -60,16 +60,18 @@ export class S3RecoveryIsolationStack extends Stack {
       lockSyntheticVersionPurge(bucket, cleanup, restored);
     } else if (verify === "true") {
       const verifier = `arn:aws:iam::${this.account}:role/${verificationRoleName}`;
+      const receipt = syntheticVerificationMetadataReader(this, this.account, run);
       const otherVerifier = { ArnNotEquals: { "aws:PrincipalArn": verifier } };
+      const otherLister = receipt ? { ArnNotEquals: { "aws:PrincipalArn": [verifier, receipt.arn] } } : otherVerifier;
       const isVerifier = { ArnEquals: { "aws:PrincipalArn": verifier } };
       deny({ sid: "BlockUnversionedReads", actions: ["s3:ListBucket"], resources: [bucket.bucketArn] });
       deny({ sid: "BlockLatestReadsAndTags", actions: ["s3:GetObject", "s3:GetObjectTagging", "s3:GetObjectVersionTagging"],
         resources: objects });
       deny({ sid: "OnlyVerifierListsVersions", actions: ["s3:ListBucketVersions"],
-        resources: [bucket.bucketArn], conditions: otherVerifier });
+        resources: [bucket.bucketArn], conditions: otherLister });
       deny({ sid: "OnlyVerifierReadsVersions", actions: ["s3:GetObjectVersion"],
         resources: objects, conditions: otherVerifier });
-      deny({ sid: "VerifierListsReviewedPrefixOnly", actions: ["s3:ListBucketVersions"],
+      if (!run) deny({ sid: "VerifierListsReviewedPrefixOnly", actions: ["s3:ListBucketVersions"],
         resources: [bucket.bucketArn], conditions: { ...isVerifier, StringNotEquals: { "s3:prefix": prefix } } });
     } else {
       deny({ sid: "OnlyRestorerListsObjects", actions: ["s3:ListBucket", "s3:ListBucketVersions"],

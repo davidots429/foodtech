@@ -80,6 +80,27 @@ python3 ../../tests/config/check_s3_recovery_verification.py \
   "$tmp/fixture-access/$access.template.json" "$tmp/fixture-replay/$network.template.json" \
   "$tmp/fixture-runtime/$runtime.template.json"
 
+receipt_operator=arn:aws:iam::123456789012:role/local-reviewed-reader
+receipt_flag="s3RecoverySyntheticEvidenceReaderOperatorRoleArn=$receipt_operator"
+verify_image="s3RecoveryVerificationImageUri=123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/foodtech/maintenance-dev@sha256:$(printf '%064d' 0)"
+synth "$task" receipt-task -c provisionS3RecoveryVerification=true -c "$verify_image" -c "$receipt_flag"
+synth "$isolation" receipt-target -c provisionS3RecoveryIsolation=true -c s3RecoveryVerificationReads=true -c "$receipt_flag"
+python3 ../../tests/config/check_s3_recovery_receipt_reader.py "$tmp/receipt-task/$task.template.json" \
+  "$tmp/receipt-target/$isolation.template.json" "$receipt_operator" "$fixture_id"
+if synth "$isolation" receipt-ordinary -c provisionS3RecoveryIsolation=true -c s3RecoveryVerificationReads=true -c "$receipt_flag" \
+  -c s3RecoveryVerificationSynthetic=false -c s3RecoverySourceBucket=foodtech-synthetic-source-dev \
+  -c s3RecoveryRestoredBucket=foodtech-synthetic-restore-dev -c s3RecoveryObjectPrefix=sample/history/ \
+  2>"$tmp/rejection"; then
+  echo 'Allowed receipt reader for ordinary recovery buckets'; exit 1
+fi
+grep -q 'receipt metadata reader requires one exact fixture' "$tmp/rejection"
+if synth "$task" receipt-external -c provisionS3RecoveryVerification=true -c "$verify_image" \
+  -c s3RecoverySyntheticEvidenceReaderOperatorRoleArn=arn:aws:iam::999999999999:role/external \
+  2>"$tmp/rejection"; then
+  echo 'Allowed a receipt reader operator from another account'; exit 1
+fi
+grep -q 'receipt metadata reader requires one exact fixture' "$tmp/rejection"
+
 receipt_inventory=$(python3 - "$fixture_id" <<'PYFIXTURES'
 import json, sys
 run = sys.argv[1]

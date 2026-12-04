@@ -7,13 +7,15 @@ module never changes policies, deletes a bucket, or recovers a partial deletion.
 
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import re
 from uuid import UUID
 
-from .synthetic_restore_fixture import PREFIX, REGION, fixture_buckets
+from .s3_restore_verification import S3RecoveryPlan, S3RecoveryVersionMapping, _version_digest
+from .synthetic_restore_fixture import AFTER_S3_CONTENT, PREFIX, REGION, fixture_buckets
 
 _DELETED = f"{PREFIX}deleted.txt"
 _REPLACED = f"{PREFIX}replaced.txt"
@@ -108,8 +110,8 @@ def _check_buckets(client, account, buckets):
             raise SyntheticRestoreCleanupError("synthetic cleanup requires enabled versioning")
 
 
-def _inventory(client, account, buckets):
-    rows = []
+def _inventory_entries(client, account, buckets):
+    rows = {}
     for bucket in buckets:
         # Complete whole-bucket inventory. More than a page cannot be this fixture.
         response = client.list_object_versions(Bucket=bucket, ExpectedBucketOwner=account, MaxKeys=10)
@@ -125,8 +127,126 @@ def _inventory(client, account, buckets):
             for value in values:
                 if not isinstance(value, dict):
                     raise SyntheticRestoreCleanupError("unexpected synthetic cleanup inventory entry")
-                rows.append(_version(bucket, value.get("Key"), value.get("VersionId"), marker))
-    return _unique_versions(rows)
+                row = _version(bucket, value.get("Key"), value.get("VersionId"), marker)
+                if row in rows:
+                    raise SyntheticRestoreCleanupError("duplicate version in synthetic cleanup inventory")
+                rows[row] = value
+    _unique_versions(rows)
+    return rows
+
+
+def _inventory(client, account, buckets):
+    return frozenset(_inventory_entries(client, account, buckets))
+
+
+def _receipt(row):
+    return {"key": row.key, "version_id": row.version_id, "delete_marker": row.delete_marker}
+
+
+def _manifest(account, run, buckets, source_rows, restored_rows):
+    return {"schema": 1, "region": REGION, "account": account, "run": run,
+            "source_bucket": buckets[0], "restored_bucket": buckets[1],
+            "source_receipts": source_rows, "restored_receipts": restored_rows}
+
+
+def _valid_scope(account, run):
+    return (isinstance(account, str) and re.fullmatch(r"[0-9]{12}", account)
+            and isinstance(run, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", run))
+
+
+def _evidence_scope(account, run, attempt_id, plan_digest, restore_at):
+    if (not _valid_scope(account, run) or not isinstance(attempt_id, str)
+            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", attempt_id)
+            or not isinstance(plan_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_digest)):
+        raise SyntheticRestoreCleanupError("canonical fixture and replay evidence scope required")
+    if isinstance(restore_at, str):
+        try:
+            restore_at = datetime.fromisoformat(restore_at)
+        except ValueError as error:
+            raise SyntheticRestoreCleanupError("canonical UTC restore evidence required") from error
+    if (not isinstance(restore_at, datetime) or restore_at.utcoffset() != timezone.utc.utcoffset(None)
+            or restore_at.microsecond):
+        raise SyntheticRestoreCleanupError("canonical UTC restore evidence required")
+    return ["foodtech.synthetic-s3-restore.cleanup-evidence.v1", account, run, attempt_id, plan_digest,
+            restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")]
+
+
+def _evidence_digest(scope, inventory_digest):
+    content = json.dumps([*scope, inventory_digest], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("ascii")).hexdigest()
+
+
+def verified_cleanup_digest(client, *, run, plan, mappings, attempt_id, plan_digest) -> str:
+    """Commit the full synthetic inventory after authenticated replay/body verification.
+
+    The historical verifier has already checked the four mappings and bodies.
+    This proves the exact same mapped target versions are the whole target, and
+    also checks the one additional, literal public post-cutoff source version.
+    """
+    if (not isinstance(plan, S3RecoveryPlan) or not _valid_scope(plan.expected_owner, run)
+            or not isinstance(mappings, tuple) or len(mappings) != 4
+            or any(not isinstance(item, S3RecoveryVersionMapping) for item in mappings)):
+        raise SyntheticRestoreCleanupError("reviewed synthetic S3 plan required")
+    account = plan.expected_owner
+    evidence = _evidence_scope(account, run, attempt_id, plan_digest, plan.restore_at)
+    buckets = fixture_buckets(run)
+    if (plan.source_bucket, plan.restored_bucket, plan.prefix) != (*buckets, PREFIX):
+        raise SyntheticRestoreCleanupError("cleanup evidence does not match the reviewed synthetic S3 plan")
+    observed = _inventory_entries(client, account, buckets)
+    source, target = (set(row for row in observed if row.bucket == bucket) for bucket in buckets)
+    earlier = {_version(buckets[0], item.key, item.source_version_id, item.delete_marker) for item in plan.steps}
+    mapper = {(item.key, item.source_version_id): item.restored_version_id for item in mappings}
+    if len(earlier) != 4 or set(mapper) != {(row.key, row.version_id) for row in earlier}:
+        raise SyntheticRestoreCleanupError("cleanup evidence requires the four authenticated mappings")
+    expected_target = {_version(buckets[1], row.key, mapper[row.key, row.version_id], row.delete_marker)
+                       for row in earlier}
+    if len(expected_target) != 4 or target != expected_target or not earlier < source or len(source) != 5:
+        raise SyntheticRestoreCleanupError("whole source or target inventory differs from the reviewed fixture")
+    after, = source - earlier
+    try:
+        if (after.key != _REPLACED or after.delete_marker or observed[after].get("IsLatest") is not True
+                or not all(observed[row]["LastModified"] <= plan.restore_at for row in earlier)
+                or not observed[after]["LastModified"] > plan.restore_at):
+            raise SyntheticRestoreCleanupError("post-cutoff version differs from reviewed fixture")
+        for row in earlier:
+            marker_latest = row.key == _DELETED and row.delete_marker
+            if observed[row].get("IsLatest") is not marker_latest:
+                raise SyntheticRestoreCleanupError("source latest markers differ from the reviewed fixture")
+    except (KeyError, TypeError) as error:
+        raise SyntheticRestoreCleanupError("cleanup evidence requires service timestamps for all source versions") from error
+    if _version_digest(client, buckets[0], account, after.key, after.version_id,
+                       [len(AFTER_S3_CONTENT)]) != hashlib.sha256(AFTER_S3_CONTENT).digest():
+        raise SyntheticRestoreCleanupError("post-cutoff bytes differ from the public fixture")
+    inventory_digest = freeze_cleanup_receipts(
+        _manifest(account, run, buckets, [_receipt(row) for row in source], [_receipt(row) for row in target]),
+    )
+    return _evidence_digest(evidence, inventory_digest)
+
+
+def plan_cleanup_from_evidence(client, *, account, run, source_receipts, attempt_id, plan_digest, restore_at,
+                               verified_digest: str) -> dict:
+    """Recover a manifest without ever inventing ownership from a fresh listing.
+
+    The caller supplies authenticated source seed receipts and the exact digest from
+    the reviewed verifier Task execution and log stream. It must first authenticate
+    that Task, its pinned definition/image and the successful terminal result. This
+    evidence digest is not the later cleanup authorization and this function never writes.
+    """
+    if not isinstance(verified_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", verified_digest):
+        raise SyntheticRestoreCleanupError("canonical fixture scope and verifier evidence digest required")
+    evidence = _evidence_scope(account, run, attempt_id, plan_digest, restore_at)
+    buckets = fixture_buckets(run)
+    _check_buckets(client, account, buckets)
+    observed = _inventory(client, account, buckets)
+    restored = sorted(row for row in observed if row.bucket == buckets[1])
+    manifest = _manifest(account, run, buckets, source_receipts, [_receipt(row) for row in restored])
+    _, _, expected, inventory_digest = _freeze(manifest)
+    if not hmac.compare_digest(_evidence_digest(evidence, inventory_digest), verified_digest):
+        raise SyntheticRestoreCleanupError("live receipts do not match the bound verifier evidence")
+    if observed != frozenset(expected):
+        raise SyntheticRestoreCleanupError("whole inventory differs from frozen verifier evidence and seed receipts")
+    return _manifest(account, run, buckets, [_receipt(row) for row in expected if row.bucket == buckets[0]],
+                     manifest["restored_receipts"])
 
 
 def _plan_live(client, account, buckets, ordered, digest):

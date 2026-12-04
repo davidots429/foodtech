@@ -5,6 +5,22 @@ import { fixtureNames } from "./s3-recovery-synthetic-fixture.js";
 
 export const verificationRoleName = "foodtech-s3-recovery-verify-task-dev";
 
+export function syntheticVerificationMetadataReader(scope: Construct, account: string, run: string | undefined) {
+  const operator = scope.node.tryGetContext("s3RecoverySyntheticEvidenceReaderOperatorRoleArn");
+  if (operator === undefined) return undefined;
+  const rolePattern = new RegExp(`^arn:aws:iam::${account}:role/(?:[A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$`);
+  if (run === undefined || typeof operator !== "string" || !rolePattern.test(operator)) {
+    throw new Error("Synthetic receipt metadata reader requires one exact fixture and a same-account operator role");
+  }
+  const roleName = `foodtech-synrestore-${run}-receipt`;
+  const arn = `arn:aws:iam::${account}:role/${roleName}`;
+  if ([arn, `arn:aws:iam::${account}:role/foodtech-synrestore-${run}-seed`,
+       `arn:aws:iam::${account}:role/foodtech-synrestore-${run}-clean`].includes(operator)) {
+    throw new Error("Synthetic receipt operator must not be the receipt, seeder or cleanup role");
+  }
+  return { operator, roleName, arn };
+}
+
 export function verificationScope(scope: Construct, stage: string) {
   const { account, region } = Stack.of(scope);
   if (stage !== "dev" || region !== "ap-southeast-2" || !/^\d{12}$/.test(account)) {
@@ -64,7 +80,8 @@ export function verificationScope(scope: Construct, stage: string) {
     s3: { source_bucket: source, restored_bucket: restored, prefix, journal_attempt_id: attemptId,
       replay_plan_digest: planDigest, mapping_key_arn: keys.mapping, restored_key_arn: keys.restored, max_steps: maxSteps },
   });
-  return { source, restored, prefix, account, region, keys, tables, progress, journalName, journalPk, taskRole, maxBytes,
+  return { source, restored, prefix, account, region, keys, tables, progress, journalName, journalPk, taskRole, maxBytes, synthetic,
+    fixtureRun: synthetic ? recoveryId : undefined,
     manifest, attemptId, planDigest, fixtureScans,
     sourceBucketArn: `arn:aws:s3:::${source}`, restoredBucketArn: `arn:aws:s3:::${restored}`,
     sourceObjectArn: `arn:aws:s3:::${source}/${prefix}*`, restoredObjectArn: `arn:aws:s3:::${restored}/${prefix}*` };

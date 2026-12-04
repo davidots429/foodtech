@@ -4,7 +4,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import { Construct } from "constructs";
 import { createHash } from "node:crypto";
-import { verificationRoleName, verificationScope } from "./s3-recovery-verification-scope.js";
+import { syntheticVerificationMetadataReader, verificationRoleName, verificationScope } from "./s3-recovery-verification-scope.js";
 
 /** Manual verifier only. Never invokes ECS and never grants publication or mutation. */
 export class S3RecoveryVerificationStack extends Stack {
@@ -22,12 +22,27 @@ export class S3RecoveryVerificationStack extends Stack {
     const buckets = [scope.sourceBucketArn, scope.restoredBucketArn];
     const objects = [scope.sourceObjectArn, scope.restoredObjectArn];
     const restoredTables = Object.values(scope.tables).map(table => table.restored_arn);
+    const receipt = syntheticVerificationMetadataReader(this, account, scope.fixtureRun);
+    if (receipt) {
+      const actions = ["s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:ListBucketVersions"];
+      const policy = new iam.ManagedPolicy(this, "ReceiptMetadataBoundary", { statements: [
+        new iam.PolicyStatement({ sid: "ReadOnlyFixtureBucketMetadata", actions, resources: buckets,
+          conditions: { StringEquals: bucketOwner } }),
+        new iam.PolicyStatement({ sid: "DenyOtherBuckets", effect: iam.Effect.DENY, actions, notResources: buckets }),
+        new iam.PolicyStatement({ sid: "DenyEveryOtherOperation", effect: iam.Effect.DENY, notActions: actions,
+          resources: ["*"] }),
+      ] });
+      const role = new iam.Role(this, "ReceiptMetadataRole", { roleName: receipt.roleName,
+        assumedBy: new iam.ArnPrincipal(receipt.operator), permissionsBoundary: policy, managedPolicies: [policy] });
+      new CfnOutput(this, "SyntheticReceiptMetadataRoleArn", { value: role.roleArn });
+    }
     // IAM Policy Autopilot SDK baseline, reduced to the verifier's read path.
     const statements: iam.PolicyStatementProps[] = [
       { sid: "ReadReviewedBucketVersioning", actions: ["s3:GetBucketVersioning"], resources: buckets,
         conditions: { StringEquals: bucketOwner } },
-      { sid: "ListExactReviewedPrefix", actions: ["s3:ListBucketVersions"], resources: buckets,
-        conditions: { StringEquals: { ...bucketOwner, "s3:prefix": scope.prefix } } },
+      { sid: scope.synthetic ? "ListWholeSyntheticInventory" : "ListExactReviewedPrefix",
+        actions: ["s3:ListBucketVersions"], resources: buckets,
+        conditions: { StringEquals: scope.synthetic ? bucketOwner : { ...bucketOwner, "s3:prefix": scope.prefix } } },
       { sid: "ReadOnlyVersionedObjects", actions: ["s3:GetObjectVersion"], resources: objects,
         conditions: { StringEquals: bucketOwner } },
       { sid: "DescribeReviewedRestores", actions: ["dynamodb:DescribeTable"], resources: restoredTables,

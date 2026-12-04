@@ -149,7 +149,7 @@ export class RuntimeFoundationStack extends Stack {
         actions: ["s3:GetBucketVersioning"], resources: reviewedBuckets, conditions: { StringEquals: bucketOwner } }));
       s3.addToPolicy(new iam.PolicyStatement({ sid: "VerifyVersionList", principals,
         actions: ["s3:ListBucketVersions"], resources: reviewedBuckets,
-        conditions: { StringEquals: { ...bucketOwner, "s3:prefix": scope.prefix } } }));
+        conditions: { StringEquals: scope.synthetic ? bucketOwner : { ...bucketOwner, "s3:prefix": scope.prefix } } }));
       s3.addToPolicy(new iam.PolicyStatement({ sid: "VerifyVersionReads", principals, actions: ["s3:GetObjectVersion"],
         resources: [scope.sourceObjectArn, scope.restoredObjectArn], conditions: { StringEquals: bucketOwner } }));
       dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyRestoreOrigin", principals,
