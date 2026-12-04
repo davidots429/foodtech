@@ -668,6 +668,7 @@ jobs:
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_maintenance_runtime_security.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_collection_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_mock_publish.py -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config/combined-performance -p 'test_*.py' -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_tonkatsu_trial_tls*.py' -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p 'test_ai_claim_intake_tls*.py' -v
