@@ -17,7 +17,9 @@ def as_list(value):
     return value if isinstance(value, list) else [value]
 
 
-task, bucket, network = sys.argv[1:]
+task, bucket, network, *fixture = sys.argv[1:]
+synthetic = bool(fixture)
+allow_scans = {"dynamodb:Scan"} if synthetic else set()
 roles = resources(task, "AWS::IAM::Role")
 assert len(roles) == 2 and all(role["PermissionsBoundary"] in role["ManagedPolicyArns"] for role in roles)
 for role in roles:
@@ -29,7 +31,7 @@ policies = [item["PolicyDocument"]["Statement"] for item in resources(task, "AWS
 reader, = [items for items in policies if "dynamodb:Query" in action_set(items)]
 assert action_set(reader) == {"s3:GetBucketVersioning", "s3:ListBucketVersions", "s3:GetObjectVersion",
                              "dynamodb:DescribeTable", "dynamodb:GetItem", "dynamodb:Query", "kms:Decrypt",
-                             "sts:GetCallerIdentity"}
+                             "sts:GetCallerIdentity"} | allow_scans
 deny, = [item for item in reader if item["Effect"] == "Deny"]
 assert set(deny["NotAction"]) == action_set(reader)
 assert deny["Resource"] == "*"
@@ -46,7 +48,9 @@ raw = env["FOODTECH_S3_VERIFY_MANIFEST"]
 assert env["FOODTECH_S3_VERIFY_MANIFEST_SHA256"] == hashlib.sha256(raw.encode()).hexdigest()
 manifest = json.loads(raw)
 objects = manifest["s3"]
-assert set(manifest["tables"]) == {"identity_vault", "link_capsule", "billing_ledger", "auth", "prompts"}
+assert set(manifest["tables"]) == {"identity_vault", "link_capsule", "billing_ledger"} | (
+    set() if synthetic else {"auth", "prompts"})
+assert manifest.get("synthetic_fixture") is (True if synthetic else None)
 tables = {row["restored_arn"] for row in manifest["tables"].values()}
 scope = {row["Sid"]: row for row in reader}
 assert set(as_list(scope["DescribeReviewedRestores"]["Resource"])) == tables
@@ -80,12 +84,45 @@ assert all(bucket_props["PublicAccessBlockConfiguration"].values())
 endpoints = resources(network, "AWS::EC2::VPCEndpoint")
 assert len(endpoints) == 2
 indexed = {entry.get("Sid"): entry for endpoint in endpoints for entry in endpoint["PolicyDocument"]["Statement"]}
-assert len(indexed) == 6
+assert len(indexed) == (7 if synthetic else 6)
 for sid in ("VerifyBucketVersioning", "VerifyVersionList", "VerifyVersionReads", "VerifyRestoreOrigin", "VerifyBucketJournal"):
     assert indexed[sid]["Condition"]["StringEquals"]["aws:PrincipalArn"] == task_arn
 assert set(as_list(indexed["VerifyRestoreOrigin"]["Resource"])) == tables
 assert indexed["VerifyBucketJournal"]["Resource"] == journal["Resource"]
 assert indexed["VerifyBucketJournal"]["Condition"]["ForAllValues:StringEquals"] == journal["Condition"]["ForAllValues:StringEquals"]
-assert "dynamodb:Scan" not in action_set(indexed.values())
+if synthetic:
+    fixture_id = manifest["recovery_id"]
+    account = manifest["account"]
+    names = {purpose: f"arn:aws:dynamodb:ap-southeast-2:{account}:table/foodtech-synrestore-{fixture_id}-{purpose.replace('_', '-')}"
+             for purpose in manifest["tables"]}
+    fixture_arns = {f"{stem}-{phase}" for stem in names.values() for phase in ("src", "dst")}
+    assert set(scope["ScanOnlyDedicatedSyntheticTables"]["Resource"]) == fixture_arns
+    assert set(indexed["VerifyExactSyntheticContents"]["Resource"]) == fixture_arns
+    assert manifest["s3"]["source_bucket"] == f"foodtech-rf-{fixture_id}-src-dev"
+    assert manifest["s3"]["restored_bucket"] == f"foodtech-rf-{fixture_id}-dst-dev"
+    for template, expected_mode in zip(fixture, ("closed", "seed"), strict=True):
+        sources = resources(template, "AWS::DynamoDB::Table")
+        assert len(sources) == 3
+        assert {item["TableName"] for item in sources} == {f"{name}-src".split(":table/")[1] for name in names.values()}
+        for item in sources:
+            assert item["BillingMode"] == "PAY_PER_REQUEST"
+            assert item["PointInTimeRecoverySpecification"] == {"PointInTimeRecoveryEnabled": True, "RecoveryPeriodInDays": 7}
+            assert "StreamSpecification" not in item
+            policy = {row["Sid"]: row for row in item["ResourcePolicy"]["PolicyDocument"]["Statement"]}
+            assert all(row["Effect"] == "Deny" for row in policy.values())
+            assert "dynamodb:DeleteItem" in as_list(policy["NeverChangeFixtureRowsInPlace"]["Action"])
+            assert as_list(policy["PutRequiresFixturePartition"]["Condition"]["ForAnyValue:StringNotEquals"]["dynamodb:LeadingKeys"]) == [f"FIXTURE#{fixture_id}"]
+            assert policy["PutRequiresExplicitLeadingKey"]["Condition"]["Null"] == {"dynamodb:LeadingKeys": "true"}
+            assert (policy["PutRequiresTheReviewedSeeder"].get("Condition") is None) == (expected_mode == "closed")
+        assert not resources(template, "AWS::KMS::Key") and not resources(template, "AWS::IAM::Role")
+        source, = resources(template, "AWS::S3::Bucket")
+        assert source["BucketName"] == objects["source_bucket"]
+        assert source["VersioningConfiguration"]["Status"] == "Enabled"
+        bp, = resources(template, "AWS::S3::BucketPolicy")
+        policy = {row.get("Sid"): row for row in bp["PolicyDocument"]["Statement"]}
+        assert "s3:DeleteObjectVersion" in as_list(policy["SyntheticObjectVersionsStayIntact"]["Action"])
+        assert (policy["SyntheticObjectWritesRequireReviewedSeeder"].get("Condition") is None) == (expected_mode == "closed")
+else:
+    assert "dynamodb:Scan" not in action_set(indexed.values())
 assert "s3:PutObject" not in action_set(indexed.values())
 print("Dedicated S3 recovery verifier task, role boundary, bucket phase and private endpoints match.")

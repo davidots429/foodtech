@@ -2,6 +2,7 @@ import { Stack } from "aws-cdk-lib";
 import { Construct } from "constructs";
 import { createHash } from "node:crypto";
 import { reviewedS3RecoveryScope } from "./s3-recovery-access.js";
+import { fixtureNames, fixturePrefix } from "./s3-recovery-synthetic-fixture.js";
 
 export const verificationRoleName = "foodtech-s3-recovery-verify-task-dev";
 
@@ -21,6 +22,15 @@ export function verificationScope(scope: Construct, stage: string) {
   };
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   const recoveryId = required("s3RecoveryVerificationSetId", uuid);
+  const fixtureMode = scope.node.tryGetContext("s3RecoveryVerificationSynthetic") ?? "false";
+  if (fixtureMode !== "true" && fixtureMode !== "false") throw new Error("Invalid synthetic verification mode");
+  const synthetic = fixtureMode === "true";
+  const names = fixtureNames(account, recoveryId);
+  if (synthetic
+      ? (source !== names.source || restored !== names.restored || prefix !== fixturePrefix)
+      : (source.startsWith("foodtech-rf-") || restored.startsWith("foodtech-rf-"))) {
+    throw new Error("S3 recovery fixture buckets and prefix must match the explicit same-run scope");
+  }
   const attemptId = required("s3RecoveryAttemptId", uuid);
   const restoreAt = required("s3RecoveryRestoreAt", /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   const stamp = new Date(restoreAt);
@@ -45,6 +55,7 @@ export function verificationScope(scope: Construct, stage: string) {
     cooking: "cooking-jobs", source_access: "source-access", prompts: "prompt-object-index",
     tier: "tier-requests", data: "data-flow" } as const;
   const extra = scope.node.tryGetContext("s3RecoveryVerificationAdditionalStores") ?? "";
+  if (synthetic && extra !== "") throw new Error("Synthetic recovery fixture forbids additional stores");
   if (typeof extra !== "string") throw new Error("S3 verification store selection must be a string");
   const choices = extra === "" ? [] : extra.split(",");
   if (new Set(choices).size !== choices.length || choices.some(choice => !Object.hasOwn(optional, choice))) {
@@ -52,18 +63,20 @@ export function verificationScope(scope: Construct, stage: string) {
   }
   const stems = { ...fixed, ...Object.fromEntries(choices.map(choice => [choice, optional[choice as keyof typeof optional]])) };
   const tableRoot = `arn:aws:dynamodb:${region}:${account}:table/foodtech-`;
-  const tables = Object.fromEntries(Object.entries(stems).map(([purpose, stem]) => [purpose, {
+  const tables = synthetic ? names.tables : Object.fromEntries(Object.entries(stems).map(([purpose, stem]) => [purpose, {
     source_arn: `${tableRoot}${stem}-dev`, restored_arn: `${tableRoot}${stem}-restore-${recoveryId}`,
   }]));
   const progress = `${tableRoot}deletion-progress-dev`;
   const journalPk = "S3_RECOVERY#" + createHash("sha256").update(JSON.stringify([account, restored])).digest("hex");
   const taskRole = `arn:aws:iam::${account}:role/${verificationRoleName}`;
+  const fixtureScans = synthetic ? Object.values(tables).flatMap(table => [table.source_arn, table.restored_arn]) : [];
   const manifest = JSON.stringify({ account, recovery_id: recoveryId, restore_at: restoreAt, tables,
+    ...(synthetic ? { synthetic_fixture: true } : {}),
     s3: { source_bucket: source, restored_bucket: restored, prefix, journal_attempt_id: attemptId,
       replay_plan_digest: planDigest, mapping_key_arn: keys.mapping, restored_key_arn: keys.restored, max_steps: maxSteps },
   });
   return { source, restored, prefix, account, region, keys, tables, progress, journalPk, taskRole, maxBytes,
-    manifest, attemptId, planDigest,
+    manifest, attemptId, planDigest, fixtureScans,
     sourceBucketArn: `arn:aws:s3:::${source}`, restoredBucketArn: `arn:aws:s3:::${restored}`,
     sourceObjectArn: `arn:aws:s3:::${source}/${prefix}*`, restoredObjectArn: `arn:aws:s3:::${restored}/${prefix}*` };
 }

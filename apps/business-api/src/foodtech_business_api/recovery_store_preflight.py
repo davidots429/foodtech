@@ -16,6 +16,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .dynamodb_restore_verification import verify_restored_table
 from .s3_recovery_journal import S3RecoveryJournal, S3RecoveryJournalConflict
 from .s3_restore_verification import plan_s3_recovery, verify_s3_recovery_point
+from .synthetic_restore_fixture import (
+    BUCKET_PREFIX, PREFIX, fixture_buckets, fixture_s3_digests, fixture_tables, verify_fixture_tables,
+)
 
 REGION = "ap-southeast-2"
 CORE_SOURCES = {
@@ -47,6 +50,7 @@ class RecoveryStoreSet:
     mapping_key_arn: str = field(repr=False)
     restored_key_arn: str = field(repr=False)
     max_steps: int
+    fixture_id: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_manifest(cls, manifest):
@@ -57,18 +61,30 @@ class RecoveryStoreSet:
                 or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", point)):
             raise ValueError("invalid recovery identity or UTC point")
         restore_at = datetime.fromisoformat(point)
+        names = {"account", "recovery_id", "restore_at", "tables", "s3"}
+        if set(manifest) not in (names, names | {"synthetic_fixture"}):
+            raise ValueError("invalid recovery manifest fields")
+        synthetic = "synthetic_fixture" in manifest
+        if synthetic and manifest["synthetic_fixture"] is not True:
+            raise ValueError("synthetic fixture requires explicit true")
         tables = manifest["tables"]
         if not isinstance(tables, dict) or not CORE_SOURCES.keys() <= tables.keys():
             raise ValueError("Identity Vault, Link Capsule and billing ledger are required")
 
         arn_prefix = f"arn:aws:dynamodb:{REGION}:{account}:table/"
         bindings = []
+        if synthetic and tables != fixture_tables(account, recovery_id):
+            raise ValueError("synthetic tables must match the exact same-run fixture scope")
         for purpose, row in sorted(tables.items()):
             if not re.fullmatch("[a-z][a-z0-9_]{0,63}", purpose):
                 raise ValueError("invalid store purpose")
             source, restored = row["source_arn"], row["restored_arn"]
+            if synthetic:
+                bindings.append((source, restored))
+                continue
             match = re.fullmatch(re.escape(arn_prefix) + r"(foodtech-[a-z0-9-]+)-dev", source)
             if (not match or match[1] == "foodtech-deletion-registry" or "-restore-" in match[1]
+                    or match[1].startswith("foodtech-synrestore-")
                     or restored != f"{arn_prefix}{match[1]}-restore-{recovery_id}"):
                 raise ValueError("invalid development restore table binding")
             if purpose in CORE_SOURCES and match[1] != CORE_SOURCES[purpose]:
@@ -85,6 +101,11 @@ class RecoveryStoreSet:
                        for name in (source_bucket, restored_bucket))
                 or len(prefix) > 900 or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)+", prefix)):
             raise ValueError("invalid isolated S3 scope")
+        if synthetic:
+            if (source_bucket, restored_bucket) != fixture_buckets(recovery_id) or prefix != PREFIX:
+                raise ValueError("synthetic S3 buckets and prefix must match the same-run fixture")
+        elif source_bucket.startswith(BUCKET_PREFIX) or restored_bucket.startswith(BUCKET_PREFIX):
+            raise ValueError("synthetic buckets require an explicit fixture")
         if set(objects) != {"source_bucket", "restored_bucket", "prefix", "journal_attempt_id",
                             "replay_plan_digest", "mapping_key_arn", "restored_key_arn", "max_steps"}:
             raise ValueError("verified S3 journal scope is required instead of a supplied version map")
@@ -98,11 +119,14 @@ class RecoveryStoreSet:
                 or type(max_steps) is not int or not 1 <= max_steps <= 10000):
             raise ValueError("invalid reviewed S3 replay journal scope")
         return cls(account, restore_at, tuple(bindings), source_bucket, restored_bucket, prefix,
-                   attempt_id, digest, mapping_key, restored_key, max_steps)
+                   attempt_id, digest, mapping_key, restored_key, max_steps, recovery_id if synthetic else None)
 
     def verify(self, *, dynamodb, s3, kms, max_object_bytes=None):
         for source, restored in self.tables:
             verify_restored_table(dynamodb, source_arn=source, restored_arn=restored, restore_at=self.restore_at)
+        if self.fixture_id is not None:
+            verify_fixture_tables(dynamodb, self.account, self.fixture_id)
+            max_object_bytes = min(1024, max_object_bytes) if max_object_bytes is not None else 1024
         scope = {"source_bucket": self.source_bucket, "restored_bucket": self.restored_bucket,
                  "expected_owner": self.account, "prefix": self.prefix, "restore_at": self.restore_at,
                  "max_history": self.max_steps}
@@ -112,12 +136,15 @@ class RecoveryStoreSet:
                                     kms_client=kms)
         options = {"attempt_id": self.attempt_id, "plan": plan, "expected_digest": self.plan_digest,
                    "restored_kms_key": self.restored_key_arn, "max_steps": self.max_steps}
+        expected = fixture_s3_digests(plan) if self.fixture_id is not None else None
         versions = journal.read_verified(**options)
-        objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan, max_object_bytes=max_object_bytes)
+        objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan,
+                                           max_object_bytes=max_object_bytes, expected_source_digests=expected)
         if journal.read_verified(**options) != versions:
             raise S3RecoveryJournalConflict("S3 recovery journal changed during verification")
         return {
-            "status": "STORE_PROVENANCE_VERIFIED",
+            "status": ("SYNTHETIC_STORE_PROVENANCE_VERIFIED" if self.fixture_id is not None
+                       else "STORE_PROVENANCE_VERIFIED"),
             "restore_at": self.restore_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
             "dynamodb_tables": len(self.tables),
             "s3_object_versions": objects.object_versions,

@@ -66,6 +66,28 @@ class S3RestoreVerificationTests(unittest.TestCase):
             self.assertTrue(raw.closed)
             stub.assert_no_pending_responses()
 
+    def test_source_byte_fixture_digest_is_checked_even_when_restore_matches(self):
+        from hashlib import sha256
+        s3 = Mock()
+        plan = self.plan_fixture_without_historical_markers()
+        with unittest.mock.patch("foodtech_business_api.s3_restore_verification._source_history_at", return_value={
+                self.key: [(self.old["LastModified"], "old", False, True)]
+            }), unittest.mock.patch("foodtech_business_api.s3_restore_verification.verify_s3_restored_versions",
+                                   return_value=S3RestoreInventory(1, 0)), \
+                unittest.mock.patch("foodtech_business_api.s3_restore_verification._version_digest",
+                                   return_value=sha256(b"foreign content").digest()) as digests:
+            with self.assertRaisesRegex(S3RestoreVerificationError, "source bytes differ"):
+                verify_s3_recovery_point(s3, **self.buckets, prefix=self.scope["Prefix"], restore_at=self.old["LastModified"],
+                    versions=(S3RecoveryVersionMapping(self.key, "old", "restored-old"),), plan=plan,
+                    expected_source_digests={(self.key, "old"): sha256(b"expected fixture").digest()})
+        self.assertEqual(digests.call_count, 1)
+
+    def plan_fixture_without_historical_markers(self):
+        from foodtech_business_api.s3_restore_verification import S3RecoveryPlan
+        return S3RecoveryPlan(self.buckets["source_bucket"], self.buckets["restored_bucket"],
+            self.buckets["expected_owner"], self.scope["Prefix"], self.old["LastModified"],
+            (S3RecoveryStep(self.key, "old", False),))
+
     def test_exact_object_versions_and_delete_markers_across_both_markers(self):
         with Stubber(self.client) as stub:
             self.enable(stub)

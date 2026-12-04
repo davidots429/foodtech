@@ -143,6 +143,8 @@ export class RuntimeFoundationStack extends Stack {
       dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyRestoreOrigin", principals,
         actions: ["dynamodb:DescribeTable"], resources: Object.values(scope.tables).map(table => table.restored_arn),
         conditions: { StringEquals: principal } }));
+      if (scope.fixtureScans.length) dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyExactSyntheticContents",
+        principals, actions: ["dynamodb:Scan"], resources: scope.fixtureScans, conditions: { StringEquals: principal } }));
       dynamo.addToPolicy(new iam.PolicyStatement({ sid: "VerifyBucketJournal", principals,
         actions: ["dynamodb:GetItem", "dynamodb:Query"], resources: [scope.progress],
         conditions: { StringEquals: principal, "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": [scope.journalPk] },
