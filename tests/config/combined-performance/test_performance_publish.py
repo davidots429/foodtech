@@ -1,12 +1,15 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import sys
 from unittest import TestCase, main
+from unittest.mock import patch
 
 
 path = Path(__file__).resolve().parents[3] / "infra/scripts/performance_publish.py"
 spec = spec_from_file_location("performance_publish", path)
 module = module_from_spec(spec)
-spec.loader.exec_module(module)
+with patch.object(sys, "path", [str(path.parent), *sys.path]):
+    spec.loader.exec_module(module)
 
 
 class PublicationTest(TestCase):
