@@ -98,6 +98,14 @@ manifest의 `account`는 AWS 계정, `recovery_id`는 정규 UUID, `restore_at`�
 호출할 검토된 읽기 세션에는 테이블 메타데이터, 고정된 복원 저널 파티션의 읽기, 해당 매핑 키의 제한된 복호화, 원천·격리 S3 버전 목록과 대상 버전 조회가 필요하다. 이 변경은 역할이나 버킷 정책을 생성·완화하지 않는다. 복제 역할은 저널 매핑을 읽도록 구성돼 있지 않으며, 기존 격리 설정은 별도 점검 세션을 허용하지 않는다. 실제 역할 준비 및 적용은 별도 검토한다.
 
 결과는 각 테이블의 원천·복원점, 저널과 S3 버전·삭제 마커·객체 바이트를 대조하고 건수와 복원점만 출력한다. 이 검사는 복제본에서 삭제를 재적용하기 전 단계다. Deletion Registry 재적용과 잔존 검증, 환경 개방은 별도다.
+### 격리된 S3 사전 점검 Task
+
+`provisionS3RecoveryVerification=true`는 검토한 개발 복원 세트용 수동 Fargate 정의와 별도 검증·실행 역할을 작성한다. ECS 서비스나 일정을 만들지 않는다. 복제기가 종료되고 격리 버킷의 `s3RecoveryReplayWrites=false`가 적용된 뒤에만 `s3RecoveryVerificationReads=true`로 전환한다. 두 모드를 동시에 켤 수 없다. 격리 버킷의 버전 삭제·태그 쓰기 금지, 공개 차단, 버전 관리는 유지한다. 네트워크는 `runtimeS3RecoveryMode=isolated-verify`로 합성한 사설 서브넷과 전용 endpoint 정책으로 제한한다. 이 모드의 DynamoDB endpoint는 일반 업무 접근을 허용하지 않는다.
+
+세 정의에는 같은 계정·원천/복원 버킷·정확한 prefix를 사용한다. Task와 네트워크의 검토 범위에는 복원세트 ID(`s3RecoveryVerificationSetId`), 공통 UTC 복원시각, 복제 시도 ID와 계획 해시, 키 ARN 네 개(`s3RecoverySourceKeyArn`, `s3RecoveryRestoredKeyArn`, `s3RecoveryMappingKeyArn`, `s3RecoveryProgressKeyArn`)를 고정한다. `s3RecoveryVerificationAdditionalStores`는 선택 복원 범위 목록이며, 아무것도 지정하지 않아도 Vault·Capsule·과금 원장은 필수다. 모든 저장소를 대신 확인했다고 해석하지 않는다. `s3RecoveryVerificationMaxSteps`는 원천 이력 건수, `s3RecoveryVerificationMaxBytes`는 양쪽 S3 객체의 합산 읽기 한도다. 워커는 버전 HEAD에서 한도를 확인하고, 실행 자체를 300초로 제한한다. Task 이미지(`s3RecoveryVerificationImageUri`)에는 승인된 maintenance digest를 사용한다.
+
+실행자는 사설 subnet과 지정 보안 그룹, 공인 IP 없음, 명령·환경·역할 재정의 없음으로 정확한 Task revision만 사용한다. 환경 변수의 해시는 전송 손상 검사이며 역할 정책을 대신하지 않는다. KMS 키 정책과 조합 권한, 기존 복제망 부재, 실제 정리·시간·예산은 실행 검토에서 확인한다. 적용·실행을 포함하지 않는 소스 검증은 `bash tests/config/check_s3_recovery_verification.sh`로 재현한다.
+
 수집 격리 버킷은 `FoodtechMinimalDataFlow-dev`에 S3 관리형 암호화·공개 차단·TLS 강제·RETAIN으로 정의하고 `IngestionDlqBucketName`으로 출력한다. 이 정의는 아직 배포되지 않았다.
 
 수집 어댑터 Task 역할은 데이터 흐름 테이블의 조회·기록, `STREAM#` 파티션의 순서 복구 항목 삭제, Ordered FIFO 전송과 격리 버킷 `ingestion/` 객체 저장 권한을 갖도록 정의한다. CDK 합성과 합성 정책의 허용·거부 시뮬레이션만 확인했으며 아직 배포되지 않았다. 실제 ECS 실행 및 조직 정책 검증도 남았다.

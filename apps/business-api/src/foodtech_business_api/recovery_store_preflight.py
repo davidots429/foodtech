@@ -100,7 +100,7 @@ class RecoveryStoreSet:
         return cls(account, restore_at, tuple(bindings), source_bucket, restored_bucket, prefix,
                    attempt_id, digest, mapping_key, restored_key, max_steps)
 
-    def verify(self, *, dynamodb, s3, kms):
+    def verify(self, *, dynamodb, s3, kms, max_object_bytes=None):
         for source, restored in self.tables:
             verify_restored_table(dynamodb, source_arn=source, restored_arn=restored, restore_at=self.restore_at)
         scope = {"source_bucket": self.source_bucket, "restored_bucket": self.restored_bucket,
@@ -113,7 +113,7 @@ class RecoveryStoreSet:
         options = {"attempt_id": self.attempt_id, "plan": plan, "expected_digest": self.plan_digest,
                    "restored_kms_key": self.restored_key_arn, "max_steps": self.max_steps}
         versions = journal.read_verified(**options)
-        objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan)
+        objects = verify_s3_recovery_point(s3, **scope, versions=versions, plan=plan, max_object_bytes=max_object_bytes)
         if journal.read_verified(**options) != versions:
             raise S3RecoveryJournalConflict("S3 recovery journal changed during verification")
         return {

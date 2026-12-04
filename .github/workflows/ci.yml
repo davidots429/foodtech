@@ -140,6 +140,8 @@ jobs:
             -c s3RecoveryRestoredBucket=foodtech-synthetic-restore -c s3RecoveryObjectPrefix=sample/history/ \
             --output /tmp/foodtech-s3-recovery-network-cdk > /dev/null
           python3 ../../tests/config/check_runtime_foundation.py /tmp/foodtech-s3-recovery-network-cdk/FoodtechRuntimeFoundation-dev.template.json --existing-repository --s3-recovery
+      - name: Check dedicated S3 recovery evidence boundary
+        run: bash tests/config/check_s3_recovery_verification.sh
       - name: Check closed development prompt storage
         working-directory: infra/cdk
         run: |
