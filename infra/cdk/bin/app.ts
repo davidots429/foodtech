@@ -994,7 +994,29 @@ class MinimalDataFlowStack extends Stack {
     const cookingTable = dynamodb.Table.fromTableName(
       this, "CookingJobsForWorker", `foodtech-cooking-jobs-${stage}`,
     );
-    cookingTable.grant(workerRole, "dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:ConditionCheckItem");
+    // Standardization only maintains standalone jobs and their derived views.
+    // A cooking-table grant without a partition fence would also let this role
+    // change canonical Combi history without the Combi writer transaction.
+    workerRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:ConditionCheckItem"],
+      resources: [cookingTable.tableArn],
+      conditions: {
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": [
+          "STREAM#*",
+          "SCOPE#USER#*#JOB#*",
+          "SCOPE#USER#*#JOBS",
+          "SCOPE#USER#*#AGGREGATE#*",
+        ] },
+        // IAM wildcards can span separators. Reject Combi namespaces even when
+        // a malformed key also contains a standalone-job or aggregate suffix.
+        "ForAllValues:StringNotLike": { "dynamodb:LeadingKeys": [
+          "SCOPE#USER#*#COMBI_MEAL#*",
+          "SCOPE#USER#*#COMBI_MEALS*",
+          "SCOPE#USER#*#MEAL_AGGREGATE*",
+        ] },
+        Null: { "dynamodb:LeadingKeys": "false" },
+      },
+    }));
     const authTable = dynamodb.Table.fromTableName(
       this, "AuthSessionsForWorker", `foodtech-auth-sessions-${stage}`,
     );
