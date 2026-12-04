@@ -919,8 +919,10 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_worker || status=$?
           test "$status" -eq 2
           status=0
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_synthetic_verification_worker || status=$?
+          output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_synthetic_verification_worker 2>&1) || status=$?
           test "$status" -eq 1
+          test "$output" = 'S3 recovery evidence could not be verified. Leave the recovery set isolated.'
       - name: Verify audit resume entry point is disabled by default
         if: matrix.workload == 'maintenance'
         run: |

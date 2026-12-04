@@ -176,6 +176,7 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(steps[patch_guard]['if'], "inputs.operation == 'publish'")
         self.assertIn('- < infra/containers/check_maintenance_runtime_security.py', steps[patch_guard]['run'])
         self.assertIn('-m foodtech_business_api.s3_recovery_synthetic_verification_worker', steps[recovery_guard]['run'])
+        self.assertIn('S3 recovery evidence could not be verified. Leave the recovery set isolated.', steps[recovery_guard]['run'])
         self.assertEqual(steps[guard]['if'], "inputs.operation == 'publish'")
         for isolation in ('--network none', '--read-only', '--cap-drop ALL', '--security-opt no-new-privileges'):
             self.assertIn(isolation, steps[guard]['run'])
