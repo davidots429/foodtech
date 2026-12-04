@@ -21,9 +21,10 @@ ROWS = (
 
 
 class RuntimeSecurityTests(TestCase):
-    def check(self, records, loaded=(3, 5, 10, 0, 0)):
+    def check(self, records, loaded="OpenSSL 3.5.10 4 Dec 2026"):
         with patch.object(probe.subprocess, "check_output", return_value=records), \
-                patch.object(probe.ssl, "OPENSSL_VERSION_INFO", loaded):
+                patch.object(probe.ssl, "OPENSSL_VERSION", loaded), \
+                patch.object(probe.ssl, "OPENSSL_VERSION_INFO", (3, 5, 0, 10, 0)):
             probe.main()
 
     def test_checked_floor_uses_debian_version_comparison(self):
@@ -39,5 +40,6 @@ class RuntimeSecurityTests(TestCase):
     def test_rejects_missing_library_or_old_loaded_openssl(self):
         with self.assertRaisesRegex(SystemExit, "runtime packages"):
             self.check(ROWS[ROWS.index("\n") + 1:])
-        with self.assertRaisesRegex(SystemExit, "not loading"):
-            self.check(ROWS, loaded=(3, 5, 9, 0, 0))
+        for version in ("OpenSSL 3.5.9 30 Nov 2026", "LibreSSL 4.0.0", "OpenSSL 3.5.10-dev"):
+            with self.subTest(version=version), self.assertRaisesRegex(SystemExit, "not loading"):
+                self.check(ROWS, loaded=version)

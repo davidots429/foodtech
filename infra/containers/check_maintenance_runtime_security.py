@@ -1,5 +1,6 @@
 """Fail a worker image check when an installed Debian security update is missing."""
 
+import re
 import ssl
 import subprocess
 
@@ -26,8 +27,11 @@ def main():
             checked.add(binary)
     if not {"libzstd1", "libssl3t64"} <= checked:
         raise SystemExit("Expected Debian 13 crypto and compression runtime packages are missing")
-    if ssl.OPENSSL_VERSION_INFO[:3] < (3, 5, 10):
-        raise SystemExit("Python is not loading the patched OpenSSL runtime")
+    # CPython 3.12's tuple follows the old packed layout. With OpenSSL 3,
+    # a 3.5.10 library may report (3, 5, 0, 10, 0), not (3, 5, 10, ...).
+    loaded = re.match(r"OpenSSL ([0-9]+)\.([0-9]+)\.([0-9]+)(?: |$)", ssl.OPENSSL_VERSION)
+    if loaded is None or tuple(map(int, loaded.groups())) < (3, 5, 10):
+        raise SystemExit(f"Python is not loading the patched OpenSSL runtime: {ssl.OPENSSL_VERSION}")
     print("Debian maintenance runtime security floors verified")
 
 
