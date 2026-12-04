@@ -665,6 +665,7 @@ jobs:
           AWS_EC2_METADATA_DISABLED: "true"
         run: timeout 60s uv run --no-sync python tests/live/customer_external_browser_harness.py --queued --smoke-only
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_maintenance_publish.py -v
+      - run: uv run --no-sync python -m unittest discover -s tests/config -p test_maintenance_runtime_security.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_collection_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_mock_publish.py -v
       - run: uv run --no-sync python -m unittest discover -s tests/config -p test_tonkatsu_broker_publish.py -v
@@ -886,9 +887,9 @@ jobs:
           status=0
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges foodtech-ci/combi-refresh-worker:test || status=$?
           test "$status" -eq 2
-      - name: Verify maintenance libzstd security update in the runtime image
+      - name: Verify maintenance security updates in the runtime image
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -c 'import subprocess; version = subprocess.check_output(["dpkg-query", "--show", "--showformat=${Version}", "libzstd1"], text=True).strip(); subprocess.run(["dpkg", "--compare-versions", version, "ge", "1.5.7+dfsg-1+deb13u1"], check=True); print("Debian libzstd1 security floor verified")'
+          docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test - < infra/containers/check_maintenance_runtime_security.py
       - name: Verify separate identity worker command and configuration guard
         run: |
           docker run --rm --entrypoint python foodtech-ci/combi-refresh-worker:test -c 'import foodtech_business_api.withdrawal_identity_worker'
@@ -917,6 +918,9 @@ jobs:
           status=0
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_worker || status=$?
           test "$status" -eq 2
+          status=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python foodtech-ci/combi-refresh-worker:test -m foodtech_business_api.s3_recovery_synthetic_verification_worker || status=$?
+          test "$status" -eq 1
       - name: Verify audit resume entry point is disabled by default
         if: matrix.workload == 'maintenance'
         run: |
