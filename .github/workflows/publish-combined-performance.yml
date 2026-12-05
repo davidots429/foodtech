@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Inspect OIDC or explicitly publish the three development probes
+        description: Inspect OIDC, build without AWS credentials, or publish the three development probes
         required: true
         default: inspect
         type: choice
-        options: [inspect, publish]
+        options: [inspect, build, publish]
       expected_sha:
         description: Full reviewed main commit
         required: false
@@ -21,6 +21,16 @@ on:
         description: SHA-256 of the reconstructed synthetic manifest
         required: false
         type: string
+      clock_mode:
+        description: Select legacy metadata or experimentally reviewed private clock
+        required: false
+        default: legacy
+        type: choice
+        options: [legacy, private-v1]
+      expected_context_sha256:
+        description: Reviewed image input tree SHA-256 required for private-v1
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -30,7 +40,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-only:
+    if: inputs.operation == 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
+      TRIAL_RUN: ${{ inputs.trial_run }}
+      EXPECTED_WORKLOAD_SHA256: ${{ inputs.expected_workload_sha256 }}
+      CLOCK_MODE: ${{ inputs.clock_mode }}
+      EXPECTED_CONTEXT_SHA256: ${{ inputs.expected_context_sha256 }}
+      TOOL: infra/tools/combined_performance/combined
+    steps:
+      - name: Require manual trusted main context without an OIDC token
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = davidots429/foodtech
+          test "$GITHUB_REF" = refs/heads/main
+          test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-combined-performance
+      - name: Retain local smoke build identities without publishing
+        run: |
+          docker image inspect foodtech-sdf:trial-mock foodtech-sdf:trial-python foodtech-sdf:trial-browser \
+            --format '{{json .Id}} {{json .Size}} {{json .Os}} {{json .Architecture}} {{json .Config.User}}' \
+            > "$RUNNER_TEMP/private-clock-build-identities.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: performance-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/performance-context.json
+            ${{ runner.temp }}/private-clock-build-identities.txt
+          if-no-files-found: error
+          retention-days: 7
+
   probes:
+    if: inputs.operation == 'inspect' || inputs.operation == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -43,6 +93,8 @@ jobs:
       EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
       TRIAL_RUN: ${{ inputs.trial_run }}
       EXPECTED_WORKLOAD_SHA256: ${{ inputs.expected_workload_sha256 }}
+      CLOCK_MODE: ${{ inputs.clock_mode }}
+      EXPECTED_CONTEXT_SHA256: ${{ inputs.expected_context_sha256 }}
       TOOL: infra/tools/combined_performance/combined
     steps:
       - name: Require manual trusted main context
@@ -79,49 +131,8 @@ jobs:
             else export PUBLISH_ROLE_ARN="$MAINTENANCE_ROLE"; fi
             python3 infra/scripts/performance_publish.py target
           done
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/build-combined-performance
         if: inputs.operation == 'publish'
-        with:
-          node-version-file: .node-version
-      - uses: actions/setup-dotnet@v6
-        if: inputs.operation == 'publish'
-        with:
-          global-json-file: global.json
-      - uses: astral-sh/setup-uv@v10.3.2
-        if: inputs.operation == 'publish'
-        with:
-          version: '0.12.17'
-          python-version: '3.12'
-      - name: Reproduce frozen synthetic corpus from tracked fixtures
-        if: inputs.operation == 'publish'
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts
-          uv sync --locked --no-dev --package foodtech-contracts
-          dotnet restore apps/mock-control/MockControl.csproj --locked-mode
-          dotnet build apps/mock-control/MockControl.csproj --no-restore --configuration Release
-          uv run --no-sync python "$TOOL/freeze-workload.py" "$TRIAL_RUN" dotnet \
-            apps/mock-control/bin/Release/net10.0/MockControl.dll fixtures "$RUNNER_TEMP/performance-corpus"
-          test "$(cat "$RUNNER_TEMP/performance-corpus/frozen-workload.sha256")" = "$EXPECTED_WORKLOAD_SHA256"
-          uv run --no-sync python "$TOOL/prepare-image-context.py" "$GITHUB_WORKSPACE" \
-            "$RUNNER_TEMP/performance-context" "$RUNNER_TEMP/performance-corpus" > "$RUNNER_TEMP/performance-context.json"
-      - uses: docker/setup-buildx-action@v3
-        if: inputs.operation == 'publish'
-      - name: Build and smoke-test all probes before obtaining AWS credentials
-        if: inputs.operation == 'publish'
-        run: |
-          set -euo pipefail
-          for target in trial-mock trial-python trial-browser; do
-            docker buildx build --load --platform linux/amd64 --target "$target" \
-              --label "org.opencontainers.image.source=https://github.com/davidots429/foodtech" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              --tag "foodtech-sdf:$target" "$RUNNER_TEMP/performance-context"
-            test "$(docker image inspect --format '{{.Config.User}}' "foodtech-sdf:$target")" = "10001:10001"
-          done
-          run=(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
-          "${run[@]}" --entrypoint sh foodtech-sdf:trial-mock -c 'test -s /app/MockControl.dll && test -s /app/trial-fixtures/normal.json'
-          "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import boto3,httpx,uvicorn,foodtech_collection_adapter,foodtech_standardization_worker,foodtech_business_api'
-          "${run[@]}" --entrypoint sh foodtech-sdf:trial-browser -c 'chromium --version && command -v certutil && /app/.venv/bin/python -c "import aiohttp"'
       - name: Obtain repository-scoped Mock publishing credentials
         if: inputs.operation == 'publish'
         uses: aws-actions/configure-aws-credentials@v6.3.1
