@@ -1,0 +1,57 @@
+name: Build combined performance probes
+description: Build and smoke-test the reviewed synthetic probes on the runner
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version-file: .node-version
+    - uses: actions/setup-dotnet@v6
+      with:
+        global-json-file: global.json
+    - uses: astral-sh/setup-uv@v10.3.2
+      with:
+        version: '0.12.17'
+        python-version: '3.12'
+    - name: Reproduce frozen synthetic corpus from tracked fixtures
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+        npm ci --ignore-scripts
+        uv sync --locked --no-dev --package foodtech-contracts
+        dotnet restore apps/mock-control/MockControl.csproj --locked-mode
+        dotnet build apps/mock-control/MockControl.csproj --no-restore --configuration Release
+        uv run --no-sync python "$TOOL/freeze-workload.py" "$TRIAL_RUN" dotnet \
+          apps/mock-control/bin/Release/net10.0/MockControl.dll fixtures "$RUNNER_TEMP/performance-corpus"
+        test "$(cat "$RUNNER_TEMP/performance-corpus/frozen-workload.sha256")" = "$EXPECTED_WORKLOAD_SHA256"
+        uv run --no-sync python "$TOOL/prepare-image-context.py" "$GITHUB_WORKSPACE" \
+          "$RUNNER_TEMP/performance-context" "$RUNNER_TEMP/performance-corpus" "$CLOCK_MODE" > "$RUNNER_TEMP/performance-context.json"
+        if [[ "$CLOCK_MODE" == private-v1 ]]; then
+          [[ "$EXPECTED_CONTEXT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          python3 -c 'import json,os,sys; x=json.load(open(sys.argv[1])); assert x["clockMode"]=="private-v1" and x["contextTreeSha256"]==os.environ["EXPECTED_CONTEXT_SHA256"]' "$RUNNER_TEMP/performance-context.json"
+        fi
+    - uses: docker/setup-buildx-action@v3
+    - name: Build and smoke-test all probes before obtaining AWS credentials
+      shell: bash
+      run: |
+        set -euo pipefail
+        for target in trial-mock trial-python trial-browser; do
+          docker buildx build --load --platform linux/amd64 --target "$target" \
+            --label "org.opencontainers.image.source=https://github.com/davidots429/foodtech" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "foodtech-sdf:$target" "$RUNNER_TEMP/performance-context"
+          test "$(docker image inspect --format '{{.Config.User}}' "foodtech-sdf:$target")" = "10001:10001"
+        done
+        run=(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
+        "${run[@]}" --entrypoint sh foodtech-sdf:trial-mock -c 'test -s /app/MockControl.dll && test -s /app/trial-fixtures/normal.json'
+        "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import boto3,httpx,uvicorn,foodtech_collection_adapter,foodtech_standardization_worker,foodtech_business_api'
+        "${run[@]}" --entrypoint sh foodtech-sdf:trial-browser -c 'chromium --version && command -v certutil && /app/.venv/bin/python -c "import aiohttp"'
+        if [[ "$CLOCK_MODE" == private-v1 ]]; then
+          for target in trial-python trial-browser; do
+            test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "foodtech-sdf:$target")" = '["python","/app/combined/fargate-clock-entry.py"]'
+            "${run[@]}" --entrypoint python "foodtech-sdf:$target" -c 'import runpy; p=runpy.run_path("/app/combined/fargate-clock-entry.py"); assert p["scoped_role"]({"FOODTECH_TRIAL_PROFILE":"worker","AWS_EXECUTION_ENV":"AWS_ECS_FARGATE","TRIAL_PHASE":"burst"})=="worker-burst"'
+          done
+          "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import runpy; runpy.run_path("/app/combined/clock-audit-task-entry.py")'
+        fi
