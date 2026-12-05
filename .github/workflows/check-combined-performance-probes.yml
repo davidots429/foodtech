@@ -1,0 +1,48 @@
+name: Check combined performance probe images
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/check-combined-performance-probes.yml
+      - .github/actions/build-combined-performance/**
+      - infra/tools/combined_performance/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/check-combined-performance-probes.yml
+      - .github/actions/build-combined-performance/**
+      - infra/tools/combined_performance/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foodtech-combined-performance-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SOURCE_SHA: ${{ github.sha }}
+      TRIAL_RUN: 8eb5d7e1-68f1-4c2d-b492-b7fe78615301
+      CLOCK_MODE: private-v1
+      TOOL: infra/tools/combined_performance/combined
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-combined-performance
+        with:
+          ci-verify-only: 'true'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: combined-performance-image-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/performance-context.json
+          if-no-files-found: error
+          retention-days: 7
