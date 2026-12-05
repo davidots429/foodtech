@@ -1,5 +1,9 @@
 name: Build combined performance probes
 description: Build and smoke-test the reviewed synthetic probes on the runner
+inputs:
+  ci-verify-only:
+    description: Assemble a fresh synthetic corpus in unprivileged CI instead of using publication pins
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -15,20 +19,33 @@ runs:
         python-version: '3.12'
     - name: Reproduce frozen synthetic corpus from tracked fixtures
       shell: bash
+      env:
+        CI_VERIFY_ONLY: ${{ inputs.ci-verify-only }}
       run: |
         set -euo pipefail
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+        case "$CI_VERIFY_ONLY" in
+          false) [[ "$EXPECTED_WORKLOAD_SHA256" =~ ^[a-f0-9]{64}$ ]] ;;
+          true)
+            [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]
+            test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+            test "$CLOCK_MODE" = private-v1
+            ;;
+          *) exit 2 ;;
+        esac
         npm ci --ignore-scripts
         uv sync --locked --no-dev --package foodtech-contracts
         dotnet restore apps/mock-control/MockControl.csproj --locked-mode
         dotnet build apps/mock-control/MockControl.csproj --no-restore --configuration Release
         uv run --no-sync python "$TOOL/freeze-workload.py" "$TRIAL_RUN" dotnet \
           apps/mock-control/bin/Release/net10.0/MockControl.dll fixtures "$RUNNER_TEMP/performance-corpus"
-        test "$(cat "$RUNNER_TEMP/performance-corpus/frozen-workload.sha256")" = "$EXPECTED_WORKLOAD_SHA256"
+        if [[ "$CI_VERIFY_ONLY" == false ]]; then
+          test "$(cat "$RUNNER_TEMP/performance-corpus/frozen-workload.sha256")" = "$EXPECTED_WORKLOAD_SHA256"
+        fi
         uv run --no-sync python "$TOOL/prepare-image-context.py" "$GITHUB_WORKSPACE" \
           "$RUNNER_TEMP/performance-context" "$RUNNER_TEMP/performance-corpus" "$CLOCK_MODE" > "$RUNNER_TEMP/performance-context.json"
-        if [[ "$CLOCK_MODE" == private-v1 ]]; then
+        if [[ "$CLOCK_MODE" == private-v1 && "$CI_VERIFY_ONLY" == false ]]; then
           [[ "$EXPECTED_CONTEXT_SHA256" =~ ^[a-f0-9]{64}$ ]]
           python3 -c 'import json,os,sys; x=json.load(open(sys.argv[1])); assert x["clockMode"]=="private-v1" and x["contextTreeSha256"]==os.environ["EXPECTED_CONTEXT_SHA256"]' "$RUNNER_TEMP/performance-context.json"
         fi
@@ -45,7 +62,11 @@ runs:
           test "$(docker image inspect --format '{{.Config.User}}' "foodtech-sdf:$target")" = "10001:10001"
         done
         run=(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges)
-        "${run[@]}" --entrypoint sh foodtech-sdf:trial-mock -c 'test -s /app/MockControl.dll && test -s /app/trial-fixtures/normal.json'
+        "${run[@]}" --entrypoint sh foodtech-sdf:trial-mock -ec '
+          test -s /app/MockControl.dll
+          dotnet /app/MockControl.dll simulate-jeyuk --fixture /app/trial-fixtures/normal.json --output /trial-scratch/ci-probe.ndjson
+          test "$(wc -l < /trial-scratch/ci-probe.ndjson)" -eq 30
+        '
         "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import boto3,httpx,uvicorn,foodtech_collection_adapter,foodtech_standardization_worker,foodtech_business_api'
         "${run[@]}" --entrypoint sh foodtech-sdf:trial-browser -c 'chromium --version && command -v certutil && /app/.venv/bin/python -c "import aiohttp"'
         if [[ "$CLOCK_MODE" == private-v1 ]]; then
