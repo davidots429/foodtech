@@ -355,11 +355,22 @@ def get_store() -> AuthStore:
     return _store(os.getenv("FOODTECH_AUTH_TABLE", ""))
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
+def _surface_store(name: str, *, admin: bool) -> AuthStore:
+    return DynamoAuthStore(name, customer_namespace=not admin, admin_namespace=admin)
+
+
 def get_customer_store() -> AuthStore:
-    return DynamoAuthStore(CUSTOMER_AUTH_TABLE, customer_namespace=True)
+    from .runtime_tables import runtime_tables
+
+    return _surface_store(runtime_tables().auth, admin=False)
 
 
-@lru_cache(maxsize=1)
 def get_admin_store() -> AuthStore:
-    return DynamoAuthStore(CUSTOMER_AUTH_TABLE, admin_namespace=True)
+    from .runtime_tables import runtime_tables
+
+    return _surface_store(runtime_tables().auth, admin=True)
+
+# Both surface factories cache by table name, not by the process's first profile.
+get_customer_store.cache_clear = _surface_store.cache_clear
+get_admin_store.cache_clear = _surface_store.cache_clear

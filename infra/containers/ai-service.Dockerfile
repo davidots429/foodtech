@@ -1,9 +1,19 @@
+# syntax=docker/dockerfile:1
 FROM python:3.12-slim-trixie AS base
-# DSA-6657-1: use Debian 13's security update, without unstable repositories.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
-    && dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
-    && rm -rf /var/lib/apt/lists/*
+# Apply Debian stable security updates DSA-6657-1 and DSA-6682-1.
+RUN set -eu; \
+    packages="$(dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Status}\n')"; \
+    installed="$(printf '%s\n' "$packages" | awk '$3 == "installed" && $2 == "openssl" {print $1}')"; \
+    test -n "$installed"; \
+    set -- $installed; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends --only-upgrade libzstd1 "$@"; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1'; \
+    for pkg do \
+      dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$pkg")" ge '3.5.10-1~deb13u1'; \
+    done; \
+    python -c 'import re,ssl; m=re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)",ssl.OPENSSL_VERSION); assert m and tuple(map(int,m.groups())) >= (3,5,10), ssl.OPENSSL_VERSION'; \
+    rm -rf /var/lib/apt/lists/*
 
 FROM base AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /uvx /bin/
@@ -30,5 +40,13 @@ COPY infra/containers/ai_service_entrypoint.py /app/ai_service_entrypoint.py
 COPY infra/containers/tonkatsu_transport_probe.py /app/tonkatsu_transport_probe.py
 RUN install -d -m 0700 -o 10001 -g 10001 /run/foodtech-tls
 VOLUME ["/run/foodtech-tls"]
+# Trixie has no DSA fix for four local util-linux findings. These
+# launchers never mount or enter namespaces. Remove the executable paths
+# from the final image while preserving Debian's package ownership metadata.
+RUN set -eu; \
+    for directory in /bin /sbin /usr/bin /usr/sbin; do \
+      for binary in mount umount nsenter; do rm -f "$directory/$binary"; done; \
+    done; \
+    for binary in mount umount nsenter; do ! command -v "$binary"; done
 USER 10001:10001
 ENTRYPOINT ["python", "/app/ai_service_entrypoint.py"]

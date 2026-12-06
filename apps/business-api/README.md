@@ -831,3 +831,19 @@ BFF clientAuth 인증서의 SAN URI는 `urn:foodtech:service:business-api`, Gate
 세션과 일회성 로그인은 `ADMIN#SESSION#` 및 `ADMIN#FLOW#` 키를 사용하고 계정
 상태는 공유 인증 표에서 확인한다. 실제 시연 연결에는 전용 실행 역할과 관리자
 HTTPS 프록시 구성이 필요하다.
+
+### 격리된 시연 데이터 프로파일
+
+기존 main 이미지를 같은 방식으로 빌드합니다. Customer Core와 Admin 런처에만
+`FOODTECH_RUNTIME_DATA_PROFILE=isolated-demo`와 동일한
+`FOODTECH_RUNTIME_DEMO_NAME=public48`처럼 짧은 이름을 지정합니다.
+`FOODTECH_AUTH_TABLE`, `FOODTECH_TIER_TABLE` 및 조리 기능을 연결할 때
+`FOODTECH_CUSTOMER_CORE_COOKING_TABLE`은 각각
+`foodtech-auth-sessions-demo-<이름>`, `foodtech-tier-requests-demo-<이름>`,
+`foodtech-cooking-jobs-demo-<이름>`과 정확히 일치해야 합니다.
+개발용 이름·다른 시연의 이름·누락된 인증 또는 티어 설정은 시작 전에 거부합니다.
+프로파일을 지정하지 않은 기존 개발 런타임은 기존 테이블을 유지합니다.
+
+시연에는 별도 Cognito Pool, App Client, 갱신 암호화 키 및 ECS 역할을 사용합니다.
+이 프로파일은 개발용 서비스에 연결되는 외부 실행·등록기·로컬 챗 모델·Identity Link·
+계정 탈퇴 Job·관리자 모델 시험을 시작할 수 없습니다.
