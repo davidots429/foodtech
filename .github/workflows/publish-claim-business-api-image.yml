@@ -83,6 +83,12 @@ jobs:
         run: |
           set -euo pipefail
           image="foodtech-claim-business-api:$TAG"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint sh "$image" -ec '
+            dpkg --compare-versions "$(dpkg-query -W -f="\${Version}" passwd)" ge "1:4.17.4-2+deb13u1"
+            for bin in mount umount nsenter; do
+              if command -v "$bin"; then exit 1; fi
+            done
+          '
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "$image" -c "from foodtech_business_api.main import app; assert '/api/customer/ai/external/preview' in app.openapi()['paths']"
           status=0
           output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint python "$image" -m foodtech_business_api.serve_claim_business_api 2>&1) || status=$?
