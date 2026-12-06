@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from foodtech_contracts.recommendation_output import combi_recommendation_schema
+from foodtech_contracts.inference_limits import MAX_OLLAMA_OUTPUT_TOKENS
 
 from .customer_chat_inference import (
     CHAT_SYSTEM, MODEL as CUSTOMER_CHAT_MODEL, CustomerChatInferenceTLS, customer_chat_history,
@@ -14,34 +14,7 @@ from .customer_chat_inference import (
 from .tonkatsu_ollama_tls import TonkatsuInferenceTLS
 
 TONKATSU_INFERENCE_MODEL = "llama3.1:8b"
-OLLAMA_OPTIONS = {"num_ctx": 4096, "num_predict": 128}
-
-
-def _request_options(body: dict) -> dict:
-    """Allow room for an exact Combi pan list without widening other model calls."""
-    schema = body.get("format")
-    if not isinstance(schema, dict) or body.get("model") != "llama3.1:8b":
-        return OLLAMA_OPTIONS
-    try:
-        fields = schema["properties"]
-        positions = fields["pan_positions"]
-        pans = positions["maxItems"]
-        racks = positions["items"]["properties"]["rack"]["maximum"]
-        if "effective_water_ratio" in fields:
-            assumed = combi_recommendation_schema("RICE", rack_count=racks, pan_count=pans, humidity_available=True)
-        else:
-            assumed = combi_recommendation_schema(
-                "MACKEREL", rack_count=racks, pan_count=pans,
-                humidity_available=fields["transition_duration_seconds"]["minimum"] != 180,
-            )
-        if json.dumps(schema, sort_keys=True, separators=(",", ":")) != json.dumps(
-            assumed, sort_keys=True, separators=(",", ":")
-        ):
-            return OLLAMA_OPTIONS
-    except (KeyError, TypeError, ValueError, RecursionError):
-        return OLLAMA_OPTIONS
-    # Each additional position has two keys, separators and bounded integers.
-    return {**OLLAMA_OPTIONS, "num_predict": OLLAMA_OPTIONS["num_predict"] + 18 * pans}
+OLLAMA_OPTIONS = {"num_ctx": 4096, "num_predict": MAX_OLLAMA_OUTPUT_TOKENS}
 
 
 class OllamaFailure(Exception):
@@ -102,7 +75,7 @@ class OllamaClient:
                                          transport=self.transport, verify=self.verify, follow_redirects=False) as client:
                 async with client.stream(
                     "POST", f"{self.base_url}/api/{endpoint}", headers={"Accept-Encoding": "identity"},
-                    json={**body, "stream": False, "options": OLLAMA_OPTIONS if self.private else _request_options(body)},
+                    json={**body, "stream": False, "options": OLLAMA_OPTIONS},
                 ) as response:
                     if self.customer_chat_relay and response.status_code == 504:
                         raise OllamaFailure("OLLAMA_TIMEOUT")

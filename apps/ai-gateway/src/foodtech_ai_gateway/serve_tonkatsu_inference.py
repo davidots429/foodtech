@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 import uvicorn
 
 from .combi_tls import client_leaf_pin, pinned_http_protocol
-from .ollama import OllamaClient, OllamaFailure, TONKATSU_INFERENCE_MODEL
+from .ollama import OllamaClient, OllamaFailure, OLLAMA_OPTIONS, TONKATSU_INFERENCE_MODEL
 from .recommendation_generation import tonkatsu_model_request
 
 CLIENT_URI = "urn:foodtech:service:tonkatsu-gateway-inference"
@@ -44,7 +44,7 @@ def inference_server_config(*, server_cert, server_key, client_ca, client_certif
             body = json.loads(raw)
             if (type(body) is not dict or set(body) != {"model", "messages", "format", "stream", "options"}
                     or body["model"] != TONKATSU_INFERENCE_MODEL or body["stream"] is not False
-                    or body["options"] != {"num_ctx": 4096, "num_predict": 128}
+                    or body["options"] != OLLAMA_OPTIONS
                     or not tonkatsu_model_request(body["messages"], body["format"])):
                 raise ValueError
         except (ValueError, UnicodeError, RecursionError):

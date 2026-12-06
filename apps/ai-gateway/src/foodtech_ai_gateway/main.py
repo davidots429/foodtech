@@ -17,6 +17,8 @@ from .service import GatewayService
 from .provider import LiteLLMProvider
 from .vault import DynamoCredentialVault
 from .claim_check_queue import ClaimConflict
+from foodtech_contracts.public_demo import external_demo_allowed
+
 from .external_flow import ExternalFlow, ExternalFlowError, FIXTURE_PROMPT
 from .downgrade_flow import DowngradeFlow, DowngradeError
 from foodtech_contracts.recipe_execution_scope import recipe_execution_observation_payload, recipe_execution_status_payload
@@ -146,7 +148,9 @@ class DowngradeConfirm(PriorBinding):
     comparison_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-def _external_enabled() -> None:
+def _external_enabled(subject: str) -> None:
+    if not external_demo_allowed(subject):
+        raise HTTPException(403, "EXTERNAL_DEMO_NOT_ALLOWED")
     if os.getenv("FOODTECH_EXTERNAL_EXECUTION_ENABLED") != "true":
         raise HTTPException(503, "EXTERNAL_EXECUTION_DISABLED")
 
@@ -418,7 +422,7 @@ async def downgrade_confirm(request: Request, quote_id: UUID, body: DowngradeCon
 @app.post("/internal/ai/external/preview", status_code=201)
 async def external_preview(request: Request, body: ExternalPreview) -> dict:
     _internal(request)
-    _external_enabled()
+    _external_enabled(body.tenant_id)
     try:
         return ExternalFlow(_service(request).registry).preview(
             body.tenant_id, body.model_id, body.credential_id)
@@ -429,7 +433,7 @@ async def external_preview(request: Request, body: ExternalPreview) -> dict:
 @app.post("/internal/ai/external/quotes/{quote_id}/confirm")
 async def external_confirm(request: Request, quote_id: str, body: ExternalConfirm) -> dict:
     _internal(request)
-    _external_enabled()
+    _external_enabled(body.tenant_id)
     service = _service(request)
     build_intake = getattr(request.app.state, "external_claim_intake_factory", None)
     if build_intake is not None:

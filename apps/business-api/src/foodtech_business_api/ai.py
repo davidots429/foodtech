@@ -16,6 +16,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from .auth import _csrf, _session
+from .public_demo import demo_reply, require_demo_presenter
+from foodtech_contracts.public_demo import public_demo_mode
 from .external_status_events import CHECK_TIMEOUT_SECONDS, ExternalStatus, status_event_stream
 from .recipe_candidate_jobs import CandidateJobRequest
 from foodtech_contracts.recipe_execution_scope import validate_recipe_status_payload
@@ -556,6 +558,8 @@ async def _invoke_local(tenant_id: str, prompt: str | None = None, *, messages: 
 async def local_guidance(request: Request, body: GuidanceRequest) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
+    if public_demo_mode():
+        return JSONResponse(demo_reply(body.prompt), headers={"Cache-Control": "no-store"})
     if hasattr(request.app.state, "customer_local_chat"):
         raise HTTPException(503, "AI_TEMPORARILY_UNAVAILABLE")
     return await _invoke_local(session.subject, body.prompt)
@@ -567,6 +571,8 @@ async def local_chat(request: Request, body: ChatRequest):
     _csrf(request, session)
     if sum(len(message.content) for message in body.messages) > 3400:
         raise HTTPException(422, "대화가 너무 깁니다. 이전 대화를 지우고 다시 질문해 주세요.")
+    if public_demo_mode():
+        return JSONResponse(demo_reply(body.messages[-1].content), headers={"Cache-Control": "no-store"})
     messages = [message.model_dump() for message in body.messages]
     state = request.app.state
     if hasattr(state, "customer_local_chat"):
@@ -580,6 +586,11 @@ async def local_chat(request: Request, body: ChatRequest):
 
 @router.post("/cooking-chat")
 async def cooking_chat(request: Request, body: CookingChatRequest) -> dict:
+    if public_demo_mode():
+        from .cooking import _read
+        session, *_ = await _read(request, str(body.job_id), write=True)
+        _csrf(request, session)
+        return JSONResponse(demo_reply(body.messages[-1].content), headers={"Cache-Control": "no-store"})
     if hasattr(request.app.state, "customer_local_chat"):
         session = await _session(request, "customer")
         _csrf(request, session)
@@ -613,6 +624,7 @@ async def cooking_chat(request: Request, body: CookingChatRequest) -> dict:
 @external_router.post("/external/preview", status_code=201)
 async def external_preview(request: Request, body: ExternalPreviewRequest) -> dict:
     session = await _session(request, "customer")
+    require_demo_presenter(session.subject)
     _csrf(request, session)
     try:
         url, connection = _external_gateway_connection()
@@ -629,6 +641,7 @@ async def external_preview(request: Request, body: ExternalPreviewRequest) -> di
 @external_router.post("/external/quotes/{quote_id}/confirm")
 async def external_confirm(request: Request, quote_id: str, body: ExternalConfirmRequest) -> JSONResponse:
     session = await _session(request, "customer")
+    require_demo_presenter(session.subject)
     _csrf(request, session)
     if len(quote_id) != 36:
         raise HTTPException(400, "견적 ID가 올바르지 않습니다.")
@@ -668,6 +681,7 @@ async def _external_execution_status(execution_id: str, tenant_id: str) -> Exter
 @external_router.get("/executions/{execution_id}/status")
 async def execution_status(request: Request, execution_id: str) -> JSONResponse:
     session = await _session(request, "customer")
+    require_demo_presenter(session.subject)
     if len(execution_id) != 36:
         raise HTTPException(400, "실행 ID가 올바르지 않습니다.")
     status = await _external_execution_status(execution_id, session.subject)
@@ -681,12 +695,14 @@ async def external_status_events(request: Request, execution_id: UUID) -> Stream
 
     async def authorize():
         current = await _session(request, "customer")
+        require_demo_presenter(current.subject)
         if (current.subject, current.epoch) != (session.subject, session.epoch):
             raise HTTPException(401, "세션 권한이 회수되었습니다.")
 
     try:
         async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
             session = await _session(request, "customer")
+            require_demo_presenter(session.subject)
             initial = await load()
     except (TimeoutError, BotoCoreError, ClientError):
         raise HTTPException(503, "실행 상태를 읽지 못했습니다.") from None

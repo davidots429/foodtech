@@ -471,6 +471,10 @@ async def admin_totp(request: Request, body: dict) -> Response:
 
 
 async def _session(request: Request, surface: str, *, allow_expired_access: bool = False) -> Session:
+    from foodtech_contracts.public_demo import public_demo_mode, public_demo_open
+
+    if public_demo_mode() and not public_demo_open():
+        raise HTTPException(401, "시연 기간이 종료되었습니다.", headers={"Cache-Control": "no-store"})
     app_state = getattr(request.scope.get("app"), "state", None)
     claim_settings = getattr(app_state, "claim_customer_session_settings", None)
     admin_settings = getattr(app_state, "admin_session_settings", None)
@@ -633,6 +637,11 @@ async def me(surface: str, request: Request) -> Response:
     if surface == "customer" and hasattr(request.app.state, "customer_local_chat"):
         capabilities["local_chat_enabled"] = request.app.state.customer_local_chat is not None
         capabilities["cooking_chat_enabled"] = False
+    from foodtech_contracts.public_demo import external_demo_allowed, public_demo_mode
+
+    if surface == "customer" and public_demo_mode():
+        capabilities.update(local_chat_enabled=True, cooking_chat_enabled=True, chat_mode="DEMO",
+                            external_ai_enabled=external_demo_allowed(session.subject))
     if surface == "admin" and getattr(request.app.state, "admin_model_trial_store", None) is not None:
         capabilities["model_trial_enabled"] = True
     response = JSONResponse({"email": session.email, "surface": session.surface, "csrf": session.csrf,

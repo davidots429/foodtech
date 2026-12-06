@@ -4,18 +4,20 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_UP
 from uuid import uuid4
 
+from foodtech_contracts.inference_limits import external_output_tokens
+from foodtech_contracts.public_demo import public_demo_mode
+
 from .policy import Consent, Credential, Execution, Feature, Model, Tier, _active
 from .registry import DynamoRegistry, RegistryConflict
 
 
-NOTICE_VERSION = "synthetic-external-v1"
+NOTICE_VERSION = "synthetic-external-v2"
 FIXTURE_ID = "synthetic-general-guide-v1"
 FIXTURE_PROMPT = (
     "This is a synthetic cooking example with no real person, recipe, device or business data. "
     "Briefly explain why a kitchen operator should check a suggested cooking condition "
     "before applying it. Do not issue device commands."
 )
-MAX_OUTPUT_TOKENS = 128
 QUOTE_LIFETIME = timedelta(minutes=5)
 USD_QUANTUM = Decimal("0.000001")
 
@@ -29,6 +31,7 @@ class ExternalFlowError(Exception):
 def _usable(model: Model | None, credential: Credential | None, tenant_id: str) -> bool:
     return bool(_active(model) and model and not model.local and
                 model.provider in {"openai", "google", "anthropic"} and
+                (not public_demo_mode() or model.provider == "openai") and
                 model.tier in {Tier.TIER_1, Tier.TIER_2, Tier.TIER_3} and
                 credential and credential.tenant_id == tenant_id and
                 credential.provider == model.provider and credential.state == "ACTIVE" and
@@ -47,7 +50,7 @@ def _ceiling(model: Model) -> Decimal:
     # UTF-8 bytes are an upper bound on ordinary text tokens; the extra space
     # covers request framing. The rates are administrator-approved ceilings.
     input_tokens = len(FIXTURE_PROMPT.encode("utf-8")) * 2 + 64
-    cost = (input_rate * input_tokens + output_rate * MAX_OUTPUT_TOKENS)
+    cost = (input_rate * input_tokens + output_rate * external_output_tokens(model.provider))
     return max(USD_QUANTUM, cost.quantize(USD_QUANTUM, rounding=ROUND_UP))
 
 
@@ -92,7 +95,7 @@ class ExternalFlow:
         self.registry.begin_request()
         quote = self.registry.quote(quote_id)
         if not quote or quote["tenant_id"] != tenant_id or quote["state"] != "OPEN" or \
-                quote["notice_version"] != notice_version or \
+                quote["notice_version"] != notice_version or notice_version != NOTICE_VERSION or \
                 quote["fixture_id"] != FIXTURE_ID or \
                 quote["expires"] <= int(datetime.now(timezone.utc).timestamp()):
             raise ExternalFlowError("QUOTE_UNAVAILABLE")

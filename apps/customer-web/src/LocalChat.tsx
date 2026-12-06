@@ -5,8 +5,8 @@ type Message = { role: "user" | "assistant"; content: string; contextVersion?: n
 type Outcome = { execution_id: string; state: string; response_text: string | null; error_code: string | null;
   context_job_version?: number; context_process_view?: string };
 
-export function LocalChat({ csrf, jobId, onSessionEnded }: {
-  csrf: string; jobId?: string; onSessionEnded: (csrf: string) => void;
+export function LocalChat({ csrf, jobId, demoMode = false, onSessionEnded }: {
+  csrf: string; jobId?: string; demoMode?: boolean; onSessionEnded: (csrf: string) => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
@@ -86,10 +86,12 @@ export function LocalChat({ csrf, jobId, onSessionEnded }: {
 
   return <section className="chat" aria-label={jobId ? "현재 조리작업 상담" : "조리 상담 챗봇"}>
     <div className="section-heading"><h2>{jobId ? "현재 작업 상담" : "조리 상담 챗봇"}</h2>
-      <span className="tag">로컬 AI</span></div>
-    <p className="small">화면의 대화 내역은 새로고침하면 사라집니다. 최근 대화는 답변 생성을 위해 전송되며, 생성된 답변은 실행 결과로 저장됩니다.</p>
+      <span className="tag">{demoMode ? "시연용 응답" : "로컬 AI"}</span></div>
+    <p className="small">{demoMode
+      ? "실제 모델을 호출하지 않고 준비된 시연용 응답을 표시합니다. 화면의 대화 내역은 새로고침하면 사라집니다."
+      : "화면의 대화 내역은 새로고침하면 사라집니다. 최근 대화는 답변 생성을 위해 전송되며, 생성된 답변은 실행 결과로 저장됩니다."}</p>
     <p className="small">답변은 운영자 검토용 권고입니다. 장비 설정을 자동 변경하지 않으며 안전 이상은 현장에서 확인해야 합니다.</p>
-    {jobId && <p className="small">질문할 때 이 작업의 합성 공정·안전·평가 상태와 버전을 로컬 AI에 전달합니다. 답변은 판정이나 검증된 설정 권고가 아니며 이후 작업 상태가 바뀔 수 있습니다.</p>}
+    {jobId && !demoMode && <p className="small">질문할 때 이 작업의 합성 공정·안전·평가 상태와 버전을 로컬 AI에 전달합니다. 답변은 판정이나 검증된 설정 권고가 아니며 이후 작업 상태가 바뀔 수 있습니다.</p>}
     <div className="chat-messages" role="log" aria-label="챗봇 대화" aria-live="polite">
       {messages.length === 0 && !pending && <p className="muted">예: 합성 돈까스 작업에서 온도 경고를 어떻게 확인하나요?</p>}
       {messages.map((message, index) => <div className={`chat-message ${message.role}`} key={index}>
@@ -98,7 +100,7 @@ export function LocalChat({ csrf, jobId, onSessionEnded }: {
         {message.contextVersion !== undefined && <small>조회한 작업 v{message.contextVersion} · {message.contextView === "LATEST_RESTATED" ? "최신 파생 공정 판정" : "최초 처리 공정 판정"}</small>}
       </div>)}
       {pending && <><div className="chat-message user"><strong>나</strong><p>{pending}</p></div>
-        <p className="muted" role="status">답변을 생성하고 있습니다…</p></>}
+        <p className="muted" role="status">{demoMode ? "시연용 응답을 불러오고 있습니다…" : "답변을 생성하고 있습니다…"}</p></>}
       <div ref={end} />
     </div>
     <form className="chat-form" onSubmit={send}>
