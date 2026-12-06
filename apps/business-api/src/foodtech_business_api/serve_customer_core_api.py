@@ -8,15 +8,16 @@ from fastapi import HTTPException, Request
 
 from .ai import CUSTOMER_AI_PREFIX, external_router
 from .auth import Settings
-from .auth_store import CUSTOMER_AUTH_TABLE, get_customer_store
+from .auth_store import get_customer_store
+from .runtime_tables import COOKING_SETTING, DEV_TABLES, check_isolated_services, runtime_tables
 from .cooking_store import get_cooking_store
 from .customer_surface import CustomerSurface
 from .customer_local_chat import CustomerLocalChat
 from .customer_identity_link import CustomerIdentityLink
 from .main import create_app
 
-COOKING_TABLE = "foodtech-cooking-jobs-dev"
-COOKING_STORE_SETTING = "FOODTECH_CUSTOMER_CORE_COOKING_TABLE"
+COOKING_TABLE = DEV_TABLES.cooking
+COOKING_STORE_SETTING = COOKING_SETTING
 COMBI_FILE_SETTING = "FOODTECH_CUSTOMER_CORE_COMBI_FILE_ENABLED"
 COMBI_FILE_OPERATIONS = frozenset({
     "create_meal", "get_meal", "list_meals", "record_rice_preparation", "import_combi_source", "get_combi_source_windows",
@@ -33,7 +34,7 @@ COOKING_OPERATIONS = frozenset({
 
 
 def _cooking_source_mode() -> str:
-    return "PREBOUND" if os.getenv(COOKING_STORE_SETTING) == COOKING_TABLE else "DISABLED"
+    return "PREBOUND" if os.getenv(COOKING_STORE_SETTING) == runtime_tables().cooking else "DISABLED"
 
 
 def _combi_source_mode() -> str:
@@ -53,7 +54,7 @@ def _cooking_store(request: Request):
     job_id = request.path_params.get("job_id")
     if job_id is not None and not re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", job_id):
         raise HTTPException(404, "조리작업을 찾을 수 없습니다.")
-    return get_cooking_store(table_name=COOKING_TABLE)
+    return get_cooking_store(table_name=runtime_tables().cooking)
 
 
 business_app = create_app()
@@ -71,13 +72,18 @@ app = CustomerSurface(
 
 
 def main() -> None:
+    try:
+        tables = runtime_tables()
+        check_isolated_services()
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     cooking_table = os.getenv(COOKING_STORE_SETTING, "")
     if (os.getenv("FOODTECH_STAGE") != "dev"
-            or os.getenv("FOODTECH_AUTH_TABLE") != CUSTOMER_AUTH_TABLE
+            or os.getenv("FOODTECH_AUTH_TABLE") != tables.auth
             or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"
-            or cooking_table not in ("", COOKING_TABLE)):
+            or cooking_table not in ("", tables.cooking)):
         raise SystemExit("Customer API requires the development shared session and principal settings.")
-    if os.getenv(COMBI_FILE_SETTING) == "true" and cooking_table != COOKING_TABLE:
+    if os.getenv(COMBI_FILE_SETTING) == "true" and cooking_table != tables.cooking:
         raise SystemExit("Customer Combi file import requires the development cooking store.")
     try:
         settings = Settings.from_env()

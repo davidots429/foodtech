@@ -14,8 +14,9 @@ from .admin_model_trial import DynamoModelTrialStore, TRIAL_ROUTE, router as mod
 from .auth import AdminSessionSettings, router as auth_router
 from .auth_store import get_admin_store
 from .tier import router as tier_router
+from .runtime_tables import DEV_TABLES, check_isolated_services, runtime_tables
 
-TIER_TABLE = "foodtech-tier-requests-dev"
+TIER_TABLE = DEV_TABLES.tier
 ALLOWED = frozenset({
     ("POST", "/api/auth/admin/password"),
     ("POST", "/api/auth/admin/totp"),
@@ -58,9 +59,14 @@ async def admin_routes(request: Request, call_next):
 
 
 def main() -> None:
+    try:
+        tables = runtime_tables()
+        check_isolated_services()
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     if (os.getenv("FOODTECH_STAGE") != "dev" or os.getenv("FOODTECH_ENVIRONMENT") != "dev"
             or os.getenv("FOODTECH_PRINCIPAL_PROVISIONING_ENABLED") != "true"
-            or os.getenv("FOODTECH_TIER_TABLE") != TIER_TABLE
+            or os.getenv("FOODTECH_TIER_TABLE") != tables.tier
             or not re.fullmatch(
                 r"arn:aws:kms:ap-southeast-2:\d{12}:key/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",
                 os.getenv("FOODTECH_AUTH_REFRESH_KEY_ARN", ""),

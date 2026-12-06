@@ -109,8 +109,14 @@ class AdminSessionSettings:
         web = os.getenv("FOODTECH_ADMIN_WEB", "").rstrip("/")
         admin_id = os.getenv("FOODTECH_ADMIN_CLIENT_ID", "")
         customer_id = os.getenv("FOODTECH_CUSTOMER_CLIENT_ID", "")
+        from .runtime_tables import runtime_tables
+
+        try:
+            admin_auth_table = runtime_tables().auth
+        except ValueError:
+            raise HTTPException(503, "관리자 저장소 설정이 올바르지 않습니다.") from None
         if (os.getenv("FOODTECH_SECURE_COOKIES", "true").lower() != "true"
-                or os.getenv("FOODTECH_AUTH_TABLE") != CUSTOMER_AUTH_TABLE
+                or os.getenv("FOODTECH_AUTH_TABLE") != admin_auth_table
                 or _DEV_COGNITO_ISSUER.fullmatch(issuer) is None
                 or not all(_HTTPS_ORIGIN.fullmatch(origin) for origin in (domain, web))
                 or not all(re.fullmatch(r"[A-Za-z0-9]{1,128}", identifier) for identifier in (admin_id, customer_id))
