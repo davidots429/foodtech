@@ -87,6 +87,8 @@ class RendererProbe:
                             raise ValueError("browser response observation interval too wide")
                         received=[a.lower,b.upper]
                     return row|{"causalTransitionNs":[transition.lower,transition.upper],"causalReceivedNs":received,
+                                "causalAbsentNs":[absent.lower,absent.upper],
+                                "causalVisibleNs":[present.lower,present.upper],
                                 "causalAbsentWidthNs":absent.upper-absent.lower,
                                 "causalVisibleWidthNs":present.upper-present.lower,
                                 "rendererAnchors":len(snapshots),"unqualifiedRendererProbes":skipped}

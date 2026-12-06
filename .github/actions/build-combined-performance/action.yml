@@ -70,6 +70,7 @@ runs:
         "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import boto3,httpx,uvicorn,foodtech_collection_adapter,foodtech_standardization_worker,foodtech_business_api'
         "${run[@]}" --entrypoint sh foodtech-sdf:trial-browser -c 'chromium --version && command -v certutil && /app/.venv/bin/python -c "import aiohttp"'
         if [[ "$CLOCK_MODE" == private-v1 ]]; then
+          python3 "$TOOL/test-private-capture-contract.py"
           for target in trial-python trial-browser; do
             test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "foodtech-sdf:$target")" = '["python","/app/combined/fargate-clock-entry.py"]'
             "${run[@]}" --entrypoint python "foodtech-sdf:$target" -c 'import runpy; p=runpy.run_path("/app/combined/fargate-clock-entry.py"); assert p["scoped_role"]({"FOODTECH_TRIAL_PROFILE":"worker","AWS_EXECUTION_ENV":"AWS_ECS_FARGATE","TRIAL_PHASE":"burst"})=="worker-burst"'

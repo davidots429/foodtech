@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+CAP=runpy.run_path(str(Path(__file__).with_name("capture-contract.py")))
 import ssl
 from tempfile import TemporaryDirectory
 from uuid import UUID
@@ -58,11 +59,11 @@ def publish(result,action,emit):
         return
     doc=result["evidence"]
     rows=doc["rows"]
-    if len(rows)!=doc["expectedSamples"] or not 8<=len(rows)<=12000:
+    if len(rows)!=doc["expectedSamples"] or not 8<=len(rows)<=CAP["SAMPLES"]:
         raise ValueError("incomplete UTC witness batch")
-    for i in range(0,len(rows),24):
+    for i in range(0,len(rows),CAP["ROWS_PER_FRAME"]):
         emit({"kind":"CLOCK_AUDIT_ROWS","run":doc["run"],"epoch":doc["epoch"],"sequenceStart":i+1,
-              "rows":rows[i:i+24]})
+              "rows":rows[i:i+CAP["ROWS_PER_FRAME"]]})
     emit({"kind":"CLOCK_AUDIT_DONE","sha256":result["sha256"],**{k:v for k,v in doc.items() if k!="rows"}})
 
 
