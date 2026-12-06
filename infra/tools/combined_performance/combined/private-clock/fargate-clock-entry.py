@@ -14,6 +14,26 @@ S=runpy.run_path(str(HERE/"fargate-reference-sampler.py"))
 C=runpy.run_path(str(HERE/"cdp-reference-probe.py"))
 
 BASE={"collector","worker","core","chrome"}
+_CHROME_STAGES = frozenset({
+    "FARGATE_ENTRY", "REFERENCE_CAPTURE_START", "REFERENCE_CAPTURE_READY", "REFERENCE_CAPTURE_FINISH",
+    "CHROME_INPUT", "CHROME_CA_IMPORT", "CHROME_PROCESS", "CHROME_CDP",
+    "CHROME_NAVIGATION", "CHROME_ANONYMOUS", "CHROME_OTHER_OWNER", "CHROME_OWNER",
+    "CHROME_RENDERER_SETUP", "CHROME_OBSERVATION", "CHROME_DISPLAY_CHECK", "CHROME_PROFILE_CLEANUP",
+})
+_CHROME_PHASES = frozenset({"normal", "sustained", "burst"})
+
+
+class ChromeStartupStage:
+    def __init__(self):
+        self.code, self.phase = "FARGATE_ENTRY", None
+
+    def __call__(self, code, phase=None):
+        if code not in _CHROME_STAGES or (phase is not None and phase not in _CHROME_PHASES):
+            raise ValueError("unreviewed Chrome diagnostic stage")
+        self.code, self.phase = code, phase
+
+    def report(self, emit):
+        emit({"kind": "BROWSER_STARTUP_STOP", "code": self.code, "phase": self.phase})
 
 
 def load(path):
@@ -45,7 +65,7 @@ class BrowserReference(C["RendererProbe"]):
         return await self.sampler.inline_probe()
 
 
-def attach(runtime,sampler,profile,emit):
+def attach(runtime,sampler,profile,emit,*,startup=None):
     tap=S["ReceiptTap"](profile,sampler,emit)
     runtime.now=tap.now
     runtime.emit_factory=lambda run,role:tap.frame
@@ -64,8 +84,14 @@ def attach(runtime,sampler,profile,emit):
             raise ValueError("task is not the frozen Fargate family")
         emit({"kind":"CAUSAL_CLOCK_SCOPE","run":sampler.run,"clockRole":sampler.role,
               "epoch":sampler.epoch,"taskArn":arn})
+        if startup is not None:
+            startup("REFERENCE_CAPTURE_START")
         with sampler.capture(emit):
+            if startup is not None:
+                startup("REFERENCE_CAPTURE_READY")
             yield arn
+            if startup is not None:
+                startup("REFERENCE_CAPTURE_FINISH")
 
     def resolve(name):
         obj=original_load(name)
@@ -77,6 +103,11 @@ def attach(runtime,sampler,profile,emit):
                 kw["renderer_probe"]=BrowserReference(sampler)
                 return await actual(*a,**kw)
             obj.measure=measure
+            if startup is not None:
+                original_run=obj.run
+                async def run(*a,**kw):
+                    return await original_run(*a,checkpoint=startup,**kw)
+                obj.run=run
         return obj
 
     runtime.K.capture=bound_capture
@@ -94,8 +125,16 @@ def main():
     runtime=load(HERE/"trial-python-runtime.py")
     emit=runtime.emit_factory(run,profile)
     sampler=S["Sampler"](run=run,role=role,epoch=epoch,ip=addr,context=context)
-    attach(runtime,sampler,profile,emit)
-    runtime.main()
+    startup=ChromeStartupStage() if profile=="chrome" else None
+    attach(runtime,sampler,profile,emit,startup=startup)
+    try:
+        runtime.main()
+    except Exception:
+        if startup is not None:
+            # This writer has the frozen run and role but no sampler health dependency.
+            # An unavailable clock must not suppress the diagnostic or reveal raw errors.
+            startup.report(emit)
+        raise
 
 
 if __name__=="__main__":
