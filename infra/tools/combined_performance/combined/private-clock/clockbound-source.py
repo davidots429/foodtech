@@ -7,6 +7,7 @@ boundaries from the same reference process/host. No AWS admission is implied.
 from pathlib import Path
 import re
 import runpy
+CAP=runpy.run_path(str(Path(__file__).with_name("capture-contract.py")))
 
 M=runpy.run_path(str(Path(__file__).with_name("reference-utc-brackets.py")))
 NS=1_000_000_000
@@ -26,7 +27,7 @@ def read_trace(rows,*,epoch,source_sha256,source_verified,max_sample_width_ns,ma
             or type(epoch) is not str or not re.fullmatch(r"[0-9a-f]{32}",epoch)
             or any(type(x) is not int or x<=0 for x in (max_sample_width_ns,max_call_ns))):
         raise ValueError("pinned synchronized ClockBound source required")
-    if (type(expected_samples) is not int or not 2<=expected_samples<=12000
+    if (type(expected_samples) is not int or not 2<=expected_samples<=CAP["SAMPLES"]
             or type(capture_exit) is not int or capture_exit!=0):
         raise ValueError("ClockBound capture did not finish successfully")
     signals=[]

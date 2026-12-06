@@ -32,7 +32,7 @@ def write_requirements(lock,target):
 
 def private_overlay(combined, mock):
     source=P/"private-clock"
-    names=("clock-audit-task-entry.py","fargate-clock-entry.py","fargate-reference-sampler.py","local-clock-transport.py",
+    names=("capture-contract.py","clock-audit-task-entry.py","fargate-clock-entry.py","fargate-reference-sampler.py","local-clock-transport.py",
            "monotonic-causal-bracket.py","event-tape.py","cdp-reference-probe.py","browser-causal-anchor.py",
            "private-reference-audit.py","private-reference-runtime.py","clockbound-source.py","reference-utc-brackets.py",
            "synthetic-customer-app.py","trial-browser.py","jeyuk-browser-observer.js")

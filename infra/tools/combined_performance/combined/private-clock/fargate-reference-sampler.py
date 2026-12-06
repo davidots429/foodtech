@@ -21,7 +21,7 @@ ROLES=frozenset({"collector","worker-normal","worker-sustained","worker-burst","
 DESTINATION=IPv4Network("10.42.0.32/27")
 EPOCH=re.compile(r"[a-f0-9]{32}")
 FIELDS={"TRIAL_CLOCK_CA_PEM":"ca","TRIAL_CLOCK_CLIENT_CERT":"leaf","TRIAL_CLOCK_CLIENT_KEY":"key"}
-TICK=0.035
+TICK_NS=20_000_000
 LIMIT=22000
 
 
@@ -84,13 +84,18 @@ class Sampler:
         self._sequence_gate=asyncio.Lock()
         self._reader,self._writer=await asyncio.wait_for(asyncio.open_connection(ip,p,ssl=self.context,
                       server_hostname="clock.test",limit=256,ssl_handshake_timeout=2),3)
+        deadline=time.monotonic_ns()
         try:
             while True:
                 await self._exchange()
                 self.ready.set()
                 if self.stop.is_set():
                     break
-                await asyncio.sleep(TICK)
+                now=time.monotonic_ns()
+                # Absolute monotonic slots. Never send a backlog after a stall.
+                steps=max(1,(now-deadline)//TICK_NS+1)
+                deadline+=steps*TICK_NS
+                await asyncio.sleep(max(0,deadline-time.monotonic_ns())/1_000_000_000)
         finally:
             self._writer.close()
             await self._writer.wait_closed()

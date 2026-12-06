@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import runpy
+CAP=runpy.run_path(str(Path(__file__).with_name("capture-contract.py")))
 import signal
 import ssl
 import time
@@ -13,7 +14,7 @@ import time
 P=Path(__file__).resolve().parent
 WIRE=runpy.run_path(str(P/"local-clock-transport.py"))
 CB=runpy.run_path(str(P/"clockbound-source.py"))
-MAX_BODY=8_000_000
+MAX_BODY=CAP["MAX_BODY"]
 MAX_SAMPLE_WIDTH=10_000_000
 MAX_CALL=5_000_000
 MAX_BETWEEN_SAMPLES=100_000_000
@@ -21,8 +22,8 @@ ROLES=frozenset({"mock","collector","worker-normal","worker-sustained","worker-b
 
 
 class Capture:
-    def __init__(self,program,epoch,source_sha256,*,program_sha256,max_samples=12000,period_ms=35):
-        if (type(period_ms) is not int or not 10<=period_ms<=50 or not 8<=max_samples<=12000
+    def __init__(self,program,epoch,source_sha256,*,program_sha256,max_samples=CAP["SAMPLES"],period_ms=CAP["PERIOD_MS"]):
+        if (type(period_ms) is not int or not 10<=period_ms<=50 or not 8<=max_samples<=CAP["SAMPLES"]
                 or not re.fullmatch(r"[0-9a-f]{64}",source_sha256)):
             raise ValueError("invalid clock capture bound")
         exe=Path(program)
