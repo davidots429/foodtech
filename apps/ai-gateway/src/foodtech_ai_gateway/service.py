@@ -25,7 +25,6 @@ from .recipe_read_authorization import DynamoRecipeReadAuthorization
 from .provider import LiteLLMProvider, ProviderFailure
 from .vault import DynamoCredentialVault, VaultFailure
 from .external_flow import ExternalFlowError, FIXTURE_PROMPT, _ceiling
-from foodtech_contracts.public_demo import external_demo_allowed, public_demo_mode
 from .recommendation_generation import generate_candidate
 from .jeyuk_recommendation_inputs import build_jeyuk_inputs
 
@@ -468,8 +467,6 @@ class GatewayService:
     async def execute_external(self, caller: Caller, execution_id: str,
                                prompt: str, *, expected_epoch: int | None = None,
                                expires_at: int | None = None) -> ExecutionOutcome:
-        if not external_demo_allowed(caller.tenant_id) or (public_demo_mode() and prompt != FIXTURE_PROMPT):
-            return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_DEMO_NOT_ALLOWED")
         if expires_at is not None and time() >= expires_at:
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXPIRED_RETRY_REQUIRED")
         if not self.vault or not self.provider:
@@ -483,8 +480,6 @@ class GatewayService:
         model = self.registry.model(execution.model_id)
         if not model or model.local or not execution.credential_id:
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_MODEL_REQUIRED")
-        if public_demo_mode() and model.provider != "openai":
-            return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_DEMO_NOT_ALLOWED")
         if prompt == FIXTURE_PROMPT:
             try:
                 # Recheck persisted, potentially queued requests after a
@@ -517,8 +512,6 @@ class GatewayService:
                 raise VaultFailure("CREDENTIAL_NOT_USABLE")
             record = self.vault.read(credential)
             secret = self.vault.decrypt(record)
-            if not external_demo_allowed(caller.tenant_id):
-                return self._close_rejected_dispatch(execution, error_code="EXTERNAL_DEMO_NOT_ALLOWED")
             if expires_at is not None and time() >= expires_at:
                 return self._close_rejected_dispatch(execution, error_code="EXPIRED_RETRY_REQUIRED")
             if credential.expires_at and credential.expires_at <= datetime.now(timezone.utc):

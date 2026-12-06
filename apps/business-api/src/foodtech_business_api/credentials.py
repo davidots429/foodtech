@@ -11,8 +11,6 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .auth import _csrf, _session
-from .public_demo import require_demo_presenter
-from foodtech_contracts.public_demo import public_demo_mode
 
 
 router = APIRouter(prefix="/api/customer/credentials", tags=["credentials"])
@@ -73,8 +71,7 @@ def _connection() -> tuple[str, httpx.AsyncClient]:
 
 @router.get("/transfer-key")
 async def transfer_key(request: Request, response: Response) -> dict:
-    session = await _session(request, "customer")
-    require_demo_presenter(session.subject)
+    await _session(request, "customer")
     try:
         url, connection = _connection()
         async with connection as client:
@@ -90,9 +87,6 @@ async def transfer_key(request: Request, response: Response) -> dict:
 async def register(request: Request, body: EncryptedCredential, response: Response) -> dict:
     session = await _session(request, "customer")
     _csrf(request, session)
-    require_demo_presenter(session.subject)
-    if public_demo_mode() and body.provider != "openai":
-        raise HTTPException(403, "EXTERNAL_DEMO_NOT_ALLOWED", headers={"Cache-Control": "no-store"})
     try:
         url, connection = _connection()
         async with connection as client:

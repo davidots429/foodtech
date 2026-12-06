@@ -251,8 +251,6 @@ Worker는 별도 실행 역할의 Task에서 `FOODTECH_SERVICE=ai-claim-worker`,
 Queue 전달이 누락된 항목은 만료 시각 인덱스를 조회하는 개발용 `FoodtechAiClaimSweepTask-dev`를 수동 실행해 정리한다. 인덱스에는 메타데이터만 투영하며 Task는 한 번에 버킷별 최대 25건을 읽어, 동일 시도·가명·만료 시각이 유지된 항목만 조건부 삭제한다. 견적을 확정한 사용자의 상태 조회는 payload가 이미 지워진 경우에도 동일한 실행 참조와 인증 epoch를 확인해 `EXPIRED_RETRY_REQUIRED`를 기록한다. 새 인덱스가 없는 기존 항목의 보조 정리는 DynamoDB TTL을 사용한다.
 
 
-### 공개 시연 모드
-
-업무 API, 외부 Gateway와 별도 Claim Worker에 동일한 `FOODTECH_PUBLIC_DEMO=true`, `FOODTECH_PUBLIC_DEMO_END_EPOCH`(UTC Unix 초), `FOODTECH_PUBLIC_DEMO_PRESENTER_SUB`(시연 Cognito 고객의 불변 subject)를 적용한다. 만료나 subject 불일치 시 외부 실행을 허용하지 않는다. 업무 API는 공개 챗봇에 **시연용 응답**만 반환한다. 외부 합성시험은 별도 기능이며 사용자가 입력한 본인 자격증명만 사용한다. 이 모드만 켜도 외부 기능이 자동 활성화되지는 않으며, 배포·키 등록·모델 활성화와 비용 한도는 별도의 검토 절차를 따른다.
+### 모델 응답 상한
 
 OpenAI의 요청과 비용 예약은 동일한 512토큰 상한을 사용한다. 이전 고지 버전의 견적은 다시 만들고 비용 예약이 부족한 기존 합성 실행은 외부 송신 전에 거절한다. 로컬 Ollama 요청 및 두 사설 Relay의 출력 상한은 512토큰, 컨텍스트는 4,096토큰이다. 기존 제한 시간과 바이트 상한은 유지한다. 실제 지연은 실행 환경에서 검증해야 한다.

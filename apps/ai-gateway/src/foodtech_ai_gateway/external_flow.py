@@ -5,7 +5,6 @@ from decimal import Decimal, ROUND_UP
 from uuid import uuid4
 
 from foodtech_contracts.inference_limits import external_output_tokens
-from foodtech_contracts.public_demo import public_demo_mode
 
 from .policy import Consent, Credential, Execution, Feature, Model, Tier, _active
 from .registry import DynamoRegistry, RegistryConflict
@@ -31,7 +30,6 @@ class ExternalFlowError(Exception):
 def _usable(model: Model | None, credential: Credential | None, tenant_id: str) -> bool:
     return bool(_active(model) and model and not model.local and
                 model.provider in {"openai", "google", "anthropic"} and
-                (not public_demo_mode() or model.provider == "openai") and
                 model.tier in {Tier.TIER_1, Tier.TIER_2, Tier.TIER_3} and
                 credential and credential.tenant_id == tenant_id and
                 credential.provider == model.provider and credential.state == "ACTIVE" and

@@ -13,7 +13,7 @@ import "./style.css";
 type Session = {
   email: string | null; surface: "customer"; csrf: string; refresh_available: boolean; expires_in: number;
   tier: "FREE" | "DEMO_PAID"; combi_source_mode?: "FILE_ONLY" | "DISABLED";
-  chat_mode?: "DEMO"; external_ai_enabled?: boolean; local_chat_enabled?: boolean; cooking_chat_enabled?: boolean; cooking_source_mode?: "PREBOUND" | "DISABLED";
+  local_chat_enabled?: boolean; cooking_chat_enabled?: boolean; cooking_source_mode?: "PREBOUND" | "DISABLED";
 };
 type Example = {
   source: "SYNTHETIC"; readOnly: true; title: string; message: string; menu?: string;
@@ -209,23 +209,19 @@ function App() {
           {example.expected_process?.status === "FAILED" && example.expected_process.temperature_status === "HIGH_PROCESS_FAILURE" &&
             <p><strong>예상 공정 판정</strong> · {example.expected_process.failure_sequence}번째 관측에서 고온으로 공정 실패</p>}
         </div>}
-        {session.local_chat_enabled !== false && <p className="small">{session.chat_mode === "DEMO"
-          ? "조리 상담은 시연용 응답으로 제공하며 실제 모델을 호출하지 않습니다."
-          : "조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다."}</p>}
+        {session.local_chat_enabled !== false && <p className="small">조리 상담은 로컬 AI로 실행되며 결과는 검토 후 활용합니다.</p>}
       </section>
       {session.local_chat_enabled === false ? <section><h2>AI 조리 상담</h2>
         <p>현재 이 시연 환경에서는 채팅을 사용할 수 없습니다.</p>
-      </section> : <LocalChat csrf={session.csrf} demoMode={session.chat_mode === "DEMO"} onSessionEnded={endSession} />}
+      </section> : <LocalChat csrf={session.csrf} onSessionEnded={endSession} />}
       {session.cooking_source_mode === "DISABLED" ? <section><h2>조리작업</h2>
         <p>현재 이 시연 환경에서는 조리작업 저장소를 사용할 수 없습니다.</p>
-      </section> : <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled} chatDemoMode={session.chat_mode === "DEMO"}
+      </section> : <CookingWorkspace csrf={session.csrf} cookingChatEnabled={session.cooking_chat_enabled}
         preboundSourcesOnly={session.cooking_source_mode === "PREBOUND"} onSessionEnded={endSession} />}
       {session.combi_source_mode !== "DISABLED" && <CombiMeal key={session.csrf} csrf={session.csrf} fileOnly={session.combi_source_mode === "FILE_ONLY"} />}
-      {session.external_ai_enabled !== false && <>
-        <CredentialEnrollment csrf={session.csrf} onRegistered={changeCredential} />
-        <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}
-          onCredentialIdChange={changeCredential} />
-      </>}
+      <CredentialEnrollment csrf={session.csrf} onRegistered={changeCredential} />
+      <ExternalAiTrial csrf={session.csrf} credentialId={credentialId}
+        onCredentialIdChange={changeCredential} />
       <TierConversion csrf={session.csrf} onTierChanged={changeTier} onSessionEnded={endSession} />
       <section><h2>계정 보안</h2><p>관리자 추가 인증에 사용할 인증 앱을 등록할 수 있습니다.</p>
         {totpCompleted ? null : !totpSecret ? <button type="button" onClick={() => void updateTotp("start")} disabled={totpBusy}>인증 앱 등록 시작</button> : <>
