@@ -74,6 +74,50 @@ async def open_browser(root,ip,ca):
         if data.exists():raise RuntimeError("could not remove disposable browser profile")
 
 
+PROBE_LEAD_MS = 1500
+PHASE_NAMES = frozenset({"normal", "sustained", "burst"})
+PROBE_ERRORS = {
+    "renderer probe budget exceeded": "PROBE_BUDGET",
+    "renderer observer document missing": "RENDERER_DOCUMENT",
+    "navigation or visibility changed the renderer clock": "RENDERER_VISIBILITY",
+    "stale marker from another document": "RENDERER_STALE_MARKER",
+    "invalid original browser response boundary": "RESPONSE_BOUNDARY",
+    "browser response observation interval too wide": "RESPONSE_INTERVAL",
+}
+
+
+async def observe_private_phase(renderer_probe, cdp, phase, emit):
+    # Prepare navigation and authentication as before. Do not spend the
+    # renderer sample budget waiting for an unrelated earlier phase.
+    name = phase.get("phase")
+    if not isinstance(name, str) or name not in PHASE_NAMES:
+        raise ValueError("invalid private browser phase")
+    start, first, deadline, target = (phase.get(key) for key in (
+        "mockStartMs", "firstSampleMs", "renderObservationDeadlineMs", "designatedSecond"))
+    if (any(type(v) is not int for v in (start, first, deadline, target)) or start <= 0
+            or first != start + 1000 or deadline != start + 45000 or target != 30):
+        emit({"kind": "BROWSER_PROBE_STOP", "phase": name, "code": "PHASE_CONTRACT"})
+        raise ValueError("invalid private browser observation window")
+    open_at = start - PROBE_LEAD_MS
+    remaining = open_at - now()
+    if remaining > 180000:
+        emit({"kind": "BROWSER_PROBE_STOP", "phase": name, "code": "PHASE_CLOCK"})
+        raise ValueError("private browser phase lies beyond reviewed wait")
+    if remaining > 0:
+        await asyncio.sleep(remaining / 1000)
+    actual = now()
+    if actual < open_at or actual >= first:
+        emit({"kind": "BROWSER_PROBE_STOP", "phase": name, "code": "PHASE_ARMING"})
+        raise ValueError("private renderer did not arm before the first sample")
+    try:
+        return await renderer_probe.observe(cdp, target, deadline_ms=deadline)
+    except (ValueError, TimeoutError) as exc:
+        code = ("OBSERVATION_DEADLINE" if isinstance(exc, TimeoutError)
+                else PROBE_ERRORS.get(str(exc), "PROBE_CONTRACT"))
+        emit({"kind": "BROWSER_PROBE_STOP", "phase": name, "code": code})
+        raise
+
+
 async def measure(cdp, *, origin, windows, jobs, owner, other, observer, bundle, emit, renderer_probe=None):
     if not all(re.fullmatch(r"[A-Za-z0-9_-]{43}",x) for x in (owner,other)) or owner==other:
         raise ValueError("require two distinct synthetic cookies")
@@ -115,7 +159,7 @@ async def measure(cdp, *, origin, windows, jobs, owner, other, observer, bundle,
         if renderer_probe is None:
             row=await wait(f"window.observeFixture?.observations[{target}]",deadline)
         else:
-            row=await renderer_probe.observe(cdp,target,deadline_ms=deadline)
+            row=await observe_private_phase(renderer_probe,cdp,phase,emit)
         absent,paint=row["lastAbsentMs"],row["firstPaintMs"]
         if (row["foreground"] is not True or row["job"]!=job["job"] or row["sampleSecond"]!=target
                 or not re.fullmatch(r"[a-f0-9-]{36}",row["requestId"] or "") or type(absent) is not int

@@ -75,4 +75,7 @@ runs:
             "${run[@]}" --entrypoint python "foodtech-sdf:$target" -c 'import runpy; p=runpy.run_path("/app/combined/fargate-clock-entry.py"); assert p["scoped_role"]({"FOODTECH_TRIAL_PROFILE":"worker","AWS_EXECUTION_ENV":"AWS_ECS_FARGATE","TRIAL_PHASE":"burst"})=="worker-burst"'
           done
           "${run[@]}" --entrypoint python foodtech-sdf:trial-python -c 'import runpy; runpy.run_path("/app/combined/clock-audit-task-entry.py")'
+          "${run[@]}" -e FOODTECH_COMBINED_TEST_ROOT=/app/combined \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/$TOOL/test-private-chrome-phase.py,dst=/test-private-chrome-phase.py,readonly" \
+            --entrypoint python foodtech-sdf:trial-browser /test-private-chrome-phase.py
         fi
