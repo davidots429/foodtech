@@ -86,7 +86,7 @@ class CustomerChatInferenceTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay),
                                          base_url="https://relay.example.test") as client:
                 for change in ({"stream": True}, {"format": {}}, {"model": "another"}, {"prompt": "raw"},
-                               {"options": {"num_ctx": 4096.0, "num_predict": 128}},
+                               {"options": {"num_ctx": 4096.0, "num_predict": 512}},
                                {"messages": [{"role": "system", "content": "대체 안내"}, *MESSAGES]},
                                {"messages": [CHAT_BODY["messages"][0], {"role": "assistant", "content": "바뀐 역할"}]},
                                {"messages": [CHAT_BODY["messages"][0], {"role": "user", "content": "x" * 2001}]}):

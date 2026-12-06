@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 
+from foodtech_contracts.inference_limits import external_output_tokens
+
 import httpx
 from openai import (
     APITimeoutError,
@@ -108,7 +110,7 @@ class LiteLLMProvider:
                 if provider == "openai" and model_info.get("mode") == "responses":
                     # Responses-only models use the same guarded OpenAI SDK client.
                     response = await client.responses.create(
-                        model=model_id, input=prompt, max_output_tokens=128, store=False,
+                        model=model_id, input=prompt, max_output_tokens=external_output_tokens(provider), store=False,
                     )
                     if response.status != "completed" or response.usage is None:
                         raise ProviderFailure("PROVIDER_RESPONSE_INVALID")
@@ -123,7 +125,7 @@ class LiteLLMProvider:
                     response = await litellm.acompletion(
                         model=f"{prefix}/{model_id}", messages=[{"role": "user", "content": prompt}],
                         api_key=key, api_base=base, client=client, timeout=_TIMEOUT, num_retries=0,
-                        max_tokens=128, stream=False, no_log=True,
+                        max_tokens=external_output_tokens(provider), stream=False, no_log=True,
                     )
                     text = response.choices[0].message.content
                     usage = getattr(response, "usage", None)

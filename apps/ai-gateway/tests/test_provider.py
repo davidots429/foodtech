@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import unittest
 from contextlib import contextmanager
@@ -139,6 +140,12 @@ class LiteLLMProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((request.method, request.url.scheme, request.url.host, request.url.path),
                                  ("POST", "https", host, path))
                 self.assertEqual(request.headers[key_header], expected_key)
+                if provider == "openai":
+                    body = json.loads(request.content)
+                    key = "max_output_tokens" if path.endswith("/responses") else (
+                        "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+                    )
+                    self.assertEqual(body[key], 512)
                 self.assertNotIn("dummy-secret", str(request.url))
 
     async def test_redirect_and_provider_retry_do_not_start_another_request(self):

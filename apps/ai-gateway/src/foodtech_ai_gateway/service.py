@@ -24,6 +24,7 @@ from .prior_history_conditions import DynamoPriorHistoryConditions
 from .recipe_read_authorization import DynamoRecipeReadAuthorization
 from .provider import LiteLLMProvider, ProviderFailure
 from .vault import DynamoCredentialVault, VaultFailure
+from .external_flow import ExternalFlowError, FIXTURE_PROMPT, _ceiling
 from .recommendation_generation import generate_candidate
 from .jeyuk_recommendation_inputs import build_jeyuk_inputs
 
@@ -479,6 +480,15 @@ class GatewayService:
         model = self.registry.model(execution.model_id)
         if not model or model.local or not execution.credential_id:
             return ExecutionOutcome(execution_id, "DENIED", error_code="EXTERNAL_MODEL_REQUIRED")
+        if prompt == FIXTURE_PROMPT:
+            try:
+                # Recheck persisted, potentially queued requests after a
+                # rollout changes the output limit or price ceiling.
+                estimate = _ceiling(model)
+            except ExternalFlowError:
+                return ExecutionOutcome(execution_id, "DENIED", error_code="QUOTE_CONFIGURATION_CHANGED")
+            if execution.estimated_cost_usd < estimate:
+                return ExecutionOutcome(execution_id, "DENIED", error_code="QUOTE_CONFIGURATION_CHANGED")
         options = {} if expected_epoch is None else {"expected_epoch": expected_epoch}
         decision = self.prepare(caller, execution_id, disallow_recipe=True, track_external_dispatch=True, **options)
         if not decision.allowed:

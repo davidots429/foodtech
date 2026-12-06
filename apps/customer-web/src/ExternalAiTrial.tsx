@@ -155,6 +155,8 @@ export function ExternalAiTrial({ csrf, credentialId, onCredentialIdChange }: {
       <div className="actions"><button type="button" onClick={confirm} disabled={!agreed || busy || Date.parse(quote.expires_at) <= Date.now()}>동의하고 실행</button>
         <button type="button" className="secondary" onClick={() => checkStatus(quote.execution_id)} disabled={busy}>실행 상태 조회</button></div>
     </div>}
+    {(busy && agreed || queuedOutcome || outcome?.state === "RESERVED") &&
+      <p className="small" role="status">외부 AI 응답을 기다리고 있습니다…</p>}
     {outcome && <div role="status" className="card"><p>실행 {outcome.execution_id}: {outcome.state}</p>
       {outcome.response_text && <p>{outcome.response_text}</p>}
       {outcome.error_code && <p>오류 코드: {outcome.error_code}</p>}
