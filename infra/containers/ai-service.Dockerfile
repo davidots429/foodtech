@@ -1,16 +1,21 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim-trixie AS base
-# Apply Debian stable security updates DSA-6657-1 and DSA-6682-1.
+# Apply Debian stable security updates for libzstd, OpenSSL and shadow
+# (DSA-6657-1, DSA-6682-1 and DSA-6661-1).
 RUN set -eu; \
     packages="$(dpkg-query -W -f='${binary:Package} ${source:Package} ${db:Status-Status}\n')"; \
-    installed="$(printf '%s\n' "$packages" | awk '$3 == "installed" && $2 == "openssl" {print $1}')"; \
-    test -n "$installed"; \
-    set -- $installed; \
+    openssl_packages="$(printf '%s\n' "$packages" | awk '$3 == "installed" && $2 == "openssl" {print $1}')"; \
+    shadow_packages="$(printf '%s\n' "$packages" | awk '$3 == "installed" && $2 == "shadow" {print $1}')"; \
+    test -n "$openssl_packages"; \
+    test -n "$shadow_packages"; \
     apt-get update; \
-    apt-get install -y --no-install-recommends --only-upgrade libzstd1 "$@"; \
+    apt-get install -y --no-install-recommends --only-upgrade libzstd1 $openssl_packages $shadow_packages; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1'; \
-    for pkg do \
+    for pkg in $openssl_packages; do \
       dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$pkg")" ge '3.5.10-1~deb13u1'; \
+    done; \
+    for pkg in $shadow_packages; do \
+      dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$pkg")" ge '1:4.17.4-2+deb13u1'; \
     done; \
     python -c 'import re,ssl; m=re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)",ssl.OPENSSL_VERSION); assert m and tuple(map(int,m.groups())) >= (3,5,10), ssl.OPENSSL_VERSION'; \
     rm -rf /var/lib/apt/lists/*
