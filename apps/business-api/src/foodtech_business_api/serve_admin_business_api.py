@@ -15,6 +15,7 @@ from .auth import AdminSessionSettings, router as auth_router
 from .auth_store import get_admin_store
 from .tier import router as tier_router
 from .runtime_tables import DEV_TABLES, check_isolated_services, runtime_tables
+from .demo_cognito_relay import relay_arn
 
 TIER_TABLE = DEV_TABLES.tier
 ALLOWED = frozenset({
@@ -62,6 +63,7 @@ def main() -> None:
     try:
         tables = runtime_tables()
         check_isolated_services()
+        relay_arn("admin")
     except ValueError as error:
         raise SystemExit(str(error)) from None
     if (os.getenv("FOODTECH_STAGE") != "dev" or os.getenv("FOODTECH_ENVIRONMENT") != "dev"

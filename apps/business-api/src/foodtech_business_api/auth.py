@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from .auth_store import CUSTOMER_AUTH_TABLE, AuthStore, LoginFlow, Session, get_store
+from . import demo_cognito_relay as demo_relay
 from .tier_store import get_tier_store
 
 router = APIRouter(prefix="/api")
@@ -259,7 +260,10 @@ async def signup(request: Request) -> RedirectResponse:
 
 def _claims(token: str, settings: Settings | AdminSessionSettings, client_id: str, use: str) -> dict:
     try:
-        key = jwt.PyJWKClient(f"{settings.issuer}/.well-known/jwks.json").get_signing_key_from_jwt(token)
+        arn = demo_relay.relay_arn()
+        client = (demo_relay.jwk_client(arn, settings.issuer) if arn
+                  else jwt.PyJWKClient(f"{settings.issuer}/.well-known/jwks.json"))
+        key = client.get_signing_key_from_jwt(token)
         claims = jwt.decode(
             token, key.key, algorithms=["RS256"], issuer=settings.issuer,
             audience=client_id if use == "id" else None,
@@ -276,6 +280,11 @@ def _claims(token: str, settings: Settings | AdminSessionSettings, client_id: st
 
 
 async def _exchange(settings: Settings, client_id: str, callback_url: str, code: str, verifier: str) -> dict:
+    arn = demo_relay.relay_arn("customer")
+    if arn:
+        if (client_id, callback_url) != (settings.customer_client_id, settings.customer_callback):
+            raise ValueError("Cognito relay is restricted to the customer callback")
+        return await asyncio.to_thread(demo_relay.invoke, arn, "exchange", code=code, verifier=verifier)
     async with httpx.AsyncClient(timeout=10) as client:
         token_response = await client.post(
             f"{settings.domain}/oauth2/token",
