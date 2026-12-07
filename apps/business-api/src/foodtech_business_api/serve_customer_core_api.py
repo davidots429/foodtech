@@ -10,6 +10,7 @@ from .ai import CUSTOMER_AI_PREFIX, external_router
 from .auth import Settings
 from .auth_store import get_customer_store
 from .runtime_tables import COOKING_SETTING, DEV_TABLES, check_isolated_services, runtime_tables
+from .demo_cognito_relay import relay_arn
 from .cooking_store import get_cooking_store
 from .customer_surface import CustomerSurface
 from .customer_local_chat import CustomerLocalChat
@@ -75,6 +76,7 @@ def main() -> None:
     try:
         tables = runtime_tables()
         check_isolated_services()
+        relay_arn("customer")
     except ValueError as error:
         raise SystemExit(str(error)) from None
     cooking_table = os.getenv(COOKING_STORE_SETTING, "")
